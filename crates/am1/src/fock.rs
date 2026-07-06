@@ -28,7 +28,7 @@ pub fn build_fock_matrix(
     // One-center terms: Coulomb and exchange within each atom
     // Uses the general integral function for all cases (diagonal and off-diagonal)
     // to correctly handle all NDDO selection rules.
-    for (_i, atom) in mol.atoms.iter().enumerate() {
+    for atom in mol.atoms.iter() {
         let pa = atom.params;
         let off = atom.basis_offset;
         let norb = pa.n_orbitals as usize;
@@ -102,9 +102,7 @@ pub fn build_fock_matrix(
                                 let p_ls = density[(glam, gsig)];
 
                                 // (mu_A nu_A | lam_B sig_B) - Coulomb
-                                let j_int = get_tei_global(
-                                    block, pi, pj, &dc, mu, nu, lam, sig,
-                                );
+                                let j_int = get_tei_global(block, pi, pj, &dc, mu, nu, lam, sig);
                                 g_val += p_ls * j_int;
                             }
                         }
@@ -149,9 +147,7 @@ pub fn build_fock_matrix(
                                 // => mu on A, sig on B, nu on A, lam on B
                                 // => (mu_A sig_B | nu_A lam_B) is a valid two-center integral!
                                 // = (mu_A nu_A | sig_B lam_B) by Mulliken notation
-                                let k_int = get_tei_global(
-                                    block, pi, pj, &dc, mu, nu, lam, sig,
-                                );
+                                let k_int = get_tei_global(block, pi, pj, &dc, mu, nu, lam, sig);
                                 g_val -= 0.5 * p_ns * k_int;
                             }
                         }
@@ -180,7 +176,18 @@ pub fn build_fock_matrix(
 /// (pp|p'p') = GP2 (different p)
 /// (sp|sp) = HSP
 /// (pp'|pp') = 0.5*(GPP-GP2)
-fn one_center_general(mu: usize, nu: usize, lam: usize, sig: usize, gss: f64, gsp: f64, gpp: f64, gp2: f64, hsp: f64) -> f64 {
+#[allow(clippy::too_many_arguments)]
+fn one_center_general(
+    mu: usize,
+    nu: usize,
+    lam: usize,
+    sig: usize,
+    gss: f64,
+    gsp: f64,
+    gpp: f64,
+    gp2: f64,
+    hsp: f64,
+) -> f64 {
     // Sort pairs for lookup
     let (a, b) = if mu <= nu { (mu, nu) } else { (nu, mu) };
     let (c, d) = if lam <= sig { (lam, sig) } else { (sig, lam) };
@@ -198,8 +205,18 @@ fn one_center_general(mu: usize, nu: usize, lam: usize, sig: usize, gss: f64, gs
         // (sp|sp) = HSP
         ((0, p1), (0, p2)) if p1 >= 1 && p2 >= 1 && p1 == p2 => hsp,
         // (pp'|pp') = 0.5*(GPP-GP2) (different p orbitals, exchange type)
-        ((p1, p2), (p3, p4)) if p1 >= 1 && p2 >= 1 && p3 >= 1 && p4 >= 1
-            && p1 != p2 && p3 != p4 && p1 == p3 && p2 == p4 => 0.5 * (gpp - gp2),
+        ((p1, p2), (p3, p4))
+            if p1 >= 1
+                && p2 >= 1
+                && p3 >= 1
+                && p4 >= 1
+                && p1 != p2
+                && p3 != p4
+                && p1 == p3
+                && p2 == p4 =>
+        {
+            0.5 * (gpp - gp2)
+        }
         // All other combinations are zero in NDDO
         _ => 0.0,
     }

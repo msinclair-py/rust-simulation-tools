@@ -304,8 +304,7 @@ pub fn solvate_box(
 
     // Pre-estimate capacity: total waters = n_x * n_y * n_z * template_waters.len()
     // A large fraction will be removed, but reserving avoids many reallocations.
-    let estimated_total =
-        (n_x as usize) * (n_y as usize) * (n_z as usize) * template_waters.len();
+    let estimated_total = (n_x as usize) * (n_y as usize) * (n_z as usize) * template_waters.len();
     surviving_waters.reserve(estimated_total / 4); // rough guess
 
     for ix in 0..n_x {
@@ -342,11 +341,8 @@ pub fn solvate_box(
                     }
 
                     // --- Collision check: any water atom within closeness of solute ---
-                    if cell_list.any_within_cutoff(
-                        &positions,
-                        &solute_positions,
-                        config.closeness,
-                    ) {
+                    if cell_list.any_within_cutoff(&positions, &solute_positions, config.closeness)
+                    {
                         continue;
                     }
 
@@ -361,11 +357,15 @@ pub fn solvate_box(
     // -----------------------------------------------------------------------
     // Sort by oxygen Z, then Y, then X (space-filling order).
     surviving_waters.sort_unstable_by(|a, b| {
-        let cmp_z = a[0][2].partial_cmp(&b[0][2]).unwrap_or(std::cmp::Ordering::Equal);
+        let cmp_z = a[0][2]
+            .partial_cmp(&b[0][2])
+            .unwrap_or(std::cmp::Ordering::Equal);
         if cmp_z != std::cmp::Ordering::Equal {
             return cmp_z;
         }
-        let cmp_y = a[0][1].partial_cmp(&b[0][1]).unwrap_or(std::cmp::Ordering::Equal);
+        let cmp_y = a[0][1]
+            .partial_cmp(&b[0][1])
+            .unwrap_or(std::cmp::Ordering::Equal);
         if cmp_y != std::cmp::Ordering::Equal {
             return cmp_y;
         }

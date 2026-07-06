@@ -7,8 +7,8 @@ use std::path::Path;
 
 use super::data;
 use super::frcmod::parse_frcmod;
-use super::parm_dat::parse_parm_dat;
 use super::parameters::ForceFieldParams;
+use super::parm_dat::parse_parm_dat;
 use super::residue_lib::{parse_lib, ResidueLibrary};
 
 /// PDB residue name mapping for terminal residues.

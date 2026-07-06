@@ -162,23 +162,35 @@ fn parse_atom_line(line: &str, line_num: usize) -> Result<Mol2Atom, String> {
 
     let name = fields[1].to_string();
 
-    let x: f64 = fields[2]
-        .parse()
-        .map_err(|e| format!("ATOM line {}: bad x coordinate '{}': {}", line_num, fields[2], e))?;
-    let y: f64 = fields[3]
-        .parse()
-        .map_err(|e| format!("ATOM line {}: bad y coordinate '{}': {}", line_num, fields[3], e))?;
-    let z: f64 = fields[4]
-        .parse()
-        .map_err(|e| format!("ATOM line {}: bad z coordinate '{}': {}", line_num, fields[4], e))?;
+    let x: f64 = fields[2].parse().map_err(|e| {
+        format!(
+            "ATOM line {}: bad x coordinate '{}': {}",
+            line_num, fields[2], e
+        )
+    })?;
+    let y: f64 = fields[3].parse().map_err(|e| {
+        format!(
+            "ATOM line {}: bad y coordinate '{}': {}",
+            line_num, fields[3], e
+        )
+    })?;
+    let z: f64 = fields[4].parse().map_err(|e| {
+        format!(
+            "ATOM line {}: bad z coordinate '{}': {}",
+            line_num, fields[4], e
+        )
+    })?;
 
     let atom_type = fields[5].to_string();
 
     // Residue ID and name are optional in some minimal mol2 files.
     let residue_id: usize = if fields.len() > 6 {
-        fields[6]
-            .parse()
-            .map_err(|e| format!("ATOM line {}: bad residue ID '{}': {}", line_num, fields[6], e))?
+        fields[6].parse().map_err(|e| {
+            format!(
+                "ATOM line {}: bad residue ID '{}': {}",
+                line_num, fields[6], e
+            )
+        })?
     } else {
         1
     };
@@ -226,12 +238,18 @@ fn parse_bond_line(line: &str, line_num: usize) -> Result<Mol2Bond, String> {
 
     // fields[0] is bond_id (unused)
 
-    let atom1_id: usize = fields[1]
-        .parse()
-        .map_err(|e| format!("BOND line {}: bad atom1 ID '{}': {}", line_num, fields[1], e))?;
-    let atom2_id: usize = fields[2]
-        .parse()
-        .map_err(|e| format!("BOND line {}: bad atom2 ID '{}': {}", line_num, fields[2], e))?;
+    let atom1_id: usize = fields[1].parse().map_err(|e| {
+        format!(
+            "BOND line {}: bad atom1 ID '{}': {}",
+            line_num, fields[1], e
+        )
+    })?;
+    let atom2_id: usize = fields[2].parse().map_err(|e| {
+        format!(
+            "BOND line {}: bad atom2 ID '{}': {}",
+            line_num, fields[2], e
+        )
+    })?;
 
     if atom1_id == 0 {
         return Err(format!(
@@ -394,16 +412,17 @@ pub fn parse_mol2(content: &str) -> Result<Mol2Molecule, String> {
     let (name, expected_atoms, expected_bonds) = parse_molecule_section(&molecule_block.lines)?;
 
     // Parse ATOM section.
-    let atoms: Vec<Mol2Atom> = if let Some(block) = sections.iter().find(|b| b.section == Section::Atom) {
-        let mut atoms = Vec::with_capacity(expected_atoms);
-        for (i, &line) in block.lines.iter().enumerate() {
-            let line_num = block.first_line_num + i;
-            atoms.push(parse_atom_line(line, line_num)?);
-        }
-        atoms
-    } else {
-        Vec::new()
-    };
+    let atoms: Vec<Mol2Atom> =
+        if let Some(block) = sections.iter().find(|b| b.section == Section::Atom) {
+            let mut atoms = Vec::with_capacity(expected_atoms);
+            for (i, &line) in block.lines.iter().enumerate() {
+                let line_num = block.first_line_num + i;
+                atoms.push(parse_atom_line(line, line_num)?);
+            }
+            atoms
+        } else {
+            Vec::new()
+        };
 
     if atoms.len() != expected_atoms {
         return Err(format!(
@@ -414,16 +433,17 @@ pub fn parse_mol2(content: &str) -> Result<Mol2Molecule, String> {
     }
 
     // Parse BOND section.
-    let bonds: Vec<Mol2Bond> = if let Some(block) = sections.iter().find(|b| b.section == Section::Bond) {
-        let mut bonds = Vec::with_capacity(expected_bonds);
-        for (i, &line) in block.lines.iter().enumerate() {
-            let line_num = block.first_line_num + i;
-            bonds.push(parse_bond_line(line, line_num)?);
-        }
-        bonds
-    } else {
-        Vec::new()
-    };
+    let bonds: Vec<Mol2Bond> =
+        if let Some(block) = sections.iter().find(|b| b.section == Section::Bond) {
+            let mut bonds = Vec::with_capacity(expected_bonds);
+            for (i, &line) in block.lines.iter().enumerate() {
+                let line_num = block.first_line_num + i;
+                bonds.push(parse_bond_line(line, line_num)?);
+            }
+            bonds
+        } else {
+            Vec::new()
+        };
 
     if bonds.len() != expected_bonds {
         return Err(format!(

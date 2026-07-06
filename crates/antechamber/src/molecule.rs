@@ -179,15 +179,13 @@ impl AcMolecule {
             }
         };
 
-        let atomic_number_from_element = |e: &str| -> u8 {
-            rst_core::sdf::SdfMolecule::atomic_number(e)
-        };
+        let atomic_number_from_element =
+            |e: &str| -> u8 { rst_core::sdf::SdfMolecule::atomic_number(e) };
 
         let mut atoms: Vec<AcAtom> = mol2
             .atoms
             .iter()
-            .enumerate()
-            .map(|(_i, a)| {
+            .map(|a| {
                 let elem = element_from_name(&a.name, &a.atom_type);
                 let an = atomic_number_from_element(&elem);
                 AcAtom {
@@ -261,15 +259,15 @@ impl AcMolecule {
 
     /// Get the bond between two atoms, if it exists.
     pub fn get_bond(&self, a1: usize, a2: usize) -> Option<&AcBond> {
-        self.bonds.iter().find(|b| {
-            (b.atom1 == a1 && b.atom2 == a2) || (b.atom1 == a2 && b.atom2 == a1)
-        })
+        self.bonds
+            .iter()
+            .find(|b| (b.atom1 == a1 && b.atom2 == a2) || (b.atom1 == a2 && b.atom2 == a1))
     }
 
     /// Get the bond index between two atoms, if it exists.
     pub fn get_bond_idx(&self, a1: usize, a2: usize) -> Option<usize> {
-        self.bonds.iter().position(|b| {
-            (b.atom1 == a1 && b.atom2 == a2) || (b.atom1 == a2 && b.atom2 == a1)
-        })
+        self.bonds
+            .iter()
+            .position(|b| (b.atom1 == a1 && b.atom2 == a2) || (b.atom1 == a2 && b.atom2 == a1))
     }
 }

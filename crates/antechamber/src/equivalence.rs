@@ -2,6 +2,7 @@
 //!
 //! Uses Morgan-like extended connectivity to group equivalent atoms,
 //! then averages charges within each group for symmetry.
+#![allow(clippy::for_kv_map)]
 
 use crate::molecule::AcMolecule;
 use std::collections::HashMap;
@@ -25,9 +26,7 @@ fn compute_equivalence_classes(mol: &AcMolecule) -> Vec<u64> {
             h = h
                 .wrapping_mul(31)
                 .wrapping_add(if a.ring_sizes.is_empty() { 0 } else { 1 });
-            h = h
-                .wrapping_mul(31)
-                .wrapping_add(a.aromatic_type as u64);
+            h = h.wrapping_mul(31).wrapping_add(a.aromatic_type as u64);
             h
         })
         .collect();

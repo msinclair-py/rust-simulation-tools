@@ -6,10 +6,7 @@ use crate::{ChainType, Structure};
 const NUCLEIC_ACIDS: &[&str] = &["DA", "DC", "DT", "DG", "A", "C", "U", "G"];
 
 pub fn parse_structure(path: &Path) -> Result<Structure, String> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
     let content =
         std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {}", e))?;
@@ -159,10 +156,7 @@ fn parse_cif(content: &str) -> Result<Structure, String> {
     })
 }
 
-fn classify_chains(
-    chains: &[String],
-    residue_names: &[String],
-) -> HashMap<String, ChainType> {
+fn classify_chains(chains: &[String], residue_names: &[String]) -> HashMap<String, ChainType> {
     let na_set: HashSet<&str> = NUCLEIC_ACIDS.iter().copied().collect();
     let mut chain_types = HashMap::new();
 

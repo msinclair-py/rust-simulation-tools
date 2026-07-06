@@ -162,7 +162,11 @@ pub fn write_prmtop_string(data: &PrmtopData) -> Result<String, String> {
     write_string_section(&mut out, "ATOM_NAME", &atom_name_refs, 4);
 
     // ---- CHARGE (multiply by AMBER_CHARGE_FACTOR) ----
-    let amber_charges: Vec<f64> = data.charges.iter().map(|&q| q * AMBER_CHARGE_FACTOR).collect();
+    let amber_charges: Vec<f64> = data
+        .charges
+        .iter()
+        .map(|&q| q * AMBER_CHARGE_FACTOR)
+        .collect();
     write_float_section(&mut out, "CHARGE", &amber_charges);
 
     // ---- ATOMIC_NUMBER ----
@@ -180,11 +184,7 @@ pub fn write_prmtop_string(data: &PrmtopData) -> Result<String, String> {
     write_integer_section(&mut out, "ATOM_TYPE_INDEX", &type_indices_1based);
 
     // ---- NUMBER_EXCLUDED_ATOMS ----
-    let num_excl_i32: Vec<i32> = data
-        .num_excluded_atoms
-        .iter()
-        .map(|&n| n as i32)
-        .collect();
+    let num_excl_i32: Vec<i32> = data.num_excluded_atoms.iter().map(|&n| n as i32).collect();
     write_integer_section(&mut out, "NUMBER_EXCLUDED_ATOMS", &num_excl_i32);
 
     // ---- NONBONDED_PARM_INDEX ----
@@ -207,7 +207,11 @@ pub fn write_prmtop_string(data: &PrmtopData) -> Result<String, String> {
     write_float_section(&mut out, "BOND_EQUIL_VALUE", &data.bond_equil_values);
 
     // ---- Angle parameters ----
-    write_float_section(&mut out, "ANGLE_FORCE_CONSTANT", &data.angle_force_constants);
+    write_float_section(
+        &mut out,
+        "ANGLE_FORCE_CONSTANT",
+        &data.angle_force_constants,
+    );
     write_float_section(&mut out, "ANGLE_EQUIL_VALUE", &data.angle_equil_values);
 
     // ---- Dihedral parameters ----
@@ -216,7 +220,11 @@ pub fn write_prmtop_string(data: &PrmtopData) -> Result<String, String> {
         "DIHEDRAL_FORCE_CONSTANT",
         &data.dihedral_force_constants,
     );
-    write_float_section(&mut out, "DIHEDRAL_PERIODICITY", &data.dihedral_periodicities);
+    write_float_section(
+        &mut out,
+        "DIHEDRAL_PERIODICITY",
+        &data.dihedral_periodicities,
+    );
     write_float_section(&mut out, "DIHEDRAL_PHASE", &data.dihedral_phases);
     write_float_section(&mut out, "SCEE_SCALE_FACTOR", &data.scee_scale_factors);
     write_float_section(&mut out, "SCNB_SCALE_FACTOR", &data.scnb_scale_factors);
@@ -655,7 +663,11 @@ fn write_string_section(out: &mut String, flag: &str, values: &[&str], width: us
 
     for (i, &val) in values.iter().enumerate() {
         // Left-justify within the field width. Truncate if longer.
-        let truncated = if val.len() > width { &val[..width] } else { val };
+        let truncated = if val.len() > width {
+            &val[..width]
+        } else {
+            val
+        };
         let _ = write!(out, "{:<width$}", truncated, width = width);
         if (i + 1) % items_per_line == 0 {
             out.push('\n');

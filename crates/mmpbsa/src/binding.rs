@@ -571,11 +571,7 @@ pub fn compute_binding_energy(
                 if frame_idx >= start_frame && (frame_idx - start_frame).is_multiple_of(stride) {
                     let mut coords = slice_frame_to_complex(&coords, &complex_atom_indices);
                     if let Some(box_dims) = box_dims {
-                        reimage_complex(
-                            &mut coords,
-                            &effective_complex_top.bonds,
-                            box_dims,
-                        );
+                        reimage_complex(&mut coords, &effective_complex_top.bonds, box_dims);
                     }
                     last_frame_coords = coords.clone();
                     batch.push(coords);
@@ -635,16 +631,8 @@ pub fn compute_binding_energy(
                     // DCD box_info is [a, b, c, alpha, beta, gamma] in nm;
                     // convert box lengths to Angstroms for reimaging
                     if let Some(box_info) = box_info {
-                        let box_dims = [
-                            box_info[0] * 10.0,
-                            box_info[1] * 10.0,
-                            box_info[2] * 10.0,
-                        ];
-                        reimage_complex(
-                            &mut coords,
-                            &effective_complex_top.bonds,
-                            box_dims,
-                        );
+                        let box_dims = [box_info[0] * 10.0, box_info[1] * 10.0, box_info[2] * 10.0];
+                        reimage_complex(&mut coords, &effective_complex_top.bonds, box_dims);
                     }
                     last_frame_coords = coords.clone();
                     batch.push(coords);
@@ -851,5 +839,4 @@ mod tests {
             result.delta_total, result.delta_mm, result.delta_polar, result.delta_sa
         );
     }
-
 }

@@ -446,6 +446,7 @@ mod tests {
 
     /// Numerically differentiate energy with respect to a single coordinate
     /// using central differences. Returns the negative gradient (i.e. force).
+    #[allow(clippy::type_complexity)]
     fn numerical_force(
         topology: &AmberTopology,
         positions: &[[f64; 3]],
@@ -517,7 +518,10 @@ mod tests {
         let mut forces = [[0.0; 3]; 2];
         let energy = compute_bond_forces(&top, &positions, &mut forces);
 
-        assert!(energy.abs() < 1e-14, "bond energy at equilibrium = {energy}");
+        assert!(
+            energy.abs() < 1e-14,
+            "bond energy at equilibrium = {energy}"
+        );
         assert!(forces[0][0].abs() < 1e-14);
         assert!(forces[1][0].abs() < 1e-14);
     }
@@ -581,11 +585,7 @@ mod tests {
         top.angle_force_constants = Arc::new(vec![80.0]);
         top.angle_equil_values = Arc::new(vec![1.9]); // ~109 degrees
 
-        let positions = [
-            [1.0, 0.2, 0.1],
-            [0.0, 0.0, 0.0],
-            [-0.3, 0.8, 0.5],
-        ];
+        let positions = [[1.0, 0.2, 0.1], [0.0, 0.0, 0.0], [-0.3, 0.8, 0.5]];
         let mut forces = [[0.0; 3]; 3];
         compute_angle_forces(&top, &positions, &mut forces);
 
@@ -653,8 +653,7 @@ mod tests {
 
         for atom in 0..4 {
             for dim in 0..3 {
-                let f_num =
-                    numerical_force(&top, &positions, atom, dim, compute_dihedral_forces);
+                let f_num = numerical_force(&top, &positions, atom, dim, compute_dihedral_forces);
                 let f_ana = forces[atom][dim];
                 let err = (f_ana - f_num).abs();
                 assert!(
@@ -711,8 +710,7 @@ mod tests {
         compute_dihedral_forces(&top1, &positions, &mut f1);
         for atom in 0..4 {
             for dim in 0..3 {
-                let f_num =
-                    numerical_force(&top1, &positions, atom, dim, compute_dihedral_forces);
+                let f_num = numerical_force(&top1, &positions, atom, dim, compute_dihedral_forces);
                 let err = (f1[atom][dim] - f_num).abs();
                 assert!(
                     err < 1e-4,
@@ -734,8 +732,7 @@ mod tests {
         compute_dihedral_forces(&top2, &positions, &mut f2);
         for atom in 0..4 {
             for dim in 0..3 {
-                let f_num =
-                    numerical_force(&top2, &positions, atom, dim, compute_dihedral_forces);
+                let f_num = numerical_force(&top2, &positions, atom, dim, compute_dihedral_forces);
                 let err = (f2[atom][dim] - f_num).abs();
                 assert!(
                     err < 1e-4,
@@ -748,10 +745,7 @@ mod tests {
         // Test both terms combined
         let mut top = minimal_topology();
         top.n_atoms = 4;
-        top.dihedrals = vec![
-            (0, 1, 2, 3, 0, true),
-            (0, 1, 2, 3, 1, false),
-        ];
+        top.dihedrals = vec![(0, 1, 2, 3, 0, true), (0, 1, 2, 3, 1, false)];
         top.dihedral_force_constants = Arc::new(vec![1.0, 0.5]);
         top.dihedral_periodicities = Arc::new(vec![2.0, 3.0]);
         top.dihedral_phases = Arc::new(vec![std::f64::consts::PI, 0.0]);
@@ -761,8 +755,7 @@ mod tests {
 
         for atom in 0..4 {
             for dim in 0..3 {
-                let f_num =
-                    numerical_force(&top, &positions, atom, dim, compute_dihedral_forces);
+                let f_num = numerical_force(&top, &positions, atom, dim, compute_dihedral_forces);
                 let f_ana = forces[atom][dim];
                 let f_sum = f1[atom][dim] + f2[atom][dim];
                 let err = (f_ana - f_num).abs();

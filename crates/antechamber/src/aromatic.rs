@@ -2,6 +2,11 @@
 //!
 //! Classifies rings as AR1-AR5 based on planarity, pi electron count,
 //! and Huckel's rule (4n+2).
+#![allow(
+    clippy::manual_is_multiple_of,
+    clippy::nonminimal_bool,
+    clippy::unnecessary_map_or
+)]
 
 use crate::molecule::{AcMolecule, AromaticType, BondOrder};
 use rst_core::graph::Ring;
@@ -45,7 +50,9 @@ pub fn detect_aromaticity(
                 let has_lone_pair_donor = ring.atoms.iter().any(|&idx| {
                     let a = &mol.atoms[idx];
                     // N with 3 bonds (pyrrole-like), O or S with 2 bonds (furan-like)
-                    (a.atomic_number == 7 && a.degree == 3 && pi_count_for_atom(mol, idx, ring) == 2)
+                    (a.atomic_number == 7
+                        && a.degree == 3
+                        && pi_count_for_atom(mol, idx, ring) == 2)
                         || (a.atomic_number == 8 && a.degree == 2)
                         || (a.atomic_number == 16 && a.degree == 2)
                 });
@@ -122,11 +129,7 @@ fn pi_count_for_atom(mol: &AcMolecule, atom_idx: usize, ring: &Ring) -> usize {
             // Pyrrole N: -NH- in ring (degree 3, all bonds to ring atoms or H)
 
             // Count bonds within the ring
-            let ring_bonds = a
-                .neighbors
-                .iter()
-                .filter(|&&n| ring.contains(n))
-                .count();
+            let ring_bonds = a.neighbors.iter().filter(|&&n| ring.contains(n)).count();
 
             if ring_bonds == 2 && a.degree == 2 {
                 // Pyridine-like: sp2 N with lone pair in plane, contributes 1 pi e

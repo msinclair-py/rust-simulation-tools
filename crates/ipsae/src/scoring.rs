@@ -320,6 +320,7 @@ fn pdockq2_sigmoid(x: f64) -> f64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::identity_op, clippy::erasing_op)]
 mod tests {
     use super::*;
 

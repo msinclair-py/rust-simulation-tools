@@ -140,13 +140,7 @@ pub fn minimize(
     };
 
     // --- Create force context ---
-    let mut ctx = ForceContext::new(
-        topology,
-        positions,
-        *box_dims,
-        config.cutoff,
-        restraints,
-    );
+    let mut ctx = ForceContext::new(topology, positions, *box_dims, config.cutoff, restraints);
 
     // --- Allocate working arrays ---
     let mut forces = vec![[0.0f64; 3]; n_atoms];

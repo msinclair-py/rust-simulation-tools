@@ -166,11 +166,7 @@ impl PositionalRestraints {
     /// # Returns
     ///
     /// The total restraint energy in kcal/mol.
-    pub fn compute_forces(
-        &self,
-        positions: &[[f64; 3]],
-        forces: &mut [[f64; 3]],
-    ) -> f64 {
+    pub fn compute_forces(&self, positions: &[[f64; 3]], forces: &mut [[f64; 3]]) -> f64 {
         let k = self.force_constant;
         let mut energy = 0.0;
 
@@ -204,11 +200,7 @@ mod tests {
 
     #[test]
     fn new_basic() {
-        let r = PositionalRestraints::new(
-            vec![0, 2],
-            vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
-            10.0,
-        );
+        let r = PositionalRestraints::new(vec![0, 2], vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], 10.0);
         assert_eq!(r.atom_indices().len(), 2);
         assert_eq!(r.atom_indices()[0], 0);
         assert_eq!(r.atom_indices()[1], 2);
@@ -261,11 +253,7 @@ mod tests {
 
     #[test]
     fn compute_forces_zero_displacement() {
-        let r = PositionalRestraints::new(
-            vec![0, 1],
-            vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
-            10.0,
-        );
+        let r = PositionalRestraints::new(vec![0, 1], vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], 10.0);
         let positions = vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
         let mut forces = vec![[0.0; 3]; 2];
 

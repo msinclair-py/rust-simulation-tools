@@ -272,8 +272,7 @@ fn compute_isolated_atom_energy(p: &crate::params::Am1Element) -> f64 {
     let gspc = (ios * iop) as f64;
     let min_iop = iop.min(6 - iop);
     let gppc = -0.5 * (min_iop * (min_iop - 1) / 2) as f64;
-    let gp2c = (iop * (iop - 1) / 2) as f64
-        + 0.5 * (min_iop * (min_iop - 1) / 2) as f64;
+    let gp2c = (iop * (iop - 1) / 2) as f64 + 0.5 * (min_iop * (min_iop - 1) / 2) as f64;
     let hspc = -(iop as f64);
 
     let e_two = p.gss * gssc + p.gsp * gspc + p.gpp * gppc + p.gp2 * gp2c + p.hsp * hspc;
@@ -287,19 +286,13 @@ fn symmetrize(m: &DMatrix<f64>) -> DMatrix<f64> {
 }
 
 /// Sort eigenvectors by eigenvalue (ascending).
-fn sort_eigenvectors(
-    eigenvalues: &DVector<f64>,
-    eigenvectors: &DMatrix<f64>,
-) -> DMatrix<f64> {
+fn sort_eigenvectors(eigenvalues: &DVector<f64>, eigenvectors: &DMatrix<f64>) -> DMatrix<f64> {
     let (_, sorted_vecs) = sort_eigen(eigenvalues, eigenvectors);
     sorted_vecs
 }
 
 /// Sort eigenvalues and eigenvectors together.
-fn sort_eigen(
-    eigenvalues: &DVector<f64>,
-    eigenvectors: &DMatrix<f64>,
-) -> (Vec<f64>, DMatrix<f64>) {
+fn sort_eigen(eigenvalues: &DVector<f64>, eigenvectors: &DMatrix<f64>) -> (Vec<f64>, DMatrix<f64>) {
     let n = eigenvalues.len();
     let mut indices: Vec<usize> = (0..n).collect();
     indices.sort_by(|&a, &b| eigenvalues[a].partial_cmp(&eigenvalues[b]).unwrap());
@@ -360,10 +353,7 @@ fn diis_extrapolate(
 
     // Solve B * c = rhs
     // Use simple LU-like approach: we have a small system
-    let b_inv = match b_mat.clone().try_inverse() {
-        Some(inv) => inv,
-        None => return None,
-    };
+    let b_inv = b_mat.clone().try_inverse()?;
 
     let coeffs = &b_inv * &rhs;
 

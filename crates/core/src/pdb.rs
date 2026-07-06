@@ -126,10 +126,7 @@ fn col(line: &str, start: usize, end: usize) -> &str {
 
 /// Extract a single character at a 0-based position. Returns ' ' if out of bounds.
 fn col_char(line: &str, pos: usize) -> char {
-    line.as_bytes()
-        .get(pos)
-        .map(|&b| b as char)
-        .unwrap_or(' ')
+    line.as_bytes().get(pos).map(|&b| b as char).unwrap_or(' ')
 }
 
 /// Parse a trimmed column range as an integer. Returns Err on failure.
@@ -142,8 +139,15 @@ fn col_i32(line: &str, start: usize, end: usize) -> Result<i32, String> {
             end
         ));
     }
-    s.parse::<i32>()
-        .map_err(|e| format!("failed to parse integer '{}' at columns {}-{}: {}", s, start + 1, end, e))
+    s.parse::<i32>().map_err(|e| {
+        format!(
+            "failed to parse integer '{}' at columns {}-{}: {}",
+            s,
+            start + 1,
+            end,
+            e
+        )
+    })
 }
 
 /// Parse a trimmed column range as a usize. Returns Err on failure.
@@ -156,8 +160,15 @@ fn col_usize(line: &str, start: usize, end: usize) -> Result<usize, String> {
             end
         ));
     }
-    s.parse::<usize>()
-        .map_err(|e| format!("failed to parse integer '{}' at columns {}-{}: {}", s, start + 1, end, e))
+    s.parse::<usize>().map_err(|e| {
+        format!(
+            "failed to parse integer '{}' at columns {}-{}: {}",
+            s,
+            start + 1,
+            end,
+            e
+        )
+    })
 }
 
 /// Parse a trimmed column range as f64. Returns Err on failure.
@@ -170,8 +181,15 @@ fn col_f64(line: &str, start: usize, end: usize) -> Result<f64, String> {
             end
         ));
     }
-    s.parse::<f64>()
-        .map_err(|e| format!("failed to parse float '{}' at columns {}-{}: {}", s, start + 1, end, e))
+    s.parse::<f64>().map_err(|e| {
+        format!(
+            "failed to parse float '{}' at columns {}-{}: {}",
+            s,
+            start + 1,
+            end,
+            e
+        )
+    })
 }
 
 /// Parse a trimmed column range as f64, returning a default if the field is
@@ -236,8 +254,7 @@ type AltLocKey = (String, char, i32, char, String); // (resname, chain, resseq, 
 ///  77-78  Element symbol
 fn parse_atom_line(line: &str, is_hetatm: bool) -> Result<RawAtom, String> {
     // Serial: columns 7-11 (0-based 6..11)
-    let serial = col_usize(line, 6, 11)
-        .map_err(|e| format!("ATOM serial: {}", e))?;
+    let serial = col_usize(line, 6, 11).map_err(|e| format!("ATOM serial: {}", e))?;
 
     // Atom name: columns 13-16 (0-based 12..16)
     let name = col(line, 12, 16).trim().to_string();
@@ -252,19 +269,15 @@ fn parse_atom_line(line: &str, is_hetatm: bool) -> Result<RawAtom, String> {
     let chain_id = col_char(line, 21);
 
     // Residue sequence number: columns 23-26 (0-based 22..26)
-    let res_seq = col_i32(line, 22, 26)
-        .map_err(|e| format!("ATOM res_seq: {}", e))?;
+    let res_seq = col_i32(line, 22, 26).map_err(|e| format!("ATOM res_seq: {}", e))?;
 
     // Insertion code: column 27 (0-based 26)
     let i_code = col_char(line, 26);
 
     // Coordinates: columns 31-38, 39-46, 47-54 (0-based 30..38, 38..46, 46..54)
-    let x = col_f64(line, 30, 38)
-        .map_err(|e| format!("ATOM X coordinate: {}", e))?;
-    let y = col_f64(line, 38, 46)
-        .map_err(|e| format!("ATOM Y coordinate: {}", e))?;
-    let z = col_f64(line, 46, 54)
-        .map_err(|e| format!("ATOM Z coordinate: {}", e))?;
+    let x = col_f64(line, 30, 38).map_err(|e| format!("ATOM X coordinate: {}", e))?;
+    let y = col_f64(line, 38, 46).map_err(|e| format!("ATOM Y coordinate: {}", e))?;
+    let z = col_f64(line, 46, 54).map_err(|e| format!("ATOM Z coordinate: {}", e))?;
 
     // Occupancy: columns 55-60 (0-based 54..60), default 1.0
     let occupancy = col_f64_or(line, 54, 60, 1.0);
@@ -329,8 +342,7 @@ fn parse_cryst1_line(line: &str) -> Result<UnitCell, String> {
 ///  22-26  Bonded atom 3
 ///  27-31  Bonded atom 4
 fn parse_conect_line(line: &str) -> Result<(usize, Vec<usize>), String> {
-    let central = col_usize(line, 6, 11)
-        .map_err(|e| format!("CONECT central atom: {}", e))?;
+    let central = col_usize(line, 6, 11).map_err(|e| format!("CONECT central atom: {}", e))?;
 
     let mut bonded = Vec::new();
     // Up to 4 bonded atom fields at 5-character intervals starting at column 12
@@ -725,8 +737,8 @@ pub fn parse_pdb(content: &str) -> Result<PdbStructure, String> {
 /// * `Ok(PdbStructure)` - Parsed structure
 /// * `Err(String)` - Error message (includes I/O errors)
 pub fn parse_pdb_file(path: &Path) -> Result<PdbStructure, String> {
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("failed to read PDB file '{}': {}", path.display(), e))?;
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read PDB file '{}': {}", path.display(), e))?;
     parse_pdb(&content)
 }
 

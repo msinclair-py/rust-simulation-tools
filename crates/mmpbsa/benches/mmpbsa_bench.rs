@@ -13,6 +13,7 @@
 //! Run with: cargo bench -p rst-mmpbsa
 //! Run specific group: cargo bench -p rst-mmpbsa -- mm_energy
 //! Run with verbose output: cargo bench -p rst-mmpbsa -- --verbose
+#![allow(clippy::manual_is_multiple_of, clippy::needless_range_loop)]
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use rst_core::amber::prmtop::AmberTopology;

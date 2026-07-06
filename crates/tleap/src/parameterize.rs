@@ -32,8 +32,8 @@ const SOLVENT_RESIDUES: &[&str] = &["WAT", "HOH", "TIP", "TP3", "TP4", "TP5", "O
 
 /// Residue names recognized as monatomic ions.
 const ION_RESIDUES: &[&str] = &[
-    "Na+", "Cl-", "K+", "Mg+", "Ca+", "Zn+", "Li+", "Rb+", "Cs+", "F-", "Br-", "I-",
-    "NA", "CL", "MG", "ZN", "CA", "LI", "RB", "CS",
+    "Na+", "Cl-", "K+", "Mg+", "Ca+", "Zn+", "Li+", "Rb+", "Cs+", "F-", "Br-", "I-", "NA", "CL",
+    "MG", "ZN", "CA", "LI", "RB", "CS",
 ];
 
 // ---------------------------------------------------------------------------
@@ -148,10 +148,8 @@ pub fn generate_prmtop_data(
     let (num_excluded_atoms, excluded_atoms_list) = build_exclusion_lists(n_atoms, &adj);
 
     // Step 8: Classify bonded terms by hydrogen content and format for prmtop.
-    let (bonds_inc_h, bonds_without_h) =
-        format_bond_topology(system, &resolved_bonds);
-    let (angles_inc_h, angles_without_h) =
-        format_angle_topology(system, &resolved_angles);
+    let (bonds_inc_h, bonds_without_h) = format_bond_topology(system, &resolved_bonds);
+    let (angles_inc_h, angles_without_h) = format_angle_topology(system, &resolved_angles);
     let (dihedrals_inc_h, dihedrals_without_h) = format_dihedral_topology(
         system,
         &resolved_dihedrals,
@@ -178,8 +176,10 @@ pub fn generate_prmtop_data(
     let bond_equil_values: Vec<f64> = bond_types.iter().map(|b| b.eq_value).collect();
     let angle_force_constants: Vec<f64> = angle_types.iter().map(|a| a.force_constant).collect();
     let angle_equil_values: Vec<f64> = angle_types.iter().map(|a| a.eq_value).collect();
-    let dihedral_force_constants: Vec<f64> =
-        all_dihedral_types.iter().map(|d| d.force_constant).collect();
+    let dihedral_force_constants: Vec<f64> = all_dihedral_types
+        .iter()
+        .map(|d| d.force_constant)
+        .collect();
     let dihedral_periodicities: Vec<f64> =
         all_dihedral_types.iter().map(|d| d.periodicity).collect();
     let dihedral_phases: Vec<f64> = all_dihedral_types.iter().map(|d| d.phase).collect();
@@ -246,10 +246,7 @@ pub fn generate_inpcrd_data(system: &System, title: &str) -> InpcrdData {
 // ===========================================================================
 
 /// Build a symmetric adjacency list from the system's bond list.
-fn build_adjacency_list(
-    n_atoms: usize,
-    bonds: &[crate::system::Bond],
-) -> Vec<Vec<usize>> {
+fn build_adjacency_list(n_atoms: usize, bonds: &[crate::system::Bond]) -> Vec<Vec<usize>> {
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_atoms];
     for bond in bonds {
         adj[bond.atom1].push(bond.atom2);
@@ -591,8 +588,7 @@ fn select_best_dihedral<'a>(
     let mut wildcard: Vec<&rst_core::forcefield::parameters::DihedralParam> = Vec::new();
 
     for dp in matches {
-        let is_specific =
-            dp.type1 != "X" && dp.type2 != "X" && dp.type3 != "X" && dp.type4 != "X";
+        let is_specific = dp.type1 != "X" && dp.type2 != "X" && dp.type3 != "X" && dp.type4 != "X";
         if is_specific {
             specific.push(dp);
         } else {
@@ -766,7 +762,13 @@ fn build_lj_tables(
         }
     }
 
-    Ok((atom_type_indices, n_types, nb_parm_index, lj_acoef, lj_bcoef))
+    Ok((
+        atom_type_indices,
+        n_types,
+        nb_parm_index,
+        lj_acoef,
+        lj_bcoef,
+    ))
 }
 
 // ===========================================================================
@@ -782,10 +784,7 @@ fn build_lj_tables(
 ///
 /// If an atom has no excluded atoms, a single `usize::MAX` placeholder is
 /// stored (which the prmtop writer converts to 0).
-fn build_exclusion_lists(
-    n_atoms: usize,
-    adj: &[Vec<usize>],
-) -> (Vec<usize>, Vec<usize>) {
+fn build_exclusion_lists(n_atoms: usize, adj: &[Vec<usize>]) -> (Vec<usize>, Vec<usize>) {
     let mut num_excluded: Vec<usize> = Vec::with_capacity(n_atoms);
     let mut excluded_list: Vec<usize> = Vec::new();
 
@@ -1054,15 +1053,9 @@ fn build_box_info(system: &System) -> Option<BoxInfo> {
     let first_solvent_molecule = find_first_solvent_molecule(system, &molecules);
 
     // Count virtual sites (extra points with atomic_number == 0).
-    let num_extra_points = system
-        .atoms
-        .iter()
-        .filter(|a| a.atomic_number == 0)
-        .count();
+    let num_extra_points = system.atoms.iter().filter(|a| a.atomic_number == 0).count();
 
-    let beta = system
-        .box_angles
-        .map_or(90.0, |angles| angles[1]);
+    let beta = system.box_angles.map_or(90.0, |angles| angles[1]);
 
     Some(BoxInfo {
         beta,
@@ -1093,10 +1086,7 @@ fn find_last_solute_residue(system: &System) -> usize {
 }
 
 /// Find the 1-based index of the first solvent molecule.
-fn find_first_solvent_molecule(
-    system: &System,
-    molecules: &[crate::system::Molecule],
-) -> usize {
+fn find_first_solvent_molecule(system: &System, molecules: &[crate::system::Molecule]) -> usize {
     // Build a set of residue indices that belong to solvent.
     let solvent_residues: HashSet<usize> = system
         .residues
@@ -1126,8 +1116,7 @@ fn find_first_solvent_molecule(
 
 /// Check whether a residue name corresponds to solvent or an ion.
 fn is_solvent_or_ion(name: &str) -> bool {
-    SOLVENT_RESIDUES.contains(&name)
-        || ION_RESIDUES.contains(&name)
+    SOLVENT_RESIDUES.contains(&name) || ION_RESIDUES.contains(&name)
 }
 
 // ===========================================================================

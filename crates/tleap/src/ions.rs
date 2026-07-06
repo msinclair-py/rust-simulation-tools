@@ -163,11 +163,7 @@ struct WaterCandidate {
 
 /// Count the number of water residues (name == `"WAT"`) in the system.
 fn count_water_residues(system: &System) -> usize {
-    system
-        .residues
-        .iter()
-        .filter(|r| r.name == "WAT")
-        .count()
+    system.residues.iter().filter(|r| r.name == "WAT").count()
 }
 
 /// Collect all water molecules from the system.
@@ -229,9 +225,7 @@ fn resolve_count(
         IonCount::Count(n) => Ok(n),
         IonCount::Neutralize => {
             if ion_charge.abs() < 1e-10 {
-                return Err(
-                    "Cannot neutralize with a zero-charge ion".to_string(),
-                );
+                return Err("Cannot neutralize with a zero-charge ion".to_string());
             }
 
             // We need `n` ions such that system_charge + n * ion_charge ~ 0.
@@ -249,23 +243,18 @@ fn resolve_count(
         }
         IonCount::Concentration(conc) => {
             if conc <= 0.0 {
-                return Err(format!(
-                    "Concentration must be positive, got {conc:.4} M"
-                ));
+                return Err(format!("Concentration must be positive, got {conc:.4} M"));
             }
             if n_water == 0 {
-                return Err(
-                    "Cannot compute ion count from concentration: \
+                return Err("Cannot compute ion count from concentration: \
                      no water molecules in the system"
-                        .to_string(),
-                );
+                    .to_string());
             }
 
             // n = round(C * n_water / (55.5 + 2*C))
             // The denominator accounts for water displacement: each ion
             // pair replaces ~2 water molecules.
-            let n_f64 =
-                conc * (n_water as f64) / (WATER_MOLARITY + 2.0 * conc);
+            let n_f64 = conc * (n_water as f64) / (WATER_MOLARITY + 2.0 * conc);
             let n = n_f64.round().max(0.0) as usize;
 
             // Sanity check: we need at least 2*n waters (one per ion).
@@ -277,9 +266,7 @@ fn resolve_count(
                 ));
             }
 
-            log::info!(
-                "Concentration {conc:.4} M with {n_water} waters -> {n} ions"
-            );
+            log::info!("Concentration {conc:.4} M with {n_water} waters -> {n} ions");
 
             Ok(n)
         }
@@ -381,9 +368,7 @@ pub fn add_ions(
     let n_ions = resolve_count(count, system_charge, ion_template_charge, n_water)?;
 
     if n_ions == 0 {
-        log::info!(
-            "add_ions: system charge is {system_charge:.4}, no {ion_name} ions needed"
-        );
+        log::info!("add_ions: system charge is {system_charge:.4}, no {ion_name} ions needed");
         return Ok(0);
     }
 
@@ -568,8 +553,8 @@ fn apply_replacements(
 
         system.add_residue(
             ion_name,
-            ' ',  // chain_id: ions typically have no chain
-            0,    // seq_num: will be renumbered later if needed
+            ' ', // chain_id: ions typically have no chain
+            0,   // seq_num: will be renumbered later if needed
             vec![ion_atom],
             vec![], // monatomic ion has no internal bonds
         );
@@ -592,19 +577,28 @@ mod tests {
     #[test]
     fn resolve_count_neutralize_positive_charge() {
         // System has +3 charge, adding Cl- (charge -1) should give 3.
-        assert_eq!(resolve_count(IonCount::Neutralize, 3.0, -1.0, 100).unwrap(), 3);
+        assert_eq!(
+            resolve_count(IonCount::Neutralize, 3.0, -1.0, 100).unwrap(),
+            3
+        );
     }
 
     #[test]
     fn resolve_count_neutralize_negative_charge() {
         // System has -4 charge, adding Na+ (charge +1) should give 4.
-        assert_eq!(resolve_count(IonCount::Neutralize, -4.0, 1.0, 100).unwrap(), 4);
+        assert_eq!(
+            resolve_count(IonCount::Neutralize, -4.0, 1.0, 100).unwrap(),
+            4
+        );
     }
 
     #[test]
     fn resolve_count_neutralize_wrong_sign() {
         // System is +3, trying to neutralize with Na+ (+1) should give 0.
-        assert_eq!(resolve_count(IonCount::Neutralize, 3.0, 1.0, 100).unwrap(), 0);
+        assert_eq!(
+            resolve_count(IonCount::Neutralize, 3.0, 1.0, 100).unwrap(),
+            0
+        );
     }
 
     #[test]

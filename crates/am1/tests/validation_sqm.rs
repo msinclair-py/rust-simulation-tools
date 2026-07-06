@@ -10,7 +10,10 @@ use rst_am1::compute_am1;
 
 /// Helper to print charges side by side for debugging.
 fn print_comparison(elements: &[&str], our_charges: &[f64], ref_charges: &[f64]) {
-    println!("  {:>3}  {:>6}  {:>10}  {:>10}  {:>10}", "Idx", "Elem", "Ours", "SQM Ref", "Diff");
+    println!(
+        "  {:>3}  {:>6}  {:>10}  {:>10}  {:>10}",
+        "Idx", "Elem", "Ours", "SQM Ref", "Diff"
+    );
     for (i, (elem, (ours, refs))) in elements
         .iter()
         .zip(our_charges.iter().zip(ref_charges.iter()))
@@ -38,37 +41,59 @@ fn print_comparison(elements: &[&str], our_charges: &[f64], ref_charges: &[f64])
 fn test_water_charges_reasonable() {
     // Water molecule: O-H bond ~0.96 A, H-O-H angle ~104.5 deg
     let atomic_numbers = vec![8, 1, 1];
-    let coords = vec![
-        [0.0, 0.0, 0.0],
-        [0.0, 0.757, 0.587],
-        [0.0, -0.757, 0.587],
-    ];
+    let coords = vec![[0.0, 0.0, 0.0], [0.0, 0.757, 0.587], [0.0, -0.757, 0.587]];
 
     let result = compute_am1(&atomic_numbers, &coords, 0, None).unwrap();
 
     println!("\n=== Water ===");
-    println!("Converged: {}, iterations: {}", result.converged, result.n_iterations);
+    println!(
+        "Converged: {}, iterations: {}",
+        result.converged, result.n_iterations
+    );
     println!("Total energy: {:.6} eV", result.total_energy);
     println!("Electronic energy: {:.6} eV", result.electronic_energy);
     println!("Nuclear repulsion: {:.6} eV", result.nuclear_repulsion);
-    println!("Heat of formation: {:.4} kcal/mol", result.heat_of_formation);
+    println!(
+        "Heat of formation: {:.4} kcal/mol",
+        result.heat_of_formation
+    );
     println!("Charges: {:?}", result.charges);
     println!("Orbital energies: {:?}", result.orbital_energies);
 
     assert!(result.converged, "SCF should converge for water");
 
     // Water should have negative charge on O, positive on H
-    assert!(result.charges[0] < -0.1, "Oxygen should be negative, got {}", result.charges[0]);
-    assert!(result.charges[1] > 0.05, "Hydrogen should be positive, got {}", result.charges[1]);
-    assert!(result.charges[2] > 0.05, "Hydrogen should be positive, got {}", result.charges[2]);
+    assert!(
+        result.charges[0] < -0.1,
+        "Oxygen should be negative, got {}",
+        result.charges[0]
+    );
+    assert!(
+        result.charges[1] > 0.05,
+        "Hydrogen should be positive, got {}",
+        result.charges[1]
+    );
+    assert!(
+        result.charges[2] > 0.05,
+        "Hydrogen should be positive, got {}",
+        result.charges[2]
+    );
 
     // The two hydrogens should have equal charges (by symmetry)
     let h_diff = (result.charges[1] - result.charges[2]).abs();
-    assert!(h_diff < 0.01, "H charges should be symmetric, diff = {}", h_diff);
+    assert!(
+        h_diff < 0.01,
+        "H charges should be symmetric, diff = {}",
+        h_diff
+    );
 
     // Charges should sum to zero
     let total: f64 = result.charges.iter().sum();
-    assert!(total.abs() < 1e-6, "Total charge should be zero, got {}", total);
+    assert!(
+        total.abs() < 1e-6,
+        "Total charge should be zero, got {}",
+        total
+    );
 }
 
 // ============================================================================
@@ -99,16 +124,21 @@ fn test_benzene_sqm_comparison() {
 
     let elements = vec!["C", "C", "C", "C", "C", "C", "H", "H", "H", "H", "H", "H"];
     let sqm_charges = vec![
-        -0.130, -0.130, -0.130, -0.130, -0.130, -0.130,
-        0.130, 0.130, 0.130, 0.130, 0.130, 0.130,
+        -0.130, -0.130, -0.130, -0.130, -0.130, -0.130, 0.130, 0.130, 0.130, 0.130, 0.130, 0.130,
     ];
 
     let result = compute_am1(&atomic_numbers, &coords, 0, None).unwrap();
 
     println!("\n=== Benzene (SQM optimized geometry) ===");
-    println!("Converged: {}, iterations: {}", result.converged, result.n_iterations);
+    println!(
+        "Converged: {}, iterations: {}",
+        result.converged, result.n_iterations
+    );
     println!("Total energy: {:.6} eV", result.total_energy);
-    println!("Heat of formation: {:.4} kcal/mol", result.heat_of_formation);
+    println!(
+        "Heat of formation: {:.4} kcal/mol",
+        result.heat_of_formation
+    );
     println!("SQM reference: Total SCF energy = -850.340 eV, HoF = 21.933 kcal/mol");
     print_comparison(&elements, &result.charges, &sqm_charges);
 
@@ -121,7 +151,9 @@ fn test_benzene_sqm_comparison() {
         assert!(
             (c - c_mean).abs() < 0.005,
             "Carbon {} charge ({}) deviates from mean ({})",
-            i, c, c_mean
+            i,
+            c,
+            c_mean
         );
     }
     assert!(c_mean < 0.0, "Carbon charges should be negative");
@@ -133,7 +165,9 @@ fn test_benzene_sqm_comparison() {
         assert!(
             (h - h_mean).abs() < 0.005,
             "Hydrogen {} charge ({}) deviates from mean ({})",
-            i, h, h_mean
+            i,
+            h,
+            h_mean
         );
     }
     assert!(h_mean > 0.0, "Hydrogen charges should be positive");
@@ -144,7 +178,10 @@ fn test_benzene_sqm_comparison() {
         assert!(
             diff < 0.03,
             "Atom {} charge differs from SQM by {:.4} (ours={:.4}, ref={:.4})",
-            i, diff, ours, refs
+            i,
+            diff,
+            ours,
+            refs
         );
     }
 }
@@ -176,17 +213,29 @@ fn test_methanol_sqm_comparison() {
     let result = compute_am1(&atomic_numbers, &coords, 0, None).unwrap();
 
     println!("\n=== Methanol (SQM optimized geometry) ===");
-    println!("Converged: {}, iterations: {}", result.converged, result.n_iterations);
+    println!(
+        "Converged: {}, iterations: {}",
+        result.converged, result.n_iterations
+    );
     println!("Total energy: {:.6} eV", result.total_energy);
-    println!("Heat of formation: {:.4} kcal/mol", result.heat_of_formation);
+    println!(
+        "Heat of formation: {:.4} kcal/mol",
+        result.heat_of_formation
+    );
     println!("SQM reference: Total SCF energy = -504.006 eV, HoF = -57.067 kcal/mol");
     print_comparison(&elements, &result.charges, &sqm_charges);
 
     assert!(result.converged, "SCF should converge for methanol");
 
     // Qualitative checks: O should be negative, C slightly negative, OH hydrogen most positive
-    assert!(result.charges[1] < -0.1, "Oxygen should be significantly negative");
-    assert!(result.charges[5] > 0.1, "OH hydrogen should be most positive");
+    assert!(
+        result.charges[1] < -0.1,
+        "Oxygen should be significantly negative"
+    );
+    assert!(
+        result.charges[5] > 0.1,
+        "OH hydrogen should be most positive"
+    );
 
     // Quantitative comparison (tolerance: 0.03 per atom)
     for (i, (ours, refs)) in result.charges.iter().zip(sqm_charges.iter()).enumerate() {
@@ -194,7 +243,11 @@ fn test_methanol_sqm_comparison() {
         assert!(
             diff < 0.03,
             "Atom {} ({}) charge differs from SQM by {:.4} (ours={:.4}, ref={:.4})",
-            i, elements[i], diff, ours, refs
+            i,
+            elements[i],
+            diff,
+            ours,
+            refs
         );
     }
 }
@@ -227,16 +280,25 @@ fn test_methylamine_sqm_comparison() {
     let result = compute_am1(&atomic_numbers, &coords, 0, None).unwrap();
 
     println!("\n=== Methylamine (SQM optimized geometry) ===");
-    println!("Converged: {}, iterations: {}", result.converged, result.n_iterations);
+    println!(
+        "Converged: {}, iterations: {}",
+        result.converged, result.n_iterations
+    );
     println!("Total energy: {:.6} eV", result.total_energy);
-    println!("Heat of formation: {:.4} kcal/mol", result.heat_of_formation);
+    println!(
+        "Heat of formation: {:.4} kcal/mol",
+        result.heat_of_formation
+    );
     println!("SQM reference: Total SCF energy = -404.134 eV, HoF = -7.420 kcal/mol");
     print_comparison(&elements, &result.charges, &sqm_charges);
 
     assert!(result.converged, "SCF should converge for methylamine");
 
     // Qualitative checks: N should be most negative, C slightly negative
-    assert!(result.charges[1] < -0.1, "Nitrogen should be significantly negative");
+    assert!(
+        result.charges[1] < -0.1,
+        "Nitrogen should be significantly negative"
+    );
     assert!(result.charges[0] < 0.0, "Carbon should be negative");
 
     // NH hydrogens should be more positive than CH hydrogens
@@ -245,7 +307,8 @@ fn test_methylamine_sqm_comparison() {
     assert!(
         h_nh_avg > h_ch_avg,
         "NH hydrogens ({:.4}) should be more positive than CH hydrogens ({:.4})",
-        h_nh_avg, h_ch_avg
+        h_nh_avg,
+        h_ch_avg
     );
 
     // Quantitative comparison (tolerance: 0.03 per atom)
@@ -254,7 +317,11 @@ fn test_methylamine_sqm_comparison() {
         assert!(
             diff < 0.03,
             "Atom {} ({}) charge differs from SQM by {:.4} (ours={:.4}, ref={:.4})",
-            i, elements[i], diff, ours, refs
+            i,
+            elements[i],
+            diff,
+            ours,
+            refs
         );
     }
 }
@@ -289,19 +356,37 @@ fn test_acetic_acid_sqm_comparison() {
     let result = compute_am1(&atomic_numbers, &coords, 0, None).unwrap();
 
     println!("\n=== Acetic Acid (SQM optimized geometry) ===");
-    println!("Converged: {}, iterations: {}", result.converged, result.n_iterations);
+    println!(
+        "Converged: {}, iterations: {}",
+        result.converged, result.n_iterations
+    );
     println!("Total energy: {:.6} eV", result.total_energy);
-    println!("Heat of formation: {:.4} kcal/mol", result.heat_of_formation);
+    println!(
+        "Heat of formation: {:.4} kcal/mol",
+        result.heat_of_formation
+    );
     println!("SQM reference: Total SCF energy = -952.907 eV, HoF = -103.022 kcal/mol");
     print_comparison(&elements, &result.charges, &sqm_charges);
 
     assert!(result.converged, "SCF should converge for acetic acid");
 
     // Qualitative checks
-    assert!(result.charges[1] > 0.1, "Carboxyl carbon should be positive");
-    assert!(result.charges[2] < -0.1, "Carbonyl oxygen should be negative");
-    assert!(result.charges[3] < -0.1, "Hydroxyl oxygen should be negative");
-    assert!(result.charges[7] > 0.1, "OH hydrogen should be most positive");
+    assert!(
+        result.charges[1] > 0.1,
+        "Carboxyl carbon should be positive"
+    );
+    assert!(
+        result.charges[2] < -0.1,
+        "Carbonyl oxygen should be negative"
+    );
+    assert!(
+        result.charges[3] < -0.1,
+        "Hydroxyl oxygen should be negative"
+    );
+    assert!(
+        result.charges[7] > 0.1,
+        "OH hydrogen should be most positive"
+    );
 
     // Quantitative comparison (tolerance: 0.03 per atom)
     for (i, (ours, refs)) in result.charges.iter().zip(sqm_charges.iter()).enumerate() {
@@ -309,7 +394,11 @@ fn test_acetic_acid_sqm_comparison() {
         assert!(
             diff < 0.03,
             "Atom {} ({}) charge differs from SQM by {:.4} (ours={:.4}, ref={:.4})",
-            i, elements[i], diff, ours, refs
+            i,
+            elements[i],
+            diff,
+            ours,
+            refs
         );
     }
 }
@@ -347,10 +436,22 @@ fn test_benzene_energy_sqm_comparison() {
     // Heat of formation = 21.933 kcal/mol
 
     println!("\n=== Benzene Energy Comparison ===");
-    println!("  Total energy:     {:.3} eV (SQM: -850.340 eV)", result.total_energy);
-    println!("  Electronic:       {:.3} eV (SQM: -3253.409 eV)", result.electronic_energy);
-    println!("  Nuclear repulsion: {:.3} eV (SQM: 2403.069 eV)", result.nuclear_repulsion);
-    println!("  Heat of formation: {:.3} kcal/mol (SQM: 21.933 kcal/mol)", result.heat_of_formation);
+    println!(
+        "  Total energy:     {:.3} eV (SQM: -850.340 eV)",
+        result.total_energy
+    );
+    println!(
+        "  Electronic:       {:.3} eV (SQM: -3253.409 eV)",
+        result.electronic_energy
+    );
+    println!(
+        "  Nuclear repulsion: {:.3} eV (SQM: 2403.069 eV)",
+        result.nuclear_repulsion
+    );
+    println!(
+        "  Heat of formation: {:.3} kcal/mol (SQM: 21.933 kcal/mol)",
+        result.heat_of_formation
+    );
 
     // Energy should be within 1 eV (accounting for slight geometry differences
     // and the truncated AU_TO_EV)
@@ -370,15 +471,15 @@ fn test_benzene_energy_sqm_comparison() {
 fn test_h2_charges_zero() {
     // H2 at ~0.74 A bond length
     let atomic_numbers = vec![1, 1];
-    let coords = vec![
-        [0.0, 0.0, 0.0],
-        [0.0, 0.0, 0.74],
-    ];
+    let coords = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]];
 
     let result = compute_am1(&atomic_numbers, &coords, 0, None).unwrap();
 
     println!("\n=== H2 ===");
-    println!("Converged: {}, iterations: {}", result.converged, result.n_iterations);
+    println!(
+        "Converged: {}, iterations: {}",
+        result.converged, result.n_iterations
+    );
     println!("Charges: {:?}", result.charges);
     println!("Total energy: {:.6} eV", result.total_energy);
 

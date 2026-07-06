@@ -1,6 +1,7 @@
 //! Gasteiger electronegativity equalization charges.
 //!
 //! Iterative charge equalization based on electronegativity parameters.
+#![allow(clippy::needless_range_loop)]
 
 use crate::data;
 use crate::molecule::AcMolecule;
@@ -61,37 +62,29 @@ fn parse_gasteiger_params() -> Vec<GasParam> {
 fn gaff2_to_gasteiger(_gaff2_type: &str, atomic_number: u8, degree: usize) -> String {
     match atomic_number {
         1 => "h".to_string(),
-        6 => {
-            match degree {
-                4 => "c3".to_string(),
-                3 => "c2".to_string(),
-                2 => "c1".to_string(),
-                _ => "c3".to_string(),
-            }
-        }
-        7 => {
-            match degree {
-                4 => "n4".to_string(),
-                3 => "n3".to_string(),
-                2 => "n2".to_string(),
-                1 => "n1".to_string(),
-                _ => "n3".to_string(),
-            }
-        }
-        8 => {
-            match degree {
-                1 => "o2".to_string(),
-                _ => "o3".to_string(),
-            }
-        }
+        6 => match degree {
+            4 => "c3".to_string(),
+            3 => "c2".to_string(),
+            2 => "c1".to_string(),
+            _ => "c3".to_string(),
+        },
+        7 => match degree {
+            4 => "n4".to_string(),
+            3 => "n3".to_string(),
+            2 => "n2".to_string(),
+            1 => "n1".to_string(),
+            _ => "n3".to_string(),
+        },
+        8 => match degree {
+            1 => "o2".to_string(),
+            _ => "o3".to_string(),
+        },
         9 => "f".to_string(),
         15 => "p".to_string(),
-        16 => {
-            match degree {
-                1 => "s2".to_string(),
-                _ => "s3".to_string(),
-            }
-        }
+        16 => match degree {
+            1 => "s2".to_string(),
+            _ => "s3".to_string(),
+        },
         17 => "cl".to_string(),
         35 => "br".to_string(),
         53 => "i".to_string(),
@@ -124,8 +117,7 @@ pub fn compute_gasteiger_charges(mol: &mut AcMolecule) -> Result<(), String> {
     // Get parameters for each atom
     let atom_params: Vec<&GasParam> = gas_types
         .iter()
-        .enumerate()
-        .map(|(_i, t)| {
+        .map(|t| {
             find_gas_params(t, &params).unwrap_or_else(|| {
                 // Fallback: use default hydrogen params
                 find_gas_params("h", &params).unwrap_or(&params[0])

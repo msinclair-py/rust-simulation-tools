@@ -61,15 +61,9 @@ static N_GAUSSIANS: [(f64, f64, f64); 3] = [
     (-0.005806, 2.0, 2.4),
 ];
 
-static O_GAUSSIANS: [(f64, f64, f64); 2] = [
-    (0.280962, 5.0, 0.847918),
-    (0.081430, 7.0, 1.445071),
-];
+static O_GAUSSIANS: [(f64, f64, f64); 2] = [(0.280962, 5.0, 0.847918), (0.081430, 7.0, 1.445071)];
 
-static F_GAUSSIANS: [(f64, f64, f64); 2] = [
-    (0.242079, 4.8, 0.93),
-    (0.003607, 4.6, 1.66),
-];
+static F_GAUSSIANS: [(f64, f64, f64); 2] = [(0.242079, 4.8, 0.93), (0.003607, 4.6, 1.66)];
 
 static P_GAUSSIANS: [(f64, f64, f64); 3] = [
     (-0.031827, 6.0, 1.474323),
@@ -83,144 +77,236 @@ static S_GAUSSIANS: [(f64, f64, f64); 3] = [
     (0.012334, 13.557336, 2.009173),
 ];
 
-static CL_GAUSSIANS: [(f64, f64, f64); 2] = [
-    (0.094243, 4.0, 1.3),
-    (0.027168, 4.0, 2.1),
-];
+static CL_GAUSSIANS: [(f64, f64, f64); 2] = [(0.094243, 4.0, 1.3), (0.027168, 4.0, 2.1)];
 
-static BR_GAUSSIANS: [(f64, f64, f64); 2] = [
-    (0.066685, 4.0, 1.5),
-    (0.025568, 4.0, 2.3),
-];
+static BR_GAUSSIANS: [(f64, f64, f64); 2] = [(0.066685, 4.0, 1.5), (0.025568, 4.0, 2.3)];
 
-static I_GAUSSIANS: [(f64, f64, f64); 2] = [
-    (0.004361, 2.3, 1.8),
-    (0.015706, 3.0, 2.24),
-];
+static I_GAUSSIANS: [(f64, f64, f64); 2] = [(0.004361, 2.3, 1.8), (0.015706, 3.0, 2.24)];
 
 static EMPTY_GAUSSIANS: [(f64, f64, f64); 0] = [];
 
 // Parameter table indexed by atomic number
+#[allow(clippy::approx_constant)]
 static AM1_PARAMS: [Option<Am1Element>; 54] = {
     const NONE: Option<Am1Element> = None;
     let mut table = [NONE; 54];
 
     // H (Z=1)
     table[1] = Some(Am1Element {
-        atomic_number: 1, symbol: "H", core_charge: 1, n_orbitals: 1,
+        atomic_number: 1,
+        symbol: "H",
+        core_charge: 1,
+        n_orbitals: 1,
         heat_of_form: 52.102,
-        uss: -11.396427, upp: 0.0,
-        zeta_s: 1.188078, zeta_p: 0.0,
-        beta_s: -6.173787, beta_p: 0.0,
-        gss: 12.848, gsp: 0.0, gpp: 0.0, gp2: 0.0, hsp: 0.0,
+        uss: -11.396427,
+        upp: 0.0,
+        zeta_s: 1.188078,
+        zeta_p: 0.0,
+        beta_s: -6.173787,
+        beta_p: 0.0,
+        gss: 12.848,
+        gsp: 0.0,
+        gpp: 0.0,
+        gp2: 0.0,
+        hsp: 0.0,
         alpha: 2.882324,
         gaussians: &H_GAUSSIANS,
     });
 
     // C (Z=6)
     table[6] = Some(Am1Element {
-        atomic_number: 6, symbol: "C", core_charge: 4, n_orbitals: 4,
+        atomic_number: 6,
+        symbol: "C",
+        core_charge: 4,
+        n_orbitals: 4,
         heat_of_form: 170.89,
-        uss: -52.028658, upp: -39.614239,
-        zeta_s: 1.808665, zeta_p: 1.685116,
-        beta_s: -15.715783, beta_p: -7.719283,
-        gss: 12.23, gsp: 11.47, gpp: 11.08, gp2: 9.84, hsp: 2.43,
+        uss: -52.028658,
+        upp: -39.614239,
+        zeta_s: 1.808665,
+        zeta_p: 1.685116,
+        beta_s: -15.715783,
+        beta_p: -7.719283,
+        gss: 12.23,
+        gsp: 11.47,
+        gpp: 11.08,
+        gp2: 9.84,
+        hsp: 2.43,
         alpha: 2.648274,
         gaussians: &C_GAUSSIANS,
     });
 
     // N (Z=7)
     table[7] = Some(Am1Element {
-        atomic_number: 7, symbol: "N", core_charge: 5, n_orbitals: 4,
+        atomic_number: 7,
+        symbol: "N",
+        core_charge: 5,
+        n_orbitals: 4,
         heat_of_form: 113.0,
-        uss: -71.86, upp: -57.167581,
-        zeta_s: 2.31541, zeta_p: 2.15794,
-        beta_s: -20.29911, beta_p: -18.238666,
-        gss: 13.59, gsp: 12.66, gpp: 12.98, gp2: 11.59, hsp: 3.14,
+        uss: -71.86,
+        upp: -57.167581,
+        zeta_s: 2.31541,
+        zeta_p: 2.15794,
+        beta_s: -20.29911,
+        beta_p: -18.238666,
+        gss: 13.59,
+        gsp: 12.66,
+        gpp: 12.98,
+        gp2: 11.59,
+        hsp: 3.14,
         alpha: 2.947286,
         gaussians: &N_GAUSSIANS,
     });
 
     // O (Z=8)
     table[8] = Some(Am1Element {
-        atomic_number: 8, symbol: "O", core_charge: 6, n_orbitals: 4,
+        atomic_number: 8,
+        symbol: "O",
+        core_charge: 6,
+        n_orbitals: 4,
         heat_of_form: 59.559,
-        uss: -97.83, upp: -78.26238,
-        zeta_s: 3.108032, zeta_p: 2.524039,
-        beta_s: -29.272773, beta_p: -29.272773,
-        gss: 15.42, gsp: 14.48, gpp: 14.52, gp2: 12.98, hsp: 3.94,
+        uss: -97.83,
+        upp: -78.26238,
+        zeta_s: 3.108032,
+        zeta_p: 2.524039,
+        beta_s: -29.272773,
+        beta_p: -29.272773,
+        gss: 15.42,
+        gsp: 14.48,
+        gpp: 14.52,
+        gp2: 12.98,
+        hsp: 3.94,
         alpha: 4.455371,
         gaussians: &O_GAUSSIANS,
     });
 
     // F (Z=9)
     table[9] = Some(Am1Element {
-        atomic_number: 9, symbol: "F", core_charge: 7, n_orbitals: 4,
+        atomic_number: 9,
+        symbol: "F",
+        core_charge: 7,
+        n_orbitals: 4,
         heat_of_form: 18.89,
-        uss: -136.105579, upp: -104.889885,
-        zeta_s: 3.770082, zeta_p: 2.49467,
-        beta_s: -69.590277, beta_p: -27.92236,
-        gss: 16.92, gsp: 17.25, gpp: 16.71, gp2: 14.91, hsp: 4.83,
+        uss: -136.105579,
+        upp: -104.889885,
+        zeta_s: 3.770082,
+        zeta_p: 2.49467,
+        beta_s: -69.590277,
+        beta_p: -27.92236,
+        gss: 16.92,
+        gsp: 17.25,
+        gpp: 16.71,
+        gp2: 14.91,
+        hsp: 4.83,
         alpha: 5.5178,
         gaussians: &F_GAUSSIANS,
     });
 
     // P (Z=15)
     table[15] = Some(Am1Element {
-        atomic_number: 15, symbol: "P", core_charge: 5, n_orbitals: 4,
+        atomic_number: 15,
+        symbol: "P",
+        core_charge: 5,
+        n_orbitals: 4,
         heat_of_form: 75.57,
-        uss: -42.029863, upp: -34.030709,
-        zeta_s: 1.98128, zeta_p: 1.87515,
-        beta_s: -6.353764, beta_p: -6.590709,
-        gss: 11.560005, gsp: 5.237449, gpp: 7.877589, gp2: 7.307648, hsp: 0.779238,
+        uss: -42.029863,
+        upp: -34.030709,
+        zeta_s: 1.98128,
+        zeta_p: 1.87515,
+        beta_s: -6.353764,
+        beta_p: -6.590709,
+        gss: 11.560005,
+        gsp: 5.237449,
+        gpp: 7.877589,
+        gp2: 7.307648,
+        hsp: 0.779238,
         alpha: 2.455322,
         gaussians: &P_GAUSSIANS,
     });
 
     // S (Z=16)
     table[16] = Some(Am1Element {
-        atomic_number: 16, symbol: "S", core_charge: 6, n_orbitals: 4,
+        atomic_number: 16,
+        symbol: "S",
+        core_charge: 6,
+        n_orbitals: 4,
         heat_of_form: 66.4,
-        uss: -56.694056, upp: -48.717049,
-        zeta_s: 2.366515, zeta_p: 1.667263,
-        beta_s: -3.920566, beta_p: -7.905278,
-        gss: 11.786329, gsp: 8.663127, gpp: 10.039308, gp2: 7.781688, hsp: 2.532137,
+        uss: -56.694056,
+        upp: -48.717049,
+        zeta_s: 2.366515,
+        zeta_p: 1.667263,
+        beta_s: -3.920566,
+        beta_p: -7.905278,
+        gss: 11.786329,
+        gsp: 8.663127,
+        gpp: 10.039308,
+        gp2: 7.781688,
+        hsp: 2.532137,
         alpha: 2.461648,
         gaussians: &S_GAUSSIANS,
     });
 
     // Cl (Z=17)
     table[17] = Some(Am1Element {
-        atomic_number: 17, symbol: "Cl", core_charge: 7, n_orbitals: 4,
+        atomic_number: 17,
+        symbol: "Cl",
+        core_charge: 7,
+        n_orbitals: 4,
         heat_of_form: 28.99,
-        uss: -111.613948, upp: -76.640107,
-        zeta_s: 3.631376, zeta_p: 2.076799,
-        beta_s: -24.59467, beta_p: -14.637216,
-        gss: 15.03, gsp: 13.16, gpp: 11.3, gp2: 9.97, hsp: 2.42,
+        uss: -111.613948,
+        upp: -76.640107,
+        zeta_s: 3.631376,
+        zeta_p: 2.076799,
+        beta_s: -24.59467,
+        beta_p: -14.637216,
+        gss: 15.03,
+        gsp: 13.16,
+        gpp: 11.3,
+        gp2: 9.97,
+        hsp: 2.42,
         alpha: 2.919368,
         gaussians: &CL_GAUSSIANS,
     });
 
     // Br (Z=35)
     table[35] = Some(Am1Element {
-        atomic_number: 35, symbol: "Br", core_charge: 7, n_orbitals: 4,
+        atomic_number: 35,
+        symbol: "Br",
+        core_charge: 7,
+        n_orbitals: 4,
         heat_of_form: 26.74,
-        uss: -104.656063, upp: -74.930052,
-        zeta_s: 3.064133, zeta_p: 2.038333,
-        beta_s: -19.39988, beta_p: -8.957195,
-        gss: 15.036440, gsp: 13.034682, gpp: 11.276325, gp2: 9.854426, hsp: 2.455868,
+        uss: -104.656063,
+        upp: -74.930052,
+        zeta_s: 3.064133,
+        zeta_p: 2.038333,
+        beta_s: -19.39988,
+        beta_p: -8.957195,
+        gss: 15.036440,
+        gsp: 13.034682,
+        gpp: 11.276325,
+        gp2: 9.854426,
+        hsp: 2.455868,
         alpha: 2.576546,
         gaussians: &BR_GAUSSIANS,
     });
 
     // I (Z=53)
     table[53] = Some(Am1Element {
-        atomic_number: 53, symbol: "I", core_charge: 7, n_orbitals: 4,
+        atomic_number: 53,
+        symbol: "I",
+        core_charge: 7,
+        n_orbitals: 4,
         heat_of_form: 25.517,
-        uss: -103.589663, upp: -74.429997,
-        zeta_s: 2.102858, zeta_p: 2.161153,
-        beta_s: -8.443327, beta_p: -6.323405,
-        gss: 15.040449, gsp: 13.056558, gpp: 11.147784, gp2: 9.914091, hsp: 2.456382,
+        uss: -103.589663,
+        upp: -74.429997,
+        zeta_s: 2.102858,
+        zeta_p: 2.161153,
+        beta_s: -8.443327,
+        beta_p: -6.323405,
+        gss: 15.040449,
+        gsp: 13.056558,
+        gpp: 11.147784,
+        gp2: 9.914091,
+        hsp: 2.456382,
         alpha: 2.299424,
         gaussians: &I_GAUSSIANS,
     });

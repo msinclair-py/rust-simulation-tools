@@ -265,16 +265,10 @@ impl ForceFieldParams {
     /// Look up improper dihedral parameters with wildcard matching.
     ///
     /// In AMBER convention, `t3` is the central atom type.
-    pub fn find_improper(
-        &self,
-        t1: &str,
-        t2: &str,
-        t3: &str,
-        t4: &str,
-    ) -> Option<&ImproperParam> {
-        self.improper_params.iter().find(|p| {
-            improper_matches(&p.type1, &p.type2, &p.type3, &p.type4, t1, t2, t3, t4)
-        })
+    pub fn find_improper(&self, t1: &str, t2: &str, t3: &str, t4: &str) -> Option<&ImproperParam> {
+        self.improper_params
+            .iter()
+            .find(|p| improper_matches(&p.type1, &p.type2, &p.type3, &p.type4, t1, t2, t3, t4))
     }
 
     /// Look up Lennard-Jones parameters for an atom type, following equivalences.

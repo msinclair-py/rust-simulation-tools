@@ -194,8 +194,7 @@ impl NeighborList {
                                 // Minimum image distance squared.
                                 let mut r2 = 0.0f64;
                                 for dim in 0..3 {
-                                    let mut d = positions[atom_i][dim]
-                                        - positions[atom_j][dim];
+                                    let mut d = positions[atom_i][dim] - positions[atom_j][dim];
                                     d -= (d / box_dims[dim]).round() * box_dims[dim];
                                     r2 += d * d;
                                 }
@@ -268,11 +267,7 @@ impl NeighborList {
     ///
     /// * `positions` - Current Cartesian coordinates of all atoms.
     /// * `box_dims`  - Orthorhombic box dimensions `[Lx, Ly, Lz]`.
-    pub fn update_if_needed(
-        &mut self,
-        positions: &[[f64; 3]],
-        box_dims: &[f64; 3],
-    ) {
+    pub fn update_if_needed(&mut self, positions: &[[f64; 3]], box_dims: &[f64; 3]) {
         if self.needs_rebuild(positions) {
             self.build(positions, box_dims);
         }
@@ -318,11 +313,7 @@ mod tests {
     #[test]
     fn pair_ordering_i_lt_j() {
         let mut nlist = NeighborList::new(100.0, 0.0);
-        let positions = [
-            [1.0, 1.0, 1.0],
-            [2.0, 1.0, 1.0],
-            [3.0, 1.0, 1.0],
-        ];
+        let positions = [[1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [3.0, 1.0, 1.0]];
         let box_dims = [200.0, 200.0, 200.0];
         nlist.build(&positions, &box_dims);
         for &(i, j) in &nlist.pairs {
@@ -345,11 +336,7 @@ mod tests {
         let mut sorted = nlist.pairs.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(
-            nlist.pairs.len(),
-            sorted.len(),
-            "duplicate pairs detected"
-        );
+        assert_eq!(nlist.pairs.len(), sorted.len(), "duplicate pairs detected");
     }
 
     #[test]
@@ -429,10 +416,7 @@ mod tests {
     fn small_box_single_cell() {
         // Box so small that only 1 cell in each dimension.
         let mut nlist = NeighborList::new(10.0, 2.0);
-        let positions = [
-            [1.0, 1.0, 1.0],
-            [3.0, 1.0, 1.0],
-        ];
+        let positions = [[1.0, 1.0, 1.0], [3.0, 1.0, 1.0]];
         let box_dims = [5.0, 5.0, 5.0];
         nlist.build(&positions, &box_dims);
         assert_eq!(nlist.pairs.len(), 1);
