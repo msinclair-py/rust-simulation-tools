@@ -192,7 +192,7 @@ fn build_section_map(lines: &[&str]) -> HashMap<(String, String), (usize, usize)
             if let Some(dot_unit_pos) = rest.find(".unit.") {
                 let unit_name = &rest[..dot_unit_pos];
                 let after_unit = &rest[dot_unit_pos + 6..]; // skip ".unit."
-                // Section name is everything up to the first space (the type declaration).
+                                                            // Section name is everything up to the first space (the type declaration).
                 let section_name = after_unit.split_whitespace().next().unwrap_or(after_unit);
                 headers.push((i, unit_name.to_string(), section_name.to_string()));
             }
@@ -395,26 +395,23 @@ fn parse_connect(
         if trimmed.is_empty() {
             continue;
         }
-        let v: usize = trimmed
-            .parse()
-            .map_err(|e| format!("connect section for '{}': bad value '{}': {}", unit_name, trimmed, e))?;
+        let v: usize = trimmed.parse().map_err(|e| {
+            format!(
+                "connect section for '{}': bad value '{}': {}",
+                unit_name, trimmed, e
+            )
+        })?;
         values.push(v);
     }
 
-    let head = values.first().copied().and_then(|v| {
-        if v == 0 {
-            None
-        } else {
-            Some(v - 1)
-        }
-    });
-    let tail = values.get(1).copied().and_then(|v| {
-        if v == 0 {
-            None
-        } else {
-            Some(v - 1)
-        }
-    });
+    let head = values
+        .first()
+        .copied()
+        .and_then(|v| if v == 0 { None } else { Some(v - 1) });
+    let tail = values
+        .get(1)
+        .copied()
+        .and_then(|v| if v == 0 { None } else { Some(v - 1) });
 
     Ok((head, tail))
 }
@@ -555,9 +552,12 @@ fn parse_boundbox(
         if trimmed.is_empty() {
             continue;
         }
-        let v: f64 = trimmed
-            .parse()
-            .map_err(|e| format!("boundbox section for '{}': bad value '{}': {}", unit_name, trimmed, e))?;
+        let v: f64 = trimmed.parse().map_err(|e| {
+            format!(
+                "boundbox section for '{}': bad value '{}': {}",
+                unit_name, trimmed, e
+            )
+        })?;
         values.push(v);
     }
 

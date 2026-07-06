@@ -185,10 +185,8 @@ fn stencil_at(
         + (ey_p * potential[idx_yp] + ey_m * potential[idx_ym]) * inv_hy2
         + (ez_p * potential[idx_zp] + ez_m * potential[idx_zm]) * inv_hz2;
 
-    let diag = (ex_p + ex_m) * inv_hx2
-        + (ey_p + ey_m) * inv_hy2
-        + (ez_p + ez_m) * inv_hz2
-        + kappa_sq[idx];
+    let diag =
+        (ex_p + ex_m) * inv_hx2 + (ey_p + ey_m) * inv_hy2 + (ez_p + ez_m) * inv_hz2 + kappa_sq[idx];
 
     (neighbor_sum, diag)
 }
@@ -255,8 +253,7 @@ fn sor_smooth(
                     move |&tz| {
                         // Safety: each thread only reads neighbors (opposite color,
                         // not being written) and writes to its own color points.
-                        let potential =
-                            unsafe { std::slice::from_raw_parts_mut(ptr.0, n) };
+                        let potential = unsafe { std::slice::from_raw_parts_mut(ptr.0, n) };
 
                         let mut local_rms = 0.0;
                         let mut local_count = 0u64;
@@ -575,7 +572,13 @@ fn restrict(fine: &[f64], fine_dims: &[usize; 3]) -> (Vec<f64>, [usize; 3]) {
 /// The `scale` parameter is multiplied into every output value, allowing the caller
 /// to fuse post-restriction scaling (e.g. the (h_fine/h_coarse)² = 0.25 factor)
 /// into the restriction pass, eliminating an extra loop over the coarse data.
-fn restrict_into(fine: &[f64], fine_dims: &[usize; 3], coarse_out: &mut [f64], coarse_dims: &[usize; 3], scale: f64) {
+fn restrict_into(
+    fine: &[f64],
+    fine_dims: &[usize; 3],
+    coarse_out: &mut [f64],
+    coarse_dims: &[usize; 3],
+    scale: f64,
+) {
     let cnx = coarse_dims[0];
     let cny = coarse_dims[1];
     let cnz = coarse_dims[2];
@@ -815,7 +818,7 @@ fn build_multigrid_levels(
         levels.push(MultigridLevel {
             coarse_grid: PbGrid::descriptor(coarse_dims, coarse_spacing, grid.origin),
             coarse_dielectrics: coarse_diel,
-            coarse_kappa: coarse_kappa,
+            coarse_kappa,
             coarse_omega,
             fine_dims: current_dims,
             fine_residual_buf: vec![0.0; fine_n],

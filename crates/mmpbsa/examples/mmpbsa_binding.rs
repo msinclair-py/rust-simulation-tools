@@ -13,6 +13,7 @@
 //!     --receptor-residues 0-165 \
 //!     --ligand-residues 166-240
 //! ```
+#![allow(clippy::needless_borrow)]
 
 use rst_core::amber::prmtop::parse_prmtop;
 use rst_mmpbsa::binding::{

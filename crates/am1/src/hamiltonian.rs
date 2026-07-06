@@ -32,7 +32,7 @@ pub fn build_core_hamiltonian(
     let mut h = DMatrix::zeros(n, n);
 
     // Diagonal one-center terms: orbital energies U_ss, U_pp
-    for (_i, atom_a) in mol.atoms.iter().enumerate() {
+    for atom_a in mol.atoms.iter() {
         let pa = atom_a.params;
         let offset = atom_a.basis_offset;
 
@@ -73,9 +73,8 @@ pub fn build_core_hamiltonian(
                 for mu in 0..na {
                     for nu in mu..na {
                         // V_AB(mu, nu) = -Z_B * (mu_A nu_A | s_B s_B)
-                        let integral = crate::two_electron::get_tei_global(
-                            block, pa, pb, &dc, mu, nu, 0, 0,
-                        );
+                        let integral =
+                            crate::two_electron::get_tei_global(block, pa, pb, &dc, mu, nu, 0, 0);
                         h[(offset + mu, offset + nu)] -= zb * integral;
                         if mu != nu {
                             h[(offset + nu, offset + mu)] -= zb * integral;

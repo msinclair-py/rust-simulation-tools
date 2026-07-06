@@ -93,7 +93,11 @@ fn parse_mol_block(lines: &[&str], start_line: usize) -> Result<(SdfMolecule, us
     // Header block: 3 lines
     let name = lines[0].trim().to_string();
     // Line 2 is program/timestamp (ignored)
-    let comment = if n > 2 { lines[2].trim().to_string() } else { String::new() };
+    let comment = if n > 2 {
+        lines[2].trim().to_string()
+    } else {
+        String::new()
+    };
 
     // Counts line (line 4 = index 3)
     let counts_line = lines[3];
@@ -107,15 +111,23 @@ fn parse_mol_block(lines: &[&str], start_line: usize) -> Result<(SdfMolecule, us
 
     // V2000 counts line is fixed-format: aaabbblllfffcccsssxxxrrrpppiiimmmvvvvvv
     // First 3 chars = num_atoms, next 3 = num_bonds
-    let num_atoms: usize = counts_line[0..3]
-        .trim()
-        .parse()
-        .map_err(|e| format!("Line {}: bad atom count '{}': {}", start_line + 4, &counts_line[0..3], e))?;
+    let num_atoms: usize = counts_line[0..3].trim().parse().map_err(|e| {
+        format!(
+            "Line {}: bad atom count '{}': {}",
+            start_line + 4,
+            &counts_line[0..3],
+            e
+        )
+    })?;
 
-    let num_bonds: usize = counts_line[3..6]
-        .trim()
-        .parse()
-        .map_err(|e| format!("Line {}: bad bond count '{}': {}", start_line + 4, &counts_line[3..6], e))?;
+    let num_bonds: usize = counts_line[3..6].trim().parse().map_err(|e| {
+        format!(
+            "Line {}: bad bond count '{}': {}",
+            start_line + 4,
+            &counts_line[3..6],
+            e
+        )
+    })?;
 
     // Check for V2000 tag
     if counts_line.contains("V3000") {
@@ -151,14 +163,20 @@ fn parse_mol_block(lines: &[&str], start_line: usize) -> Result<(SdfMolecule, us
             if fields.len() < 4 {
                 return Err(format!(
                     "Atom line {} too short ({} chars, {} fields): '{}'",
-                    line_num, line.len(), fields.len(), line.trim()
+                    line_num,
+                    line.len(),
+                    fields.len(),
+                    line.trim()
                 ));
             }
-            let x: f64 = fields[0].parse()
+            let x: f64 = fields[0]
+                .parse()
                 .map_err(|e| format!("Atom line {}: bad x '{}': {}", line_num, fields[0], e))?;
-            let y: f64 = fields[1].parse()
+            let y: f64 = fields[1]
+                .parse()
                 .map_err(|e| format!("Atom line {}: bad y '{}': {}", line_num, fields[1], e))?;
-            let z: f64 = fields[2].parse()
+            let z: f64 = fields[2]
+                .parse()
                 .map_err(|e| format!("Atom line {}: bad z '{}': {}", line_num, fields[2], e))?;
             let element = fields[3].trim().to_string();
 
@@ -178,11 +196,17 @@ fn parse_mol_block(lines: &[&str], start_line: usize) -> Result<(SdfMolecule, us
             continue;
         }
 
-        let x: f64 = line[0..10].trim().parse()
+        let x: f64 = line[0..10]
+            .trim()
+            .parse()
             .map_err(|e| format!("Atom line {}: bad x '{}': {}", line_num, &line[0..10], e))?;
-        let y: f64 = line[10..20].trim().parse()
+        let y: f64 = line[10..20]
+            .trim()
+            .parse()
             .map_err(|e| format!("Atom line {}: bad y '{}': {}", line_num, &line[10..20], e))?;
-        let z: f64 = line[20..30].trim().parse()
+        let z: f64 = line[20..30]
+            .trim()
+            .parse()
             .map_err(|e| format!("Atom line {}: bad z '{}': {}", line_num, &line[20..30], e))?;
 
         let element = line[31..34].trim().to_string();
@@ -228,19 +252,30 @@ fn parse_mol_block(lines: &[&str], start_line: usize) -> Result<(SdfMolecule, us
             if fields.len() < 3 {
                 return Err(format!(
                     "Bond line {} too short: '{}'",
-                    line_num, line.trim()
+                    line_num,
+                    line.trim()
                 ));
             }
-            let a1: usize = fields[0].parse()
+            let a1: usize = fields[0]
+                .parse()
                 .map_err(|e| format!("Bond line {}: bad atom1 '{}': {}", line_num, fields[0], e))?;
-            let a2: usize = fields[1].parse()
+            let a2: usize = fields[1]
+                .parse()
                 .map_err(|e| format!("Bond line {}: bad atom2 '{}': {}", line_num, fields[1], e))?;
-            let bt: u8 = fields[2].parse()
+            let bt: u8 = fields[2]
+                .parse()
                 .map_err(|e| format!("Bond line {}: bad type '{}': {}", line_num, fields[2], e))?;
-            let st: u8 = if fields.len() > 3 { fields[3].parse().unwrap_or(0) } else { 0 };
+            let st: u8 = if fields.len() > 3 {
+                fields[3].parse().unwrap_or(0)
+            } else {
+                0
+            };
 
             if a1 == 0 || a2 == 0 {
-                return Err(format!("Bond line {}: atom index is 0 (expected 1-based)", line_num));
+                return Err(format!(
+                    "Bond line {}: atom index is 0 (expected 1-based)",
+                    line_num
+                ));
             }
             bonds.push(SdfBond {
                 atom1: a1 - 1,
@@ -251,11 +286,17 @@ fn parse_mol_block(lines: &[&str], start_line: usize) -> Result<(SdfMolecule, us
             continue;
         }
 
-        let a1: usize = line[0..3].trim().parse()
+        let a1: usize = line[0..3]
+            .trim()
+            .parse()
             .map_err(|e| format!("Bond line {}: bad atom1 '{}': {}", line_num, &line[0..3], e))?;
-        let a2: usize = line[3..6].trim().parse()
+        let a2: usize = line[3..6]
+            .trim()
+            .parse()
             .map_err(|e| format!("Bond line {}: bad atom2 '{}': {}", line_num, &line[3..6], e))?;
-        let bt: u8 = line[6..9].trim().parse()
+        let bt: u8 = line[6..9]
+            .trim()
+            .parse()
             .map_err(|e| format!("Bond line {}: bad type '{}': {}", line_num, &line[6..9], e))?;
         let st: u8 = if line.len() > 12 {
             line[9..12].trim().parse().unwrap_or(0)
@@ -264,7 +305,10 @@ fn parse_mol_block(lines: &[&str], start_line: usize) -> Result<(SdfMolecule, us
         };
 
         if a1 == 0 || a2 == 0 {
-            return Err(format!("Bond line {}: atom index is 0 (expected 1-based)", line_num));
+            return Err(format!(
+                "Bond line {}: atom index is 0 (expected 1-based)",
+                line_num
+            ));
         }
 
         bonds.push(SdfBond {
@@ -280,13 +324,17 @@ fn parse_mol_block(lines: &[&str], start_line: usize) -> Result<(SdfMolecule, us
         if bond.atom1 >= atoms.len() {
             return Err(format!(
                 "Bond {} references atom1 index {} but molecule has only {} atoms",
-                i + 1, bond.atom1, atoms.len()
+                i + 1,
+                bond.atom1,
+                atoms.len()
             ));
         }
         if bond.atom2 >= atoms.len() {
             return Err(format!(
                 "Bond {} references atom2 index {} but molecule has only {} atoms",
-                i + 1, bond.atom2, atoms.len()
+                i + 1,
+                bond.atom2,
+                atoms.len()
             ));
         }
     }
@@ -308,9 +356,10 @@ fn parse_mol_block(lines: &[&str], start_line: usize) -> Result<(SdfMolecule, us
                     let idx_pos = 3 + j * 2;
                     let val_pos = 4 + j * 2;
                     if val_pos < parts.len() {
-                        if let (Ok(atom_idx), Ok(charge)) =
-                            (parts[idx_pos].parse::<usize>(), parts[val_pos].parse::<i32>())
-                        {
+                        if let (Ok(atom_idx), Ok(charge)) = (
+                            parts[idx_pos].parse::<usize>(),
+                            parts[val_pos].parse::<i32>(),
+                        ) {
                             if atom_idx >= 1 && atom_idx <= atoms.len() {
                                 atoms[atom_idx - 1].charge = charge;
                             }
@@ -327,6 +376,7 @@ fn parse_mol_block(lines: &[&str], start_line: usize) -> Result<(SdfMolecule, us
 
     // Parse SDF properties (between M  END and $$$$)
     let mut prop_name = String::new();
+    #[allow(clippy::mut_range_bound)]
     for i in consumed..n {
         let line = lines[i];
         let trimmed = line.trim();

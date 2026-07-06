@@ -2,6 +2,11 @@
 //!
 //! Parses ATOMTYPE_GFF2.DEF and ATOMTYPE_BCC.DEF, then matches each atom
 //! against the rules to assign atom types. First matching rule wins.
+#![allow(
+    clippy::manual_strip,
+    clippy::collapsible_if,
+    clippy::unnecessary_map_or
+)]
 
 use crate::data;
 use crate::molecule::{AcMolecule, AromaticType, BondOrder};
@@ -319,7 +324,10 @@ fn count_bond_type_for_atom(mol: &AcMolecule, atom_idx: usize, bond_type: &str) 
 fn bond_matches_type(order: &BondOrder, bond_type: &str) -> bool {
     match bond_type {
         // Lowercase (inclusive)
-        "sb" => matches!(order, BondOrder::Single | BondOrder::Aromatic | BondOrder::Amide | BondOrder::Deloc),
+        "sb" => matches!(
+            order,
+            BondOrder::Single | BondOrder::Aromatic | BondOrder::Amide | BondOrder::Deloc
+        ),
         "db" => matches!(order, BondOrder::Double | BondOrder::Aromatic),
         "tb" => matches!(order, BondOrder::Triple),
         // Uppercase (strict)
@@ -558,7 +566,12 @@ fn parse_neighbor_spec_full(spec: &str) -> NeighborSpec {
 ///
 /// `from_idx` is the atom that this neighbor is bonded to (the predecessor).
 /// This is needed for bond-with-predecessor constraints like `[db']`.
-fn neighbor_matches_spec(mol: &AcMolecule, from_idx: usize, neighbor_idx: usize, spec: &NeighborSpec) -> bool {
+fn neighbor_matches_spec(
+    mol: &AcMolecule,
+    from_idx: usize,
+    neighbor_idx: usize,
+    spec: &NeighborSpec,
+) -> bool {
     let neighbor = &mol.atoms[neighbor_idx];
 
     // Check element

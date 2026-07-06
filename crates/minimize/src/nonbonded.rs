@@ -172,11 +172,7 @@ fn lj_ab(topology: &AmberTopology, i: usize, j: usize) -> (f64, f64) {
 /// Returns `(dx, dy, dz, r2)` where `dx, dy, dz` point from atom `j`
 /// to atom `i` (i.e. `pos_i - pos_j`) after applying minimum image.
 #[inline]
-fn min_image_dr(
-    pos_i: &[f64; 3],
-    pos_j: &[f64; 3],
-    box_dims: &[f64; 3],
-) -> (f64, f64, f64, f64) {
+fn min_image_dr(pos_i: &[f64; 3], pos_j: &[f64; 3], box_dims: &[f64; 3]) -> (f64, f64, f64, f64) {
     let mut dx = pos_i[0] - pos_j[0];
     let mut dy = pos_i[1] - pos_j[1];
     let mut dz = pos_i[2] - pos_j[2];
@@ -202,10 +198,7 @@ fn erfc_approx(x: f64) -> f64 {
     let t3 = t2 * t;
     let t4 = t3 * t;
     let t5 = t4 * t;
-    let poly = 0.254_829_592 * t
-        - 0.284_496_736 * t2
-        + 1.421_413_741 * t3
-        - 1.453_152_027 * t4
+    let poly = 0.254_829_592 * t - 0.284_496_736 * t2 + 1.421_413_741 * t3 - 1.453_152_027 * t4
         + 1.061_405_429 * t5;
     poly * (-x * x).exp()
 }
@@ -245,8 +238,7 @@ pub fn compute_nonbonded_forces(
     ewald_alpha: f64,
 ) -> (f64, f64, f64, f64) {
     let cutoff_sq = neighbor_list.cutoff * neighbor_list.cutoff;
-    let two_alpha_over_sqrt_pi =
-        2.0 * ewald_alpha * std::f64::consts::FRAC_2_SQRT_PI * 0.5;
+    let two_alpha_over_sqrt_pi = 2.0 * ewald_alpha * std::f64::consts::FRAC_2_SQRT_PI * 0.5;
     // Note: FRAC_2_SQRT_PI = 2/sqrt(pi), so 2*alpha/sqrt(pi) = alpha * FRAC_2_SQRT_PI
     let alpha_sq = ewald_alpha * ewald_alpha;
 
@@ -282,8 +274,8 @@ pub fn compute_nonbonded_forces(
                 vdw_14_energy += e_lj;
 
                 // Force magnitude from LJ: F/r = (12*A/r^14 - 6*B/r^8) / scnb
-                let f_lj = (12.0 * a * inv_r12 - 6.0 * b * inv_r6)
-                    * inv_r * inv_r / nb_params.scnb_14;
+                let f_lj =
+                    (12.0 * a * inv_r12 - 6.0 * b * inv_r6) * inv_r * inv_r / nb_params.scnb_14;
 
                 // Scaled Coulomb 1-4 (full Coulomb, no Ewald splitting for 1-4).
                 let qi = topology.charges_amber[i];
@@ -325,8 +317,7 @@ pub fn compute_nonbonded_forces(
         // LJ force magnitude (divided by r for convenience):
         // F_lj = (12*A/r^13 - 6*B/r^7) directed along r_ij
         // F_lj / r = 12*A/r^14 - 6*B/r^8
-        let f_lj_over_r =
-            (12.0 * a * inv_r12 - 6.0 * b * inv_r6) * inv_r * inv_r;
+        let f_lj_over_r = (12.0 * a * inv_r12 - 6.0 * b * inv_r6) * inv_r * inv_r;
 
         // ----- Direct-space Ewald electrostatics -----
         let qi = topology.charges_amber[i];
@@ -341,9 +332,9 @@ pub fn compute_nonbonded_forces(
 
         // F_direct / r = q_i * q_j * [erfc(alpha*r)/r^2 + 2*alpha/sqrt(pi) * exp(-alpha^2*r^2)/r] / r
         //             = q_i * q_j * [erfc(alpha*r)/r^3 + 2*alpha/sqrt(pi) * exp(-alpha^2*r^2)/r^2]
-        let f_elec_over_r = qi * qj
-            * (erfc_val * inv_r * inv_r * inv_r
-                + two_alpha_over_sqrt_pi * exp_val * inv_r * inv_r);
+        let f_elec_over_r = qi
+            * qj
+            * (erfc_val * inv_r * inv_r * inv_r + two_alpha_over_sqrt_pi * exp_val * inv_r * inv_r);
 
         let f_total_over_r = f_lj_over_r + f_elec_over_r;
 
@@ -396,8 +387,7 @@ pub fn compute_nonbonded_forces(
         let e_lj = (a * inv_r12 - b * inv_r6) / nb_params.scnb_14;
         vdw_14_energy += e_lj;
 
-        let f_lj = (12.0 * a * inv_r12 - 6.0 * b * inv_r6)
-            * inv_r * inv_r / nb_params.scnb_14;
+        let f_lj = (12.0 * a * inv_r12 - 6.0 * b * inv_r6) * inv_r * inv_r / nb_params.scnb_14;
 
         let qi = topology.charges_amber[lo];
         let qj = topology.charges_amber[hi];
@@ -504,17 +494,19 @@ mod tests {
         let mut forces = [[0.0f64; 3]; 2];
 
         let (vdw, elec, vdw_14, elec_14) = compute_nonbonded_forces(
-            &top, &positions, &mut forces, &nlist, &params, &box_dims, 0.0,
+            &top,
+            &positions,
+            &mut forces,
+            &nlist,
+            &params,
+            &box_dims,
+            0.0,
         );
 
         // VDW energy should be large and positive (repulsive regime).
         assert!(vdw > 0.0, "vdw energy = {} should be > 0", vdw);
         // No charges, so electrostatic should be zero.
-        assert!(
-            elec.abs() < 1e-15,
-            "elec energy = {} should be ~0",
-            elec
-        );
+        assert!(elec.abs() < 1e-15, "elec energy = {} should be ~0", elec);
         assert!(vdw_14.abs() < 1e-15);
         assert!(elec_14.abs() < 1e-15);
 
@@ -570,7 +562,13 @@ mod tests {
 
         // alpha = 0 => erfc(0) = 1 => full Coulomb (no splitting).
         let (vdw, elec, _, _) = compute_nonbonded_forces(
-            &top, &positions, &mut forces, &nlist, &params, &box_dims, 0.0,
+            &top,
+            &positions,
+            &mut forces,
+            &nlist,
+            &params,
+            &box_dims,
+            0.0,
         );
 
         // E = q_i_amber * q_j_amber / r = 18.2223^2 / 5 = 332.0637 / 5 = 66.41274
@@ -612,7 +610,13 @@ mod tests {
         let mut forces = [[0.0f64; 3]; 2];
 
         let (vdw, elec, vdw_14, elec_14) = compute_nonbonded_forces(
-            &top, &positions, &mut forces, &nlist, &params, &box_dims, 0.0,
+            &top,
+            &positions,
+            &mut forces,
+            &nlist,
+            &params,
+            &box_dims,
+            0.0,
         );
 
         // Excluded pair: all energies and forces should be zero.
@@ -665,7 +669,13 @@ mod tests {
         let mut forces = [[0.0f64; 3]; 4];
 
         let (vdw, elec, vdw_14, elec_14) = compute_nonbonded_forces(
-            &top, &positions, &mut forces, &nlist, &params, &box_dims, 0.0,
+            &top,
+            &positions,
+            &mut forces,
+            &nlist,
+            &params,
+            &box_dims,
+            0.0,
         );
 
         // Regular VDW and elec should be zero (all pairs excluded).
@@ -721,13 +731,25 @@ mod tests {
         // Full Coulomb (alpha=0).
         let mut forces_full = [[0.0f64; 3]; 2];
         let (_, elec_full, _, _) = compute_nonbonded_forces(
-            &top, &positions, &mut forces_full, &nlist, &params, &box_dims, 0.0,
+            &top,
+            &positions,
+            &mut forces_full,
+            &nlist,
+            &params,
+            &box_dims,
+            0.0,
         );
 
         // Ewald split (alpha = 0.3).
         let mut forces_ewald = [[0.0f64; 3]; 2];
         let (_, elec_ewald, _, _) = compute_nonbonded_forces(
-            &top, &positions, &mut forces_ewald, &nlist, &params, &box_dims, 0.3,
+            &top,
+            &positions,
+            &mut forces_ewald,
+            &nlist,
+            &params,
+            &box_dims,
+            0.3,
         );
 
         assert!(
@@ -748,11 +770,7 @@ mod tests {
         top.nb_parm_index = Arc::new(vec![1]);
         top.charges_amber = vec![18.2223, -9.111, 4.556];
 
-        let positions = [
-            [10.0, 15.0, 15.0],
-            [13.0, 17.0, 14.0],
-            [11.0, 12.0, 18.0],
-        ];
+        let positions = [[10.0, 15.0, 15.0], [13.0, 17.0, 14.0], [11.0, 12.0, 18.0]];
         let box_dims = [30.0, 30.0, 30.0];
 
         let mut nlist = NeighborList::new(14.0, 0.0);
@@ -761,7 +779,13 @@ mod tests {
         let mut forces = [[0.0f64; 3]; 3];
 
         compute_nonbonded_forces(
-            &top, &positions, &mut forces, &nlist, &params, &box_dims, 0.2,
+            &top,
+            &positions,
+            &mut forces,
+            &nlist,
+            &params,
+            &box_dims,
+            0.2,
         );
 
         let total_x: f64 = forces.iter().map(|f| f[0]).sum();
@@ -831,7 +855,13 @@ mod tests {
         let mut forces = [[0.0f64; 3]; 2];
 
         let (_, elec, _, _) = compute_nonbonded_forces(
-            &top, &positions, &mut forces, &nlist, &params, &box_dims, 0.0,
+            &top,
+            &positions,
+            &mut forces,
+            &nlist,
+            &params,
+            &box_dims,
+            0.0,
         );
 
         // E = qi*qj/r = 18.2223 * (-18.2223) / 4 = -332.0637 / 4 = -83.016

@@ -60,7 +60,10 @@ pub fn run_antechamber(
     // Step 1: Ring detection
     let graph = rst_core::graph::MolGraph::new(
         mol.atoms.len(),
-        &mol.bonds.iter().map(|b| (b.atom1, b.atom2)).collect::<Vec<_>>(),
+        &mol.bonds
+            .iter()
+            .map(|b| (b.atom1, b.atom2))
+            .collect::<Vec<_>>(),
     );
     let rings = graph.find_rings(9);
 
@@ -75,8 +78,7 @@ pub fn run_antechamber(
             let a1 = ring.atoms[i];
             let a2 = ring.atoms[(i + 1) % ring.atoms.len()];
             for bond in &mut mol.bonds {
-                if (bond.atom1 == a1 && bond.atom2 == a2)
-                    || (bond.atom1 == a2 && bond.atom2 == a1)
+                if (bond.atom1 == a1 && bond.atom2 == a2) || (bond.atom1 == a2 && bond.atom2 == a1)
                 {
                     bond.in_ring = true;
                 }

@@ -37,8 +37,8 @@ fn debug_benzene_perfect_symmetry() {
         let dx = coords[i][0] - coords[j][0];
         let dy = coords[i][1] - coords[j][1];
         let dz = coords[i][2] - coords[j][2];
-        let d = (dx*dx + dy*dy + dz*dz).sqrt();
-        println!("  C{}-C{}: {:.10} A", i+1, j+1, d);
+        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+        println!("  C{}-C{}: {:.10} A", i + 1, j + 1, d);
     }
 
     println!("\nC-H bond distances:");
@@ -47,8 +47,8 @@ fn debug_benzene_perfect_symmetry() {
         let dx = coords[i][0] - coords[h][0];
         let dy = coords[i][1] - coords[h][1];
         let dz = coords[i][2] - coords[h][2];
-        let d = (dx*dx + dy*dy + dz*dz).sqrt();
-        println!("  C{}-H{}: {:.10} A", i+1, h+1, d);
+        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+        println!("  C{}-H{}: {:.10} A", i + 1, h + 1, d);
     }
 
     let result = compute_am1(&atomic_numbers, &coords, 0, None).unwrap();
@@ -57,29 +57,42 @@ fn debug_benzene_perfect_symmetry() {
     println!("\nCharges (perfect D6h benzene):");
     for (i, q) in result.charges.iter().enumerate() {
         let elem = if i < 6 { "C" } else { "H" };
-        println!("  {}{}:  {:.10}", elem, i+1, q);
+        println!("  {}{}:  {:.10}", elem, i + 1, q);
     }
 
     // Check symmetry of charges
     let c_charges: Vec<f64> = result.charges[..6].to_vec();
     let c_mean = c_charges.iter().sum::<f64>() / 6.0;
-    let c_max_dev = c_charges.iter().map(|c| (c - c_mean).abs()).fold(0.0_f64, f64::max);
-    println!("\nC charge mean: {:.10}, max deviation: {:.10}", c_mean, c_max_dev);
+    let c_max_dev = c_charges
+        .iter()
+        .map(|c| (c - c_mean).abs())
+        .fold(0.0_f64, f64::max);
+    println!(
+        "\nC charge mean: {:.10}, max deviation: {:.10}",
+        c_mean, c_max_dev
+    );
 
     let h_charges: Vec<f64> = result.charges[6..].to_vec();
     let h_mean = h_charges.iter().sum::<f64>() / 6.0;
-    let h_max_dev = h_charges.iter().map(|h| (h - h_mean).abs()).fold(0.0_f64, f64::max);
-    println!("H charge mean: {:.10}, max deviation: {:.10}", h_mean, h_max_dev);
+    let h_max_dev = h_charges
+        .iter()
+        .map(|h| (h - h_mean).abs())
+        .fold(0.0_f64, f64::max);
+    println!(
+        "H charge mean: {:.10}, max deviation: {:.10}",
+        h_mean, h_max_dev
+    );
 
     println!("\nDensity matrix diagonal (C atoms):");
     for i in 0..6 {
         let off = i * 4;
-        println!("  C{}: s={:.10}, px={:.10}, py={:.10}, pz={:.10}",
-            i+1,
+        println!(
+            "  C{}: s={:.10}, px={:.10}, py={:.10}, pz={:.10}",
+            i + 1,
             result.density[(off, off)],
-            result.density[(off+1, off+1)],
-            result.density[(off+2, off+2)],
-            result.density[(off+3, off+3)],
+            result.density[(off + 1, off + 1)],
+            result.density[(off + 2, off + 2)],
+            result.density[(off + 3, off + 3)],
         );
     }
 
@@ -89,13 +102,19 @@ fn debug_benzene_perfect_symmetry() {
     let mut pz_pops = Vec::new();
     for i in 0..6 {
         let off = i * 4;
-        let pz = result.density[(off+3, off+3)];
+        let pz = result.density[(off + 3, off + 3)];
         pz_pops.push(pz);
-        println!("  C{}: pz = {:.10}", i+1, pz);
+        println!("  C{}: pz = {:.10}", i + 1, pz);
     }
     let pz_mean = pz_pops.iter().sum::<f64>() / 6.0;
-    let pz_max_dev = pz_pops.iter().map(|p| (p - pz_mean).abs()).fold(0.0_f64, f64::max);
-    println!("pz mean: {:.10}, max deviation: {:.10}", pz_mean, pz_max_dev);
+    let pz_max_dev = pz_pops
+        .iter()
+        .map(|p| (p - pz_mean).abs())
+        .fold(0.0_f64, f64::max);
+    println!(
+        "pz mean: {:.10}, max deviation: {:.10}",
+        pz_mean, pz_max_dev
+    );
 
     // For a perfect benzene, all C charges should be identical
     // Tolerance should be very tight since the geometry is exact
@@ -133,12 +152,12 @@ fn debug_benzene_core_hamiltonian() {
         let dx = coords[i][0] - coords[j][0];
         let dy = coords[i][1] - coords[j][1];
         let dz = coords[i][2] - coords[j][2];
-        let d = (dx*dx + dy*dy + dz*dz).sqrt() as f64;
+        let d = (dx * dx + dy * dy + dz * dz).sqrt();
         cc_dists.push((i, j, d));
     }
     println!("\nC-C bond distances:");
     for (i, j, d) in &cc_dists {
-        println!("  C{}-C{}: {:.6} A", i+1, j+1, d);
+        println!("  C{}-C{}: {:.6} A", i + 1, j + 1, d);
     }
 
     // Check C-H distances
@@ -147,8 +166,8 @@ fn debug_benzene_core_hamiltonian() {
         let dx = coords[i][0] - coords[h][0];
         let dy = coords[i][1] - coords[h][1];
         let dz = coords[i][2] - coords[h][2];
-        let d: f64 = (dx*dx + dy*dy + dz*dz).sqrt();
-        println!("  C{}-H{}: {:.6} A", i+1, h+1, d);
+        let d: f64 = (dx * dx + dy * dy + dz * dz).sqrt();
+        println!("  C{}-H{}: {:.6} A", i + 1, h + 1, d);
     }
 
     // Run the calculation
@@ -158,7 +177,7 @@ fn debug_benzene_core_hamiltonian() {
     println!("\nCharges:");
     for (i, q) in result.charges.iter().enumerate() {
         let elem = if i < 6 { "C" } else { "H" };
-        println!("  {}{}:  {:.6}", elem, i+1, q);
+        println!("  {}{}:  {:.6}", elem, i + 1, q);
     }
 
     // Check symmetry of the density matrix
@@ -167,26 +186,27 @@ fn debug_benzene_core_hamiltonian() {
     println!("\nDensity matrix diagonal (C atoms):");
     for i in 0..6 {
         let off = i * 4;
-        println!("  C{}: s={:.6}, px={:.6}, py={:.6}, pz={:.6}",
-            i+1,
+        println!(
+            "  C{}: s={:.6}, px={:.6}, py={:.6}, pz={:.6}",
+            i + 1,
             result.density[(off, off)],
-            result.density[(off+1, off+1)],
-            result.density[(off+2, off+2)],
-            result.density[(off+3, off+3)],
+            result.density[(off + 1, off + 1)],
+            result.density[(off + 2, off + 2)],
+            result.density[(off + 3, off + 3)],
         );
     }
 
     println!("\nDensity matrix diagonal (H atoms):");
     for i in 0..6 {
         let off = 24 + i; // H atoms start at basis 24
-        println!("  H{}: s={:.6}", i+7, result.density[(off, off)]);
+        println!("  H{}: s={:.6}", i + 7, result.density[(off, off)]);
     }
 
     // Check total population per C atom (should be same for all)
     println!("\nTotal electron population per C atom:");
     for i in 0..6 {
         let off = i * 4;
-        let pop: f64 = (0..4).map(|k| result.density[(off+k, off+k)]).sum();
-        println!("  C{}: {:.6} (charge = {:.6})", i+1, pop, 4.0 - pop);
+        let pop: f64 = (0..4).map(|k| result.density[(off + k, off + k)]).sum();
+        println!("  C{}: {:.6} (charge = {:.6})", i + 1, pop, 4.0 - pop);
     }
 }

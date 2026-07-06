@@ -241,14 +241,8 @@ fn format_conect_records(bonds: &[PdbWriteBond]) -> String {
     // Group bonds by central atom (serial1)
     let mut bond_map: HashMap<usize, Vec<usize>> = HashMap::new();
     for bond in bonds {
-        bond_map
-            .entry(bond.serial1)
-            .or_default()
-            .push(bond.serial2);
-        bond_map
-            .entry(bond.serial2)
-            .or_default()
-            .push(bond.serial1);
+        bond_map.entry(bond.serial1).or_default().push(bond.serial2);
+        bond_map.entry(bond.serial2).or_default().push(bond.serial1);
     }
 
     // Sort by central atom serial for deterministic output
@@ -288,12 +282,7 @@ fn assign_serials(atoms: &[PdbWriteAtom]) -> Vec<usize> {
         (1..=atoms.len()).collect()
     } else {
         // Use provided serials, auto-assigning only where serial == 0
-        let mut next_serial = atoms
-            .iter()
-            .map(|a| a.serial)
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let mut next_serial = atoms.iter().map(|a| a.serial).max().unwrap_or(0) + 1;
 
         atoms
             .iter()

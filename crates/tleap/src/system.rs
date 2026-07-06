@@ -422,7 +422,10 @@ impl System {
     ///
     /// Panics if the system contains no atoms.
     pub fn bounding_box(&self) -> ([f64; 3], [f64; 3]) {
-        assert!(!self.atoms.is_empty(), "bounding_box called on empty system");
+        assert!(
+            !self.atoms.is_empty(),
+            "bounding_box called on empty system"
+        );
 
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];

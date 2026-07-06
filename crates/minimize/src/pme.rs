@@ -251,9 +251,7 @@ fn fft3d_forward(
             for iy in 0..ny {
                 row_buf[iy] = data[ix * ny * nz + iy * nz + iz];
             }
-            plans
-                .forward_y
-                .process_with_scratch(&mut row_buf, scratch);
+            plans.forward_y.process_with_scratch(&mut row_buf, scratch);
             // Scatter
             for iy in 0..ny {
                 data[ix * ny * nz + iy * nz + iz] = row_buf[iy];
@@ -270,9 +268,7 @@ fn fft3d_forward(
             for ix in 0..nx {
                 row_buf[ix] = data[ix * ny * nz + iy * nz + iz];
             }
-            plans
-                .forward_x
-                .process_with_scratch(&mut row_buf, scratch);
+            plans.forward_x.process_with_scratch(&mut row_buf, scratch);
             for ix in 0..nx {
                 data[ix * ny * nz + iy * nz + iz] = row_buf[ix];
             }
@@ -302,9 +298,7 @@ fn fft3d_inverse(
             for ix in 0..nx {
                 row_buf[ix] = data[ix * ny * nz + iy * nz + iz];
             }
-            plans
-                .inverse_x
-                .process_with_scratch(&mut row_buf, scratch);
+            plans.inverse_x.process_with_scratch(&mut row_buf, scratch);
             for ix in 0..nx {
                 data[ix * ny * nz + iy * nz + iz] = row_buf[ix];
             }
@@ -320,9 +314,7 @@ fn fft3d_inverse(
             for iy in 0..ny {
                 row_buf[iy] = data[ix * ny * nz + iy * nz + iz];
             }
-            plans
-                .inverse_y
-                .process_with_scratch(&mut row_buf, scratch);
+            plans.inverse_y.process_with_scratch(&mut row_buf, scratch);
             for iy in 0..ny {
                 data[ix * ny * nz + iy * nz + iz] = row_buf[iy];
             }
@@ -388,11 +380,7 @@ fn bspline_moduli_squared(n: usize, order: usize) -> Vec<f64> {
 ///
 /// where `k = 2*pi*(mx/box_x, my/box_y, mz/box_z)` and the `(0,0,0)` point
 /// is set to zero (no net-charge correction needed for neutral systems).
-fn compute_influence_function(
-    dims: [usize; 3],
-    box_dims: [f64; 3],
-    alpha: f64,
-) -> Vec<f64> {
+fn compute_influence_function(dims: [usize; 3], box_dims: [f64; 3], alpha: f64) -> Vec<f64> {
     let [nx, ny, nz] = dims;
     let total = nx * ny * nz;
 
@@ -504,12 +492,7 @@ impl PmeCalculator {
     /// # Panics
     ///
     /// Panics if `charges.len() != n_atoms` or if `cutoff <= 0`.
-    pub fn new(
-        box_dims: [f64; 3],
-        cutoff: f64,
-        n_atoms: usize,
-        charges: &[f64],
-    ) -> Self {
+    pub fn new(box_dims: [f64; 3], cutoff: f64, n_atoms: usize, charges: &[f64]) -> Self {
         assert_eq!(
             charges.len(),
             n_atoms,
@@ -581,8 +564,7 @@ impl PmeCalculator {
             || (self.current_box[1] - box_dims[1]).abs() > 1.0e-10
             || (self.current_box[2] - box_dims[2]).abs() > 1.0e-10
         {
-            self.bc_grid =
-                compute_influence_function(self.grid_dims, *box_dims, self.alpha);
+            self.bc_grid = compute_influence_function(self.grid_dims, *box_dims, self.alpha);
             self.current_box = *box_dims;
         }
     }
@@ -669,10 +651,7 @@ impl PmeCalculator {
 
             // Multiply Q(k) by G(k) for the inverse transform.
             // The result after iFFT will be the convolution = potential on grid.
-            self.fft_grid[i] = Complex64::new(
-                q_re * self.bc_grid[i],
-                q_im * self.bc_grid[i],
-            );
+            self.fft_grid[i] = Complex64::new(q_re * self.bc_grid[i], q_im * self.bc_grid[i]);
         }
         e_recip *= energy_prefactor;
 
@@ -722,12 +701,7 @@ impl PmeCalculator {
     /// Each atom's charge is distributed over a 4x4x4 neighborhood of grid
     /// points using the product of 1D B-spline weights.
     #[inline]
-    fn spread_charges(
-        &mut self,
-        positions: &[[f64; 3]],
-        charges: &[f64],
-        box_dims: &[f64; 3],
-    ) {
+    fn spread_charges(&mut self, positions: &[[f64; 3]], charges: &[f64], box_dims: &[f64; 3]) {
         let [nx, ny, nz] = self.grid_dims;
         let nx_f = nx as f64;
         let ny_f = ny as f64;
@@ -871,6 +845,7 @@ impl PmeCalculator {
 // ============================================================================
 
 #[cfg(test)]
+#[allow(clippy::identity_op, clippy::erasing_op)]
 mod tests {
     use super::*;
 
@@ -898,7 +873,7 @@ mod tests {
     fn test_is_smooth() {
         assert!(is_smooth(1));
         assert!(is_smooth(2));
-        assert!(is_smooth(6));   // 2 * 3
+        assert!(is_smooth(6)); // 2 * 3
         assert!(is_smooth(210)); // 2 * 3 * 5 * 7
         assert!(!is_smooth(11));
         assert!(!is_smooth(13));
@@ -945,7 +920,7 @@ mod tests {
     fn test_bspline4_boundary_values() {
         assert!((bspline4(0.0) - 0.0).abs() < TOL);
         assert!((bspline4(4.0) - 0.0).abs() < TOL); // M_4(4) = 0 (open interval)
-        // M_4(2) = maximum, should be 4/6 = 2/3
+                                                    // M_4(2) = maximum, should be 4/6 = 2/3
         assert!(
             (bspline4(2.0) - 2.0 / 3.0).abs() < TOL,
             "M_4(2) = {} expected {}",
@@ -1319,12 +1294,7 @@ mod tests {
         pme.spread_charges(&positions, &charges, &box_dims);
 
         for (i, &v) in pme.charge_grid.iter().enumerate() {
-            assert!(
-                v >= -1e-15,
-                "Negative grid value at index {}: {}",
-                i,
-                v,
-            );
+            assert!(v >= -1e-15, "Negative grid value at index {}: {}", i, v,);
         }
     }
 
@@ -1354,10 +1324,7 @@ mod tests {
             .flat_map(|iy| (0..nz).map(move |iz| (iy, iz)))
             .map(|(iy, iz)| pme.charge_grid[(nx - 1) * ny * nz + iy * nz + iz])
             .sum();
-        assert!(
-            last_x_slice_sum > 0.0,
-            "No charge wrapped to last x slice",
-        );
+        assert!(last_x_slice_sum > 0.0, "No charge wrapped to last x slice",);
     }
 
     // ------------------------------------------------------------------
@@ -1561,7 +1528,10 @@ mod tests {
 
         pme.update_box(&[20.0, 20.0, 20.0]);
 
-        assert_eq!(pme.bc_grid, old_bc, "BC grid changed when box was identical");
+        assert_eq!(
+            pme.bc_grid, old_bc,
+            "BC grid changed when box was identical"
+        );
     }
 
     // ------------------------------------------------------------------
@@ -1593,19 +1563,11 @@ mod tests {
                 pos_minus[atom][dim] -= h;
 
                 let mut f_dummy = [[0.0; 3]; 3];
-                let e_plus = pme.compute_reciprocal_forces(
-                    &pos_plus,
-                    &charges,
-                    &box_dims,
-                    &mut f_dummy,
-                );
+                let e_plus =
+                    pme.compute_reciprocal_forces(&pos_plus, &charges, &box_dims, &mut f_dummy);
                 f_dummy = [[0.0; 3]; 3];
-                let e_minus = pme.compute_reciprocal_forces(
-                    &pos_minus,
-                    &charges,
-                    &box_dims,
-                    &mut f_dummy,
-                );
+                let e_minus =
+                    pme.compute_reciprocal_forces(&pos_minus, &charges, &box_dims, &mut f_dummy);
 
                 let numerical_force = -(e_plus - e_minus) / (2.0 * h);
                 let analytical_force = forces[atom][dim];

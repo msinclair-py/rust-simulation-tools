@@ -2509,25 +2509,19 @@ impl PySystemBuilder {
 
     /// Load the Lipid21 force field.
     fn load_lipid21(&mut self) -> PyResult<()> {
-        self.inner
-            .load_lipid21()
-            .map_err(PyValueError::new_err)?;
+        self.inner.load_lipid21().map_err(PyValueError::new_err)?;
         Ok(())
     }
 
     /// Load the GAFF2 general force field.
     fn load_gaff2(&mut self) -> PyResult<()> {
-        self.inner
-            .load_gaff2()
-            .map_err(PyValueError::new_err)?;
+        self.inner.load_gaff2().map_err(PyValueError::new_err)?;
         Ok(())
     }
 
     /// Load the OPC water model and associated ion parameters.
     fn load_water_opc(&mut self) -> PyResult<()> {
-        self.inner
-            .load_water_opc()
-            .map_err(PyValueError::new_err)?;
+        self.inner.load_water_opc().map_err(PyValueError::new_err)?;
         Ok(())
     }
 
@@ -2613,12 +2607,7 @@ impl PySystemBuilder {
     /// * `buffer` - Buffer distance in Angstroms on each side (default 12.0).
     /// * `closeness` - Minimum solute-solvent distance in Angstroms (default 1.0).
     #[pyo3(signature = (system, buffer=12.0, closeness=1.0))]
-    fn solvate_box(
-        &self,
-        system: &mut PySystem,
-        buffer: f64,
-        closeness: f64,
-    ) -> PyResult<()> {
+    fn solvate_box(&self, system: &mut PySystem, buffer: f64, closeness: f64) -> PyResult<()> {
         self.inner
             .solvate_box(&mut system.inner, buffer, closeness)
             .map_err(PyValueError::new_err)
@@ -2736,12 +2725,7 @@ impl PySystemBuilder {
     /// * `system` - The system to write.
     /// * `prmtop_path` - Path for the topology file.
     /// * `inpcrd_path` - Path for the coordinate file.
-    fn write_amber(
-        &self,
-        system: &PySystem,
-        prmtop_path: &str,
-        inpcrd_path: &str,
-    ) -> PyResult<()> {
+    fn write_amber(&self, system: &PySystem, prmtop_path: &str, inpcrd_path: &str) -> PyResult<()> {
         self.inner
             .write_prmtop(&system.inner, std::path::Path::new(prmtop_path))
             .map_err(PyIOError::new_err)?;
@@ -2968,10 +2952,7 @@ impl PyMinimizeResult {
     fn __repr__(&self) -> String {
         format!(
             "<MinimizeResult: energy={:.4}, rms={:.6}, cycles={}, converged={}>",
-            self.inner.final_energy,
-            self.inner.final_rms,
-            self.inner.cycles,
-            self.inner.converged
+            self.inner.final_energy, self.inner.final_rms, self.inner.cycles, self.inner.converged
         )
     }
 }
@@ -3001,12 +2982,9 @@ fn minimize_py(
     let topology = parse_prmtop(prmtop_path).map_err(PyIOError::new_err)?;
 
     let (mut positions, mut box_dims) =
-        minimize_io::read_inpcrd(std::path::Path::new(inpcrd_path))
-            .map_err(PyIOError::new_err)?;
+        minimize_io::read_inpcrd(std::path::Path::new(inpcrd_path)).map_err(PyIOError::new_err)?;
 
-    let cfg = config
-        .map(|c| c.inner.clone())
-        .unwrap_or_default();
+    let cfg = config.map(|c| c.inner.clone()).unwrap_or_default();
 
     let result = minimizer::minimize(&topology, &mut positions, &mut box_dims, &cfg)
         .map_err(PyValueError::new_err)?;
@@ -3047,12 +3025,9 @@ fn minimize_topology_py(
     output: Option<&str>,
 ) -> PyResult<PyMinimizeResult> {
     let (mut positions, mut box_dims) =
-        minimize_io::read_inpcrd(std::path::Path::new(inpcrd_path))
-            .map_err(PyIOError::new_err)?;
+        minimize_io::read_inpcrd(std::path::Path::new(inpcrd_path)).map_err(PyIOError::new_err)?;
 
-    let cfg = config
-        .map(|c| c.inner.clone())
-        .unwrap_or_default();
+    let cfg = config.map(|c| c.inner.clone()).unwrap_or_default();
 
     let result = minimizer::minimize(&topology.inner, &mut positions, &mut box_dims, &cfg)
         .map_err(PyValueError::new_err)?;
@@ -3193,16 +3168,14 @@ fn parameterize_ligand_py(
 
     let ac_mol = match ext.as_str() {
         "sdf" | "mol" => {
-            let mols = rst_core::sdf::parse_sdf_file(path)
-                .map_err(PyIOError::new_err)?;
+            let mols = rst_core::sdf::parse_sdf_file(path).map_err(PyIOError::new_err)?;
             if mols.is_empty() {
                 return Err(PyValueError::new_err("No molecules found in SDF file"));
             }
             rst_antechamber::molecule::AcMolecule::from_sdf(&mols[0])
         }
         "mol2" => {
-            let mol2 = rst_core::mol2::parse_mol2_file(path)
-                .map_err(PyIOError::new_err)?;
+            let mol2 = rst_core::mol2::parse_mol2_file(path).map_err(PyIOError::new_err)?;
             rst_antechamber::molecule::AcMolecule::from_mol2(&mol2)
         }
         _ => {
@@ -3229,14 +3202,13 @@ fn parameterize_ligand_py(
         charge_method: method,
     };
 
-    let result = rst_antechamber::run_antechamber(ac_mol, &config)
-        .map_err(PyValueError::new_err)?;
+    let result =
+        rst_antechamber::run_antechamber(ac_mol, &config).map_err(PyValueError::new_err)?;
 
     let mol2_out = rst_antechamber::to_mol2(&result);
 
     // Write mol2 file
-    write_mol2_file(&mol2_out, std::path::Path::new(output_path))
-        .map_err(PyIOError::new_err)?;
+    write_mol2_file(&mol2_out, std::path::Path::new(output_path)).map_err(PyIOError::new_err)?;
 
     Ok(())
 }
@@ -3276,8 +3248,7 @@ fn compute_am1_charges_py<'py>(
         .map(|i| [coord_view[[i, 0]], coord_view[[i, 1]], coord_view[[i, 2]]])
         .collect();
 
-    let charges = rst_am1::compute_am1_charges(&an, &c, charge)
-        .map_err(PyValueError::new_err)?;
+    let charges = rst_am1::compute_am1_charges(&an, &c, charge).map_err(PyValueError::new_err)?;
 
     Ok(charges.to_pyarray_bound(py))
 }

@@ -15,7 +15,7 @@ classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
 ]
-dependencies = ["numpy>=1.26"]
+dependencies = ["numpy>=2.0"]
 
 [tool.maturin]
 features = ["pyo3/extension-module"]

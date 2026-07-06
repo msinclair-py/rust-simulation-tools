@@ -17,22 +17,22 @@ use nalgebra::DMatrix;
 // We index from 0 here for convenience: FACTORIAL[n] = n!
 // ============================================================================
 const FACTORIAL: [f64; 16] = [
-    1.0,                    // 0!
-    1.0,                    // 1!
-    2.0,                    // 2!
-    6.0,                    // 3!
-    24.0,                   // 4!
-    120.0,                  // 5!
-    720.0,                  // 6!
-    5040.0,                 // 7!
-    40320.0,                // 8!
-    362880.0,               // 9!
-    3628800.0,              // 10!
-    39916800.0,             // 11!
-    479001600.0,            // 12!
-    6227020800.0,           // 13!
-    87178291200.0,          // 14!
-    1307674368000.0,        // 15!
+    1.0,             // 0!
+    1.0,             // 1!
+    2.0,             // 2!
+    6.0,             // 3!
+    24.0,            // 4!
+    120.0,           // 5!
+    720.0,           // 6!
+    5040.0,          // 7!
+    40320.0,         // 8!
+    362880.0,        // 9!
+    3628800.0,       // 10!
+    39916800.0,      // 11!
+    479001600.0,     // 12!
+    6227020800.0,    // 13!
+    87178291200.0,   // 14!
+    1307674368000.0, // 15!
 ];
 
 /// B integral values for zero argument: B_n(0) = 2/(n+1) for even n, 0 for odd n
@@ -85,6 +85,7 @@ fn compute_a_integrals(ntotal: usize, alpha: f64) -> Vec<f64> {
 /// - Small argument: power series expansion
 ///
 /// Returns array B[1]..B[ntotal+1], 1-indexed (SQM convention).
+#[allow(clippy::manual_memcpy)]
 fn compute_b_integrals(ntotal: usize, beta: f64) -> Vec<f64> {
     let mut b = vec![0.0; ntotal + 2];
     let absx = beta.abs();
@@ -195,6 +196,7 @@ fn ibinom(n: usize, k: usize) -> i64 {
 /// beta  = zeta_b * R (dimensionless)
 ///
 /// This is a direct translation of CalculateOverlap from SQM slater_overlap.F90
+#[allow(clippy::too_many_arguments)]
 fn calculate_overlap(
     na: usize,
     la: usize,
@@ -421,6 +423,7 @@ struct LocalOverlaps {
 /// - n_orb_b: number of orbitals on atom B
 /// - nqn_b: principal quantum number for atom B
 /// - r_bohr: internuclear distance in bohr
+#[allow(clippy::too_many_arguments)]
 fn compute_local_overlaps(
     zeta_s_a: f64,
     zeta_p_a: f64,
@@ -604,11 +607,13 @@ mod tests {
         // H atom: 1s orbital, zeta_s = 1.188078
         let nqn = 1;
         let local = compute_local_overlaps(
-            1.188078, 0.0, 1, nqn,
-            1.188078, 0.0, 1, nqn,
-            0.0, // zero distance
+            1.188078, 0.0, 1, nqn, 1.188078, 0.0, 1, nqn, 0.0, // zero distance
         );
-        assert!((local.ss - 1.0).abs() < 1.0e-10, "H self-overlap ss should be 1.0, got {}", local.ss);
+        assert!(
+            (local.ss - 1.0).abs() < 1.0e-10,
+            "H self-overlap ss should be 1.0, got {}",
+            local.ss
+        );
     }
 
     /// Test H-H overlap at a typical bond distance.
@@ -619,16 +624,20 @@ mod tests {
         let zeta_h = 1.188078;
         let nqn = 1;
 
-        let local = compute_local_overlaps(
-            zeta_h, 0.0, 1, nqn,
-            zeta_h, 0.0, 1, nqn,
-            r_bohr,
-        );
+        let local = compute_local_overlaps(zeta_h, 0.0, 1, nqn, zeta_h, 0.0, 1, nqn, r_bohr);
 
         // For two 1s STOs with equal exponents at this distance,
         // the overlap should be positive and less than 1
-        assert!(local.ss > 0.0, "H-H overlap should be positive, got {}", local.ss);
-        assert!(local.ss < 1.0, "H-H overlap should be less than 1, got {}", local.ss);
+        assert!(
+            local.ss > 0.0,
+            "H-H overlap should be positive, got {}",
+            local.ss
+        );
+        assert!(
+            local.ss < 1.0,
+            "H-H overlap should be less than 1, got {}",
+            local.ss
+        );
 
         // Known value for 1s-1s overlap with zeta=1.188078 at R=1.398 bohr:
         // approximately 0.75-0.80
@@ -645,8 +654,8 @@ mod tests {
         let zeta_s_h = 1.188078;
 
         let local = compute_local_overlaps(
-            zeta_s_c, zeta_p_c, 4, 2,  // C: n=2
-            zeta_s_h, 0.0, 1, 1,       // H: n=1
+            zeta_s_c, zeta_p_c, 4, 2, // C: n=2
+            zeta_s_h, 0.0, 1, 1, // H: n=1
             r_bohr,
         );
 
@@ -655,9 +664,15 @@ mod tests {
         println!("  ps  = {:.6}", local.ps);
 
         // s-s overlap between C(2s) and H(1s) should be nonzero
-        assert!(local.ss.abs() > 0.01, "C-H ss overlap should be significant");
+        assert!(
+            local.ss.abs() > 0.01,
+            "C-H ss overlap should be significant"
+        );
         // p_sigma-s overlap should also be nonzero
-        assert!(local.ps.abs() > 0.01, "C-H ps overlap should be significant");
+        assert!(
+            local.ps.abs() > 0.01,
+            "C-H ps overlap should be significant"
+        );
     }
 
     /// Test that the overlap matrix is symmetric in the global frame.
@@ -672,16 +687,10 @@ mod tests {
     #[test]
     fn test_overlap_symmetry() {
         let r_bohr = 2.0;
-        let local_ab = compute_local_overlaps(
-            1.808665, 1.685116, 4, 2,
-            3.108032, 2.524039, 4, 2,
-            r_bohr,
-        );
-        let local_ba = compute_local_overlaps(
-            3.108032, 2.524039, 4, 2,
-            1.808665, 1.685116, 4, 2,
-            r_bohr,
-        );
+        let local_ab =
+            compute_local_overlaps(1.808665, 1.685116, 4, 2, 3.108032, 2.524039, 4, 2, r_bohr);
+        let local_ba =
+            compute_local_overlaps(3.108032, 2.524039, 4, 2, 1.808665, 1.685116, 4, 2, r_bohr);
 
         // S(A,B) = S(B,A)^T in the local frame
         assert!(
@@ -724,33 +733,34 @@ mod tests {
         // Verify against the direct Mulliken integral computation.
         // Cross-check by computing with slightly different exponents
         // and verifying continuity.
-        let local = compute_local_overlaps(
-            zeta, 0.0, 4, 2,
-            zeta, 0.0, 4, 2,
-            r_bohr,
-        );
+        let local = compute_local_overlaps(zeta, 0.0, 4, 2, zeta, 0.0, 4, 2, r_bohr);
 
         // The overlap must be between 0 and 1
-        assert!(local.ss > 0.0 && local.ss < 1.0,
-            "2s-2s overlap should be in (0,1), got {}", local.ss);
+        assert!(
+            local.ss > 0.0 && local.ss < 1.0,
+            "2s-2s overlap should be in (0,1), got {}",
+            local.ss
+        );
 
         // Verify against slightly perturbed exponents (continuity)
         let eps = 1.0e-6;
-        let local_pert = compute_local_overlaps(
-            zeta + eps, 0.0, 4, 2,
-            zeta, 0.0, 4, 2,
-            r_bohr,
+        let local_pert = compute_local_overlaps(zeta + eps, 0.0, 4, 2, zeta, 0.0, 4, 2, r_bohr);
+        assert!(
+            (local.ss - local_pert.ss).abs() < 1.0e-4,
+            "2s-2s overlap should be continuous in exponents"
         );
-        assert!((local.ss - local_pert.ss).abs() < 1.0e-4,
-            "2s-2s overlap should be continuous in exponents");
 
-        println!("2s-2s overlap (zeta={}, R={} bohr): {:.10}", zeta, r_bohr, local.ss);
+        println!(
+            "2s-2s overlap (zeta={}, R={} bohr): {:.10}",
+            zeta, r_bohr, local.ss
+        );
     }
 
     /// Test equal exponents for 1s-1s against the known analytical formula.
     /// For two 1s STOs with equal exponent zeta at distance R (bohr):
     /// S = (1 + zeta*R + (zeta*R)^2/3) * exp(-zeta*R)
     #[test]
+    #[allow(clippy::unnecessary_cast)]
     fn test_1s_1s_equal_exponents() {
         let zeta = 1.5;
         let r_bohr = 2.0;
@@ -758,11 +768,7 @@ mod tests {
 
         let analytical = (1.0 + p + p * p / 3.0) * (-p as f64).exp();
 
-        let local = compute_local_overlaps(
-            zeta, 0.0, 1, 1,
-            zeta, 0.0, 1, 1,
-            r_bohr,
-        );
+        let local = compute_local_overlaps(zeta, 0.0, 1, 1, zeta, 0.0, 1, 1, r_bohr);
 
         assert!(
             (local.ss - analytical).abs() < 1.0e-10,

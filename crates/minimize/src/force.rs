@@ -135,12 +135,7 @@ impl ForceContext {
         let (neighbor_list, pme, use_pbc) = if let Some(dims) = box_dims {
             let mut nlist = NeighborList::new(cutoff, NEIGHBOR_LIST_SKIN);
             nlist.build(positions, &dims);
-            let pme = PmeCalculator::new(
-                dims,
-                cutoff,
-                topology.n_atoms,
-                &topology.charges_amber,
-            );
+            let pme = PmeCalculator::new(dims, cutoff, topology.n_atoms, &topology.charges_amber);
             (nlist, Some(pme), true)
         } else {
             // Vacuum: create a placeholder neighbor list that won't be used.

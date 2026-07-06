@@ -135,19 +135,29 @@ fn test_methanol_pipeline() {
     println!("  Total charge: {:.6}", total_charge);
 
     assert_eq!(mol.atoms.len(), 6);
-    assert!(total_charge.abs() < 0.01, "Total charge should be ~0, got {}", total_charge);
+    assert!(
+        total_charge.abs() < 0.01,
+        "Total charge should be ~0, got {}",
+        total_charge
+    );
 
     // GAFF2 types
-    assert_eq!(mol.atoms[0].gaff2_type, "c3");  // C sp3
-    assert_eq!(mol.atoms[1].gaff2_type, "oh");  // O hydroxyl
+    assert_eq!(mol.atoms[0].gaff2_type, "c3"); // C sp3
+    assert_eq!(mol.atoms[1].gaff2_type, "oh"); // O hydroxyl
 
     // BCC types
-    assert_eq!(mol.atoms[0].bcc_type, 11);  // C sp3
-    assert_eq!(mol.atoms[1].bcc_type, 31);  // O generic
-    for i in 2..6 { assert_eq!(mol.atoms[i].bcc_type, 91); }  // H
+    assert_eq!(mol.atoms[0].bcc_type, 11); // C sp3
+    assert_eq!(mol.atoms[1].bcc_type, 31); // O generic
+    for i in 2..6 {
+        assert_eq!(mol.atoms[i].bcc_type, 91);
+    } // H
 
     // O should be negative, C slightly positive after BCC
-    assert!(mol.atoms[1].charge < -0.3, "O charge should be < -0.3, got {}", mol.atoms[1].charge);
+    assert!(
+        mol.atoms[1].charge < -0.3,
+        "O charge should be < -0.3, got {}",
+        mol.atoms[1].charge
+    );
 }
 
 #[test]
@@ -170,22 +180,30 @@ fn test_acetic_acid_pipeline() {
     println!("  Total charge: {:.6}", total_charge);
 
     assert_eq!(mol.atoms.len(), 8);
-    assert!(total_charge.abs() < 0.01, "Total charge should be ~0, got {}", total_charge);
+    assert!(
+        total_charge.abs() < 0.01,
+        "Total charge should be ~0, got {}",
+        total_charge
+    );
 
     // GAFF2 types
-    assert_eq!(mol.atoms[0].gaff2_type, "c3");  // methyl C
-    assert_eq!(mol.atoms[1].gaff2_type, "c");   // carbonyl C
-    assert_eq!(mol.atoms[2].gaff2_type, "o");   // =O
-    assert_eq!(mol.atoms[3].gaff2_type, "oh");  // -OH
+    assert_eq!(mol.atoms[0].gaff2_type, "c3"); // methyl C
+    assert_eq!(mol.atoms[1].gaff2_type, "c"); // carbonyl C
+    assert_eq!(mol.atoms[2].gaff2_type, "o"); // =O
+    assert_eq!(mol.atoms[3].gaff2_type, "oh"); // -OH
 
     // BCC types
-    assert_eq!(mol.atoms[0].bcc_type, 11);  // C sp3
-    assert_eq!(mol.atoms[1].bcc_type, 14);  // C sp2 with O1 neighbor
-    assert_eq!(mol.atoms[2].bcc_type, 32);  // O=, neighbor C has O2
-    assert_eq!(mol.atoms[3].bcc_type, 31);  // O-H
+    assert_eq!(mol.atoms[0].bcc_type, 11); // C sp3
+    assert_eq!(mol.atoms[1].bcc_type, 14); // C sp2 with O1 neighbor
+    assert_eq!(mol.atoms[2].bcc_type, 32); // O=, neighbor C has O2
+    assert_eq!(mol.atoms[3].bcc_type, 31); // O-H
 
     // Carbonyl C should be most positive
-    assert!(mol.atoms[1].charge > 0.5, "Carbonyl C should be > 0.5, got {}", mol.atoms[1].charge);
+    assert!(
+        mol.atoms[1].charge > 0.5,
+        "Carbonyl C should be > 0.5, got {}",
+        mol.atoms[1].charge
+    );
 }
 
 #[test]
@@ -208,7 +226,11 @@ fn test_benzene_pipeline() {
     println!("  Total charge: {:.6}", total_charge);
 
     assert_eq!(mol.atoms.len(), 12);
-    assert!(total_charge.abs() < 0.01, "Total charge should be ~0, got {}", total_charge);
+    assert!(
+        total_charge.abs() < 0.01,
+        "Total charge should be ~0, got {}",
+        total_charge
+    );
 
     // All carbons should be aromatic (ca) with BCC type 16
     for i in 0..6 {
@@ -222,8 +244,14 @@ fn test_benzene_pipeline() {
     }
 
     // Benzene charges should be symmetric: C ~ -0.13, H ~ +0.13
-    assert!((mol.atoms[0].charge - (-0.1298)).abs() < 0.01, "Benzene C charge");
-    assert!((mol.atoms[6].charge - 0.1298).abs() < 0.01, "Benzene H charge");
+    assert!(
+        (mol.atoms[0].charge - (-0.1298)).abs() < 0.01,
+        "Benzene C charge"
+    );
+    assert!(
+        (mol.atoms[6].charge - 0.1298).abs() < 0.01,
+        "Benzene H charge"
+    );
 }
 
 #[test]
@@ -246,17 +274,27 @@ fn test_methylamine_pipeline() {
     println!("  Total charge: {:.6}", total_charge);
 
     assert_eq!(mol.atoms.len(), 7);
-    assert!(total_charge.abs() < 0.01, "Total charge should be ~0, got {}", total_charge);
+    assert!(
+        total_charge.abs() < 0.01,
+        "Total charge should be ~0, got {}",
+        total_charge
+    );
 
     // GAFF2 types
-    assert_eq!(mol.atoms[0].gaff2_type, "c3");  // C sp3
-    assert_eq!(mol.atoms[1].gaff2_type, "n8");  // N amine (sp3, no pi)
+    assert_eq!(mol.atoms[0].gaff2_type, "c3"); // C sp3
+    assert_eq!(mol.atoms[1].gaff2_type, "n8"); // N amine (sp3, no pi)
 
     // BCC types: C=11, N=21 (not 23!), H=91
     assert_eq!(mol.atoms[0].bcc_type, 11);
-    assert_eq!(mol.atoms[1].bcc_type, 21);  // N with 3 bonds, no double bond
-    for i in 2..7 { assert_eq!(mol.atoms[i].bcc_type, 91); }
+    assert_eq!(mol.atoms[1].bcc_type, 21); // N with 3 bonds, no double bond
+    for i in 2..7 {
+        assert_eq!(mol.atoms[i].bcc_type, 91);
+    }
 
     // N should be strongly negative (BCC correction ~ -0.57)
-    assert!(mol.atoms[1].charge < -0.8, "N charge should be < -0.8, got {}", mol.atoms[1].charge);
+    assert!(
+        mol.atoms[1].charge < -0.8,
+        "N charge should be < -0.8, got {}",
+        mol.atoms[1].charge
+    );
 }

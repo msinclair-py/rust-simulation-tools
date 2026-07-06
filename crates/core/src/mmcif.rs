@@ -111,7 +111,9 @@ fn tokenize_cif_line(line: &str) -> Vec<String> {
             let start = i;
             // Scan until closing quote followed by whitespace or end-of-line.
             while i < len {
-                if bytes[i] == b'\'' && (i + 1 >= len || bytes[i + 1] == b' ' || bytes[i + 1] == b'\t') {
+                if bytes[i] == b'\''
+                    && (i + 1 >= len || bytes[i + 1] == b' ' || bytes[i + 1] == b'\t')
+                {
                     break;
                 }
                 i += 1;
@@ -128,7 +130,9 @@ fn tokenize_cif_line(line: &str) -> Vec<String> {
             i += 1; // skip opening quote
             let start = i;
             while i < len {
-                if bytes[i] == b'"' && (i + 1 >= len || bytes[i + 1] == b' ' || bytes[i + 1] == b'\t') {
+                if bytes[i] == b'"'
+                    && (i + 1 >= len || bytes[i + 1] == b' ' || bytes[i + 1] == b'\t')
+                {
                     break;
                 }
                 i += 1;
@@ -283,10 +287,7 @@ fn parse_loop_blocks(lines: &[&str]) -> HashMap<String, LoopBlock> {
                     continue;
                 }
 
-                if t.starts_with('_')
-                    || t.eq_ignore_ascii_case("loop_")
-                    || t.starts_with("data_")
-                {
+                if t.starts_with('_') || t.eq_ignore_ascii_case("loop_") || t.starts_with("data_") {
                     break;
                 }
 
@@ -334,10 +335,7 @@ fn parse_loop_blocks(lines: &[&str]) -> HashMap<String, LoopBlock> {
 
             // If there are leftover tokens that don't fill a complete row,
             // discard them (malformed data).
-            blocks.insert(
-                category,
-                LoopBlock { columns, rows },
-            );
+            blocks.insert(category, LoopBlock { columns, rows });
         } else {
             i += 1;
         }
@@ -367,9 +365,14 @@ fn parse_atom_site(block: &LoopBlock) -> Result<Vec<CifAtom>, String> {
         }
 
         let id_str = block.get(row, "_atom_site.id");
-        let id: usize = id_str
-            .parse()
-            .map_err(|e| format!("_atom_site row {}: bad atom id '{}': {}", row_idx + 1, id_str, e))?;
+        let id: usize = id_str.parse().map_err(|e| {
+            format!(
+                "_atom_site row {}: bad atom id '{}': {}",
+                row_idx + 1,
+                id_str,
+                e
+            )
+        })?;
 
         let name = cif_value(block.get(row, "_atom_site.label_atom_id"));
         let alt_id = cif_value(block.get(row, "_atom_site.label_alt_id"));
@@ -501,11 +504,7 @@ fn parse_oper_list(block: &LoopBlock) -> Result<Vec<SymOp>, String> {
         let mut rotation = [[0.0f64; 3]; 3];
         for r in 0..3 {
             for c in 0..3 {
-                let col_name = format!(
-                    "_pdbx_struct_oper_list.matrix[{}][{}]",
-                    r + 1,
-                    c + 1
-                );
+                let col_name = format!("_pdbx_struct_oper_list.matrix[{}][{}]", r + 1, c + 1);
                 let val_str = block.get(row, &col_name);
                 rotation[r][c] = cif_float(val_str).map_err(|e| {
                     format!(
@@ -560,8 +559,7 @@ fn parse_assembly_gen(block: &LoopBlock, assembly_id: &str) -> Vec<AssemblyGen> 
 
         let oper_expression =
             cif_value(block.get(row, "_pdbx_struct_assembly_gen.oper_expression"));
-        let asym_id_list =
-            cif_value(block.get(row, "_pdbx_struct_assembly_gen.asym_id_list"));
+        let asym_id_list = cif_value(block.get(row, "_pdbx_struct_assembly_gen.asym_id_list"));
 
         let chain_ids: Vec<String> = asym_id_list
             .split(',')
@@ -629,10 +627,7 @@ fn parse_oper_expression(expr: &str) -> Result<Vec<Vec<String>>, String> {
         }
 
         if groups.is_empty() {
-            return Err(format!(
-                "No operation IDs found in expression '{}'",
-                expr
-            ));
+            return Err(format!("No operation IDs found in expression '{}'", expr));
         }
 
         Ok(groups)
@@ -728,9 +723,18 @@ fn expand_oper_expression(groups: &[Vec<String>]) -> Vec<Vec<String>> {
 /// `pos_new = R * pos_old + T`
 fn apply_transform(pos: &[f64; 3], rotation: &[[f64; 3]; 3], translation: &[f64; 3]) -> [f64; 3] {
     [
-        rotation[0][0] * pos[0] + rotation[0][1] * pos[1] + rotation[0][2] * pos[2] + translation[0],
-        rotation[1][0] * pos[0] + rotation[1][1] * pos[1] + rotation[1][2] * pos[2] + translation[1],
-        rotation[2][0] * pos[0] + rotation[2][1] * pos[1] + rotation[2][2] * pos[2] + translation[2],
+        rotation[0][0] * pos[0]
+            + rotation[0][1] * pos[1]
+            + rotation[0][2] * pos[2]
+            + translation[0],
+        rotation[1][0] * pos[0]
+            + rotation[1][1] * pos[1]
+            + rotation[1][2] * pos[2]
+            + translation[1],
+        rotation[2][0] * pos[0]
+            + rotation[2][1] * pos[1]
+            + rotation[2][2] * pos[2]
+            + translation[2],
     ]
 }
 
@@ -840,9 +844,8 @@ fn build_assembly(
                 });
             }
 
-            let combined = combined.ok_or_else(|| {
-                "Empty operation sequence in assembly generation".to_string()
-            })?;
+            let combined = combined
+                .ok_or_else(|| "Empty operation sequence in assembly generation".to_string())?;
 
             let identity = is_identity(&combined);
 

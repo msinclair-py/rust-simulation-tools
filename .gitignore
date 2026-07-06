@@ -1,6 +1,9 @@
 /target
 problem/
 data/
+# Force-field data embedded at compile time via include_str! must be tracked
+!crates/core/data/
+!crates/antechamber/data/
 .DS_Store
 mmpbsa_test/
 *.rlib

@@ -14,11 +14,7 @@ pub fn compute_nuclear_repulsion(mol: &Am1Molecule) -> f64 {
 
     for i in 0..mol.atoms.len() {
         for j in (i + 1)..mol.atoms.len() {
-            energy += core_core_pair(
-                mol.atoms[i].params,
-                mol.atoms[j].params,
-                mol.distance(i, j),
-            );
+            energy += core_core_pair(mol.atoms[i].params, mol.atoms[j].params, mol.distance(i, j));
         }
     }
 

@@ -108,9 +108,19 @@ impl MolGraph {
         let mut visited = vec![false; self.n_atoms];
         visited[start] = true;
 
-        self.dfs_ring_search(start, &mut path, &mut visited, max_size, max_depth, 0, rings, ring_set);
+        self.dfs_ring_search(
+            start,
+            &mut path,
+            &mut visited,
+            max_size,
+            max_depth,
+            0,
+            rings,
+            ring_set,
+        );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dfs_ring_search(
         &self,
         start: usize,
@@ -153,7 +163,16 @@ impl MolGraph {
 
             visited[next] = true;
             path.push(next);
-            self.dfs_ring_search(start, path, visited, max_size, max_depth, depth + 1, rings, ring_set);
+            self.dfs_ring_search(
+                start,
+                path,
+                visited,
+                max_size,
+                max_depth,
+                depth + 1,
+                rings,
+                ring_set,
+            );
             path.pop();
             visited[next] = false;
         }
@@ -168,18 +187,11 @@ impl MolGraph {
         }
 
         // Find position of minimum element
-        let min_pos = atoms
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, &v)| v)
-            .unwrap()
-            .0;
+        let min_pos = atoms.iter().enumerate().min_by_key(|(_, &v)| v).unwrap().0;
 
         // Try both directions from min_pos
         let forward: Vec<usize> = (0..n).map(|i| atoms[(min_pos + i) % n]).collect();
-        let reverse: Vec<usize> = (0..n)
-            .map(|i| atoms[(min_pos + n - i) % n])
-            .collect();
+        let reverse: Vec<usize> = (0..n).map(|i| atoms[(min_pos + n - i) % n]).collect();
 
         if forward <= reverse {
             forward
@@ -231,7 +243,11 @@ impl Ring {
 
         // SVD: the smallest singular value tells us the "thickness" of the point cloud
         let svd = mat.svd(false, false);
-        let min_sv = svd.singular_values.iter().copied().fold(f64::INFINITY, f64::min);
+        let min_sv = svd
+            .singular_values
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
 
         min_sv < tolerance
     }

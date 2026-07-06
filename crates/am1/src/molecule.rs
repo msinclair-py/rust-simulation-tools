@@ -35,11 +35,7 @@ impl Am1Molecule {
     /// * `atomic_numbers` - Atomic numbers for each atom.
     /// * `coords` - Cartesian coordinates in Angstroms, one [x,y,z] per atom.
     /// * `charge` - Net molecular charge.
-    pub fn new(
-        atomic_numbers: &[u8],
-        coords: &[[f64; 3]],
-        charge: i32,
-    ) -> Result<Self, String> {
+    pub fn new(atomic_numbers: &[u8], coords: &[[f64; 3]], charge: i32) -> Result<Self, String> {
         if atomic_numbers.len() != coords.len() {
             return Err(format!(
                 "Number of atomic numbers ({}) does not match coordinates ({})",
@@ -53,9 +49,8 @@ impl Am1Molecule {
         let mut total_electrons: i32 = 0;
 
         for (i, (&z, &pos)) in atomic_numbers.iter().zip(coords.iter()).enumerate() {
-            let p = params::get_params(z).ok_or_else(|| {
-                format!("No AM1 parameters for element Z={} (atom {})", z, i)
-            })?;
+            let p = params::get_params(z)
+                .ok_or_else(|| format!("No AM1 parameters for element Z={} (atom {})", z, i))?;
 
             atoms.push(Am1Atom {
                 atomic_number: z,

@@ -349,8 +349,12 @@ impl AtomSpatialHash {
         let mut max = [f64::MIN; 3];
         for c in coords {
             for d in 0..3 {
-                if c[d] < min[d] { min[d] = c[d]; }
-                if c[d] > max[d] { max[d] = c[d]; }
+                if c[d] < min[d] {
+                    min[d] = c[d];
+                }
+                if c[d] > max[d] {
+                    max[d] = c[d];
+                }
             }
         }
 
@@ -413,13 +417,19 @@ impl AtomSpatialHash {
 
         for dz in -1..=1 {
             let jz = cz + dz;
-            if jz < 0 || jz >= gnz { continue; }
+            if jz < 0 || jz >= gnz {
+                continue;
+            }
             for dy in -1..=1 {
                 let jy = cy + dy;
-                if jy < 0 || jy >= gny { continue; }
+                if jy < 0 || jy >= gny {
+                    continue;
+                }
                 for dx in -1..=1 {
                     let jx = cx + dx;
-                    if jx < 0 || jx >= gnx { continue; }
+                    if jx < 0 || jx >= gnx {
+                        continue;
+                    }
 
                     let cell_idx = jx as usize
                         + self.grid_dims[0] * (jy as usize + self.grid_dims[1] * jz as usize);
@@ -440,7 +450,6 @@ impl AtomSpatialHash {
         false
     }
 }
-
 
 /// 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher).
 ///
@@ -465,8 +474,7 @@ fn edt_1d(f: &mut [f64], d: &mut [f64], v: &mut [usize], z: &mut [f64]) {
     for q in 1..n {
         loop {
             let vk = v[k];
-            let s = (f[q] + (q * q) as f64 - f[vk] - (vk * vk) as f64)
-                / (2 * (q - vk)) as f64;
+            let s = (f[q] + (q * q) as f64 - f[vk] - (vk * vk) as f64) / (2 * (q - vk)) as f64;
             if s > z[k] {
                 k += 1;
                 v[k] = q;
@@ -520,7 +528,12 @@ fn edt_3d(dist: &mut [f64], dims: [usize; 3]) {
         for iy in 0..ny {
             let start = iy * nx + iz * nx * ny;
             let slice = &mut dist[start..start + nx];
-            edt_1d(slice, &mut d_buf[..nx], &mut v_buf[..nx], &mut z_buf[..nx + 1]);
+            edt_1d(
+                slice,
+                &mut d_buf[..nx],
+                &mut v_buf[..nx],
+                &mut z_buf[..nx + 1],
+            );
         }
     }
 
@@ -532,7 +545,12 @@ fn edt_3d(dist: &mut [f64], dims: [usize; 3]) {
             for iy in 0..ny {
                 col[iy] = dist[ix + nx * (iy + ny * iz)];
             }
-            edt_1d(&mut col, &mut d_buf[..ny], &mut v_buf[..ny], &mut z_buf[..ny + 1]);
+            edt_1d(
+                &mut col,
+                &mut d_buf[..ny],
+                &mut v_buf[..ny],
+                &mut z_buf[..ny + 1],
+            );
             // Scatter back
             for iy in 0..ny {
                 dist[ix + nx * (iy + ny * iz)] = col[iy];
@@ -550,7 +568,12 @@ fn edt_3d(dist: &mut [f64], dims: [usize; 3]) {
             for iz in 0..nz {
                 col_z[iz] = dist[base + stride * iz];
             }
-            edt_1d(&mut col_z, &mut d_buf[..nz], &mut v_buf[..nz], &mut z_buf[..nz + 1]);
+            edt_1d(
+                &mut col_z,
+                &mut d_buf[..nz],
+                &mut v_buf[..nz],
+                &mut z_buf[..nz + 1],
+            );
             // Scatter back
             for iz in 0..nz {
                 dist[base + stride * iz] = col_z[iz];
@@ -689,7 +712,7 @@ fn compute_inside_ses(
     // connected exterior point using an O(N) Euclidean distance transform,
     // replacing the O(N*R^3) brute-force dilation.
     let h = grid.spacing[0]; // uniform spacing
-    // Threshold in grid-index units: point is outside SES if distance <= probe_radius/h
+                             // Threshold in grid-index units: point is outside SES if distance <= probe_radius/h
     let threshold_sq = (probe_radius / h) * (probe_radius / h);
     let big = (n as f64) * 2.0; // large sentinel (greater than any real squared distance)
 

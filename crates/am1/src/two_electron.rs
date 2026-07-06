@@ -369,13 +369,7 @@ fn inv_sqrt(x: f64) -> f64 {
 /// Compute local integrals for SP-atom(A) vs S-atom(B).
 ///
 /// Follows the SP-HYDROGEN branch of qm2_repp. Computes RI(2..4).
-fn compute_ri_sp_s(
-    ri: &mut [f64; 22],
-    cpa: &ChargeParams,
-    cpb: &ChargeParams,
-    r: f64,
-    rr2: f64,
-) {
+fn compute_ri_sp_s(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, r: f64, rr2: f64) {
     let da = cpa.dd;
     let qa = cpa.qq * 2.0; // SQM convention: QA = multip_2c_elec_params(2,i) * 2
 
@@ -418,13 +412,7 @@ fn compute_ri_sp_s(
 /// Compute local integrals for S-atom(A) vs SP-atom(B).
 ///
 /// Follows the HYDROGEN-SP branch of qm2_repp. Computes RI(5), RI(11), RI(12).
-fn compute_ri_s_sp(
-    ri: &mut [f64; 22],
-    cpa: &ChargeParams,
-    cpb: &ChargeParams,
-    r: f64,
-    rr2: f64,
-) {
+fn compute_ri_s_sp(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, r: f64, rr2: f64) {
     let db = cpb.dd;
     let qb = cpb.qq * 2.0;
 
@@ -466,13 +454,7 @@ fn compute_ri_s_sp(
 /// This is the most complex case, following the SP-SP branch of qm2_repp
 /// in SQM exactly.
 #[allow(clippy::too_many_lines)]
-fn compute_ri_sp_sp(
-    ri: &mut [f64; 22],
-    cpa: &ChargeParams,
-    cpb: &ChargeParams,
-    r: f64,
-    rr2: f64,
-) {
+fn compute_ri_sp_sp(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, r: f64, rr2: f64) {
     let da = cpa.dd;
     let db = cpb.dd;
     // SQM convention: QA and QB are doubled for the first 52 ARG computations
@@ -648,75 +630,87 @@ fn compute_ri_sp_sp(
     // DXDX = dipole_x on A vs dipole_x on B (perpendicular dipoles)
     let dxdx = half_ev * sqr[12] - half_ev * sqr[13];
     // DZDZ = dipole_z on A vs dipole_z on B (parallel dipoles)
-    let dzdz = quarter_ev * sqr[14] + quarter_ev * sqr[15]
-        - quarter_ev * sqr[16] - quarter_ev * sqr[17];
+    let dzdz =
+        quarter_ev * sqr[14] + quarter_ev * sqr[15] - quarter_ev * sqr[16] - quarter_ev * sqr[17];
 
     // DZQXX = dipole_z on A vs quadrupole_xx on B
-    let dzqxx = quarter_ev * sqr[18] - quarter_ev * sqr[19]
-        - quarter_ev * sqr[20] + quarter_ev * sqr[21];
+    let dzqxx =
+        quarter_ev * sqr[18] - quarter_ev * sqr[19] - quarter_ev * sqr[20] + quarter_ev * sqr[21];
     // QXXDZ = quadrupole_xx on A vs dipole_z on B
-    let qxxdz = quarter_ev * sqr[22] - quarter_ev * sqr[23]
-        - quarter_ev * sqr[24] + quarter_ev * sqr[25];
+    let qxxdz =
+        quarter_ev * sqr[22] - quarter_ev * sqr[23] - quarter_ev * sqr[24] + quarter_ev * sqr[25];
 
     // DZQZZ = dipole_z on A vs quadrupole_zz on B
-    let dzqzz = -eighth_ev * sqr[26] + eighth_ev * sqr[27]
-        - eighth_ev * sqr[28] + eighth_ev * sqr[29]
-        - quarter_ev * sqr[20] + quarter_ev * sqr[18];
+    let dzqzz = -eighth_ev * sqr[26] + eighth_ev * sqr[27] - eighth_ev * sqr[28]
+        + eighth_ev * sqr[29]
+        - quarter_ev * sqr[20]
+        + quarter_ev * sqr[18];
     // QZZDZ = quadrupole_zz on A vs dipole_z on B
-    let qzzdz = -eighth_ev * sqr[30] + eighth_ev * sqr[31]
-        - eighth_ev * sqr[32] + eighth_ev * sqr[33]
-        + quarter_ev * sqr[22] - quarter_ev * sqr[24];
+    let qzzdz = -eighth_ev * sqr[30] + eighth_ev * sqr[31] - eighth_ev * sqr[32]
+        + eighth_ev * sqr[33]
+        + quarter_ev * sqr[22]
+        - quarter_ev * sqr[24];
 
     // Quadrupole-quadrupole terms
-    let qxxqxx = eighth_ev * sqr[35] + eighth_ev * sqr[36]
-        - quarter_ev * sqr[37] - quarter_ev * sqr[38]
-        + quarter_ev * sqr[34];
-    let qxxqyy = quarter_ev * sqr[39] - quarter_ev * sqr[37]
-        - quarter_ev * sqr[38] + quarter_ev * sqr[34];
+    let qxxqxx =
+        eighth_ev * sqr[35] + eighth_ev * sqr[36] - quarter_ev * sqr[37] - quarter_ev * sqr[38]
+            + quarter_ev * sqr[34];
+    let qxxqyy =
+        quarter_ev * sqr[39] - quarter_ev * sqr[37] - quarter_ev * sqr[38] + quarter_ev * sqr[34];
     let qxxqzz = eighth_ev * sqr[41] + eighth_ev * sqr[43]
-        - eighth_ev * sqr[40] - eighth_ev * sqr[42]
-        - quarter_ev * sqr[37] + quarter_ev * sqr[34];
+        - eighth_ev * sqr[40]
+        - eighth_ev * sqr[42]
+        - quarter_ev * sqr[37]
+        + quarter_ev * sqr[34];
     let qzzqxx = eighth_ev * sqr[45] + eighth_ev * sqr[47]
-        - eighth_ev * sqr[44] - eighth_ev * sqr[46]
-        - quarter_ev * sqr[38] + quarter_ev * sqr[34];
-    let qzzqzz = sixteenth_ev * sqr[48] + sixteenth_ev * sqr[49]
-        + sixteenth_ev * sqr[50] + sixteenth_ev * sqr[51]
-        - eighth_ev * sqr[46] - eighth_ev * sqr[44]
-        - eighth_ev * sqr[40] - eighth_ev * sqr[42]
+        - eighth_ev * sqr[44]
+        - eighth_ev * sqr[46]
+        - quarter_ev * sqr[38]
+        + quarter_ev * sqr[34];
+    let qzzqzz = sixteenth_ev * sqr[48]
+        + sixteenth_ev * sqr[49]
+        + sixteenth_ev * sqr[50]
+        + sixteenth_ev * sqr[51]
+        - eighth_ev * sqr[46]
+        - eighth_ev * sqr[44]
+        - eighth_ev * sqr[40]
+        - eighth_ev * sqr[42]
         + quarter_ev * sqr[34];
 
     // Cross terms with 3D geometry (using non-doubled QA, QB)
-    let dxqxz = -quarter_ev * sqr[52] + quarter_ev * sqr[53]
-        + quarter_ev * sqr[54] - quarter_ev * sqr[55];
-    let qxzdx = -quarter_ev * sqr[56] + quarter_ev * sqr[57]
-        + quarter_ev * sqr[58] - quarter_ev * sqr[59];
-    let qxzqxz = eighth_ev * sqr[63] - eighth_ev * sqr[65]
-        - eighth_ev * sqr[67] + eighth_ev * sqr[69]
-        - eighth_ev * sqr[64] + eighth_ev * sqr[66]
-        + eighth_ev * sqr[68] - eighth_ev * sqr[70];
+    let dxqxz =
+        -quarter_ev * sqr[52] + quarter_ev * sqr[53] + quarter_ev * sqr[54] - quarter_ev * sqr[55];
+    let qxzdx =
+        -quarter_ev * sqr[56] + quarter_ev * sqr[57] + quarter_ev * sqr[58] - quarter_ev * sqr[59];
+    let qxzqxz = eighth_ev * sqr[63] - eighth_ev * sqr[65] - eighth_ev * sqr[67]
+        + eighth_ev * sqr[69]
+        - eighth_ev * sqr[64]
+        + eighth_ev * sqr[66]
+        + eighth_ev * sqr[68]
+        - eighth_ev * sqr[70];
 
     // Now assign to the 22 RI values (SQM convention)
-    ri[1] = -dze;                               //  2: (so|ss)
-    ri[2] = ri[0] + qzze;                       //  3: (oo|ss)
-    ri[3] = ri[0] + qxxe;                       //  4: (pp|ss)
-    ri[4] = -edz;                               //  5: (ss|os)
-    ri[5] = dzdz;                               //  6: (so|so)
-    ri[6] = dxdx;                               //  7: (sp|sp)
-    ri[7] = -edz - qzzdz;                       //  8: (oo|so)
-    ri[8] = -edz - qxxdz;                       //  9: (pp|so)
-    ri[9] = -qxzdx;                             // 10: (po|sp)
-    ri[10] = ri[0] + eqzz;                      // 11: (ss|oo)
-    ri[11] = ri[0] + eqxx;                      // 12: (ss|pp)
-    ri[12] = -dze - dzqzz;                      // 13: (so|oo)
-    ri[13] = -dze - dzqxx;                      // 14: (so|pp)
-    ri[14] = -dxqxz;                            // 15: (sp|op)
-    ri[15] = ri[0] + eqzz + qzze + qzzqzz;     // 16: (oo|oo)
-    ri[16] = ri[0] + eqzz + qxxe + qxxqzz;     // 17: (pp|oo)
-    ri[17] = ri[0] + eqxx + qzze + qzzqxx;      // 18: (oo|pp)
-    ri[18] = ri[0] + eqxx + qxxe + qxxqxx;      // 19: (pp|pp)
-    ri[19] = qxzqxz;                            // 20: (po|po)
-    ri[20] = ri[0] + eqxx + qxxe + qxxqyy;      // 21: (pp|p*p*)
-    ri[21] = 0.5 * (qxxqxx - qxxqyy);           // 22: (p*p|p*p)
+    ri[1] = -dze; //  2: (so|ss)
+    ri[2] = ri[0] + qzze; //  3: (oo|ss)
+    ri[3] = ri[0] + qxxe; //  4: (pp|ss)
+    ri[4] = -edz; //  5: (ss|os)
+    ri[5] = dzdz; //  6: (so|so)
+    ri[6] = dxdx; //  7: (sp|sp)
+    ri[7] = -edz - qzzdz; //  8: (oo|so)
+    ri[8] = -edz - qxxdz; //  9: (pp|so)
+    ri[9] = -qxzdx; // 10: (po|sp)
+    ri[10] = ri[0] + eqzz; // 11: (ss|oo)
+    ri[11] = ri[0] + eqxx; // 12: (ss|pp)
+    ri[12] = -dze - dzqzz; // 13: (so|oo)
+    ri[13] = -dze - dzqxx; // 14: (so|pp)
+    ri[14] = -dxqxz; // 15: (sp|op)
+    ri[15] = ri[0] + eqzz + qzze + qzzqzz; // 16: (oo|oo)
+    ri[16] = ri[0] + eqzz + qxxe + qxxqzz; // 17: (pp|oo)
+    ri[17] = ri[0] + eqxx + qzze + qzzqxx; // 18: (oo|pp)
+    ri[18] = ri[0] + eqxx + qxxe + qxxqxx; // 19: (pp|pp)
+    ri[19] = qxzqxz; // 20: (po|po)
+    ri[20] = ri[0] + eqxx + qxxe + qxxqyy; // 21: (pp|p*p*)
+    ri[21] = 0.5 * (qxxqxx - qxxqyy); // 22: (p*p|p*p)
 }
 
 // ==========================================================================
@@ -751,6 +745,7 @@ pub fn gamma_ss(pa: &Am1Element, pb: &Am1Element, r_ang: f64) -> f64 {
 /// lam, sig are AO indices on atom B (0..norb_b-1).
 ///
 /// Returns the integral in eV.
+#[allow(clippy::too_many_arguments)]
 pub fn get_tei_global(
     block: &TwoElectronBlock,
     _pa: &Am1Element,
@@ -800,16 +795,8 @@ fn build_local_axes(x: &[f64; 3]) -> ([f64; 3], [f64; 3]) {
     } else {
         let rxy = (1.0 - x[2] * x[2]).sqrt();
         let a = 1.0 / rxy;
-        let y = [
-            -a * x[1] * x[0].signum(),
-            (a * x[0]).abs(),
-            0.0,
-        ];
-        let z = [
-            -a * x[0] * x[2],
-            -a * x[1] * x[2],
-            rxy,
-        ];
+        let y = [-a * x[1] * x[0].signum(), (a * x[0]).abs(), 0.0];
+        let z = [-a * x[0] * x[2], -a * x[1] * x[2], rxy];
         (y, z)
     }
 }
@@ -821,6 +808,7 @@ fn build_local_axes(x: &[f64; 3]) -> ([f64; 3], [f64; 3]) {
 ///
 /// The approach: compute the intermediate products (XX11, XX21, etc.)
 /// as needed, then apply the rotation formula for the specific W element.
+#[allow(clippy::too_many_arguments)]
 fn rotate_single_integral(
     ri: &[f64; 22],
     x: &[f64; 3],
@@ -975,16 +963,16 @@ fn compute_w_element(
     // The left pair is on atom A, the right on atom B.
 
     // For readability, use short names for RI values (0-indexed):
-    let r1 = ri[0];   // (ss|ss)
-    let r2 = ri[1];   // (so|ss)
-    let r3 = ri[2];   // (oo|ss)
-    let r4 = ri[3];   // (pp|ss)
-    let r5 = ri[4];   // (ss|os)
-    let r6 = ri[5];   // (so|so)
-    let r7 = ri[6];   // (sp|sp)
-    let r8 = ri[7];   // (oo|so)
-    let r9 = ri[8];   // (pp|so)
-    let r10 = ri[9];  // (po|sp)
+    let r1 = ri[0]; // (ss|ss)
+    let r2 = ri[1]; // (so|ss)
+    let r3 = ri[2]; // (oo|ss)
+    let r4 = ri[3]; // (pp|ss)
+    let r5 = ri[4]; // (ss|os)
+    let r6 = ri[5]; // (so|so)
+    let r7 = ri[6]; // (sp|sp)
+    let r8 = ri[7]; // (oo|so)
+    let r9 = ri[8]; // (pp|so)
+    let r10 = ri[9]; // (po|sp)
     let r11 = ri[10]; // (ss|oo)
     let r12 = ri[11]; // (ss|pp)
     let r13 = ri[12]; // (so|oo)
@@ -1049,25 +1037,31 @@ fn compute_w_element(
         (2, 1) => x[0] * (r8 * xx11 + r9 * yyzz11) + r10 * (y[0] * xy11 + z[0] * xz11),
         // (px_A px_A | px_B px_B)
         (2, 2) => {
-            (r16 * xx11 + r17 * yyzz11) * xx11 + r18 * xx11 * yyzz11
+            (r16 * xx11 + r17 * yyzz11) * xx11
+                + r18 * xx11 * yyzz11
                 + r19 * (yy11 * yy11 + zz11 * zz11)
-                + r20 * (xy11 * xy11 + xz11 * xz11) + r21 * (yy11 * zz11 + zz11 * yy11)
+                + r20 * (xy11 * xy11 + xz11 * xz11)
+                + r21 * (yy11 * zz11 + zz11 * yy11)
                 + r22 * yz11 * yz11
         }
         // (px_A px_A | py_B s_B)
         (2, 3) => x[1] * (r8 * xx11 + r9 * yyzz11) + r10 * (y[1] * xy11 + z[1] * xz11),
         // (px_A px_A | py_B px_B)
         (2, 4) => {
-            (r16 * xx11 + r17 * yyzz11) * xx21 + r18 * xx11 * yyzz21
+            (r16 * xx11 + r17 * yyzz11) * xx21
+                + r18 * xx11 * yyzz21
                 + r19 * (yy11 * yy21 + zz11 * zz21)
-                + r20 * (xy11 * xy21 + xz11 * xz21) + r21 * (yy11 * zz21 + zz11 * yy21)
+                + r20 * (xy11 * xy21 + xz11 * xz21)
+                + r21 * (yy11 * zz21 + zz11 * yy21)
                 + r22 * yz11 * yz21
         }
         // (px_A px_A | py_B py_B)
         (2, 5) => {
-            (r16 * xx11 + r17 * yyzz11) * xx22 + r18 * xx11 * yyzz22
+            (r16 * xx11 + r17 * yyzz11) * xx22
+                + r18 * xx11 * yyzz22
                 + r19 * (yy11 * yy22 + zz11 * zz22)
-                + r20 * (xy11 * xy22 + xz11 * xz22) + r21 * (yy11 * zz22 + zz11 * yy22)
+                + r20 * (xy11 * xy22 + xz11 * xz22)
+                + r21 * (yy11 * zz22 + zz11 * yy22)
                 + r22 * yz11 * yz22
         }
         // (px_A px_A | pz_B s_B)
@@ -1076,13 +1070,15 @@ fn compute_w_element(
         (2, 7) => {
             (r16 * xx11 + r17 * yyzz11) * xx31
                 + (r18 * xx11 + r19 * zz11 + r21 * yy11) * zz31
-                + r20 * (xy11 * xy31 + xz11 * xz31) + r22 * yz11 * yz31
+                + r20 * (xy11 * xy31 + xz11 * xz31)
+                + r22 * yz11 * yz31
         }
         // (px_A px_A | pz_B py_B)
         (2, 8) => {
             (r16 * xx11 + r17 * yyzz11) * xx32
                 + (r18 * xx11 + r19 * zz11 + r21 * yy11) * zz32
-                + r20 * (xy11 * xy32 + xz11 * xz32) + r22 * yz11 * yz32
+                + r20 * (xy11 * xy32 + xz11 * xz32)
+                + r22 * yz11 * yz32
         }
         // (px_A px_A | pz_B pz_B)
         (2, 9) => {
@@ -1107,34 +1103,42 @@ fn compute_w_element(
         (4, 0) => r3 * xx21 + r4 * yyzz21,
         (4, 1) => x[0] * (r8 * xx21 + r9 * yyzz21) + r10 * (y[0] * xy21 + z[0] * xz21),
         (4, 2) => {
-            (r16 * xx21 + r17 * yyzz21) * xx11 + r18 * xx21 * yyzz11
+            (r16 * xx21 + r17 * yyzz21) * xx11
+                + r18 * xx21 * yyzz11
                 + r19 * (yy21 * yy11 + zz21 * zz11)
-                + r20 * (xy21 * xy11 + xz21 * xz11) + r21 * (yy21 * zz11 + zz21 * yy11)
+                + r20 * (xy21 * xy11 + xz21 * xz11)
+                + r21 * (yy21 * zz11 + zz21 * yy11)
                 + r22 * yz21 * yz11
         }
         (4, 3) => x[1] * (r8 * xx21 + r9 * yyzz21) + r10 * (y[1] * xy21 + z[1] * xz21),
         (4, 4) => {
-            (r16 * xx21 + r17 * yyzz21) * xx21 + r18 * xx21 * yyzz21
+            (r16 * xx21 + r17 * yyzz21) * xx21
+                + r18 * xx21 * yyzz21
                 + r19 * (yy21 * yy21 + zz21 * zz21)
-                + r20 * (xy21 * xy21 + xz21 * xz21) + r21 * (yy21 * zz21 + zz21 * yy21)
+                + r20 * (xy21 * xy21 + xz21 * xz21)
+                + r21 * (yy21 * zz21 + zz21 * yy21)
                 + r22 * yz21 * yz21
         }
         (4, 5) => {
-            (r16 * xx21 + r17 * yyzz21) * xx22 + r18 * xx21 * yyzz22
+            (r16 * xx21 + r17 * yyzz21) * xx22
+                + r18 * xx21 * yyzz22
                 + r19 * (yy21 * yy22 + zz21 * zz22)
-                + r20 * (xy21 * xy22 + xz21 * xz22) + r21 * (yy21 * zz22 + zz21 * yy22)
+                + r20 * (xy21 * xy22 + xz21 * xz22)
+                + r21 * (yy21 * zz22 + zz21 * yy22)
                 + r22 * yz21 * yz22
         }
         (4, 6) => x[2] * (r8 * xx21 + r9 * yyzz21) + r10 * (z[2] * xz21),
         (4, 7) => {
             (r16 * xx21 + r17 * yyzz21) * xx31
                 + (r18 * xx21 + r19 * zz21 + r21 * yy21) * zz31
-                + r20 * (xy21 * xy31 + xz21 * xz31) + r22 * yz21 * yz31
+                + r20 * (xy21 * xy31 + xz21 * xz31)
+                + r22 * yz21 * yz31
         }
         (4, 8) => {
             (r16 * xx21 + r17 * yyzz21) * xx32
                 + (r18 * xx21 + r19 * zz21 + r21 * yy21) * zz32
-                + r20 * (xy21 * xy32 + xz21 * xz32) + r22 * yz21 * yz32
+                + r20 * (xy21 * xy32 + xz21 * xz32)
+                + r22 * yz21 * yz32
         }
         (4, 9) => {
             (r16 * xx21 + r17 * yyzz21) * xx33
@@ -1146,34 +1150,42 @@ fn compute_w_element(
         (5, 0) => r3 * xx22 + r4 * yyzz22,
         (5, 1) => x[0] * (r8 * xx22 + r9 * yyzz22) + r10 * (y[0] * xy22 + z[0] * xz22),
         (5, 2) => {
-            (r16 * xx22 + r17 * yyzz22) * xx11 + r18 * xx22 * yyzz11
+            (r16 * xx22 + r17 * yyzz22) * xx11
+                + r18 * xx22 * yyzz11
                 + r19 * (yy22 * yy11 + zz22 * zz11)
-                + r20 * (xy22 * xy11 + xz22 * xz11) + r21 * (yy22 * zz11 + zz22 * yy11)
+                + r20 * (xy22 * xy11 + xz22 * xz11)
+                + r21 * (yy22 * zz11 + zz22 * yy11)
                 + r22 * yz22 * yz11
         }
         (5, 3) => x[1] * (r8 * xx22 + r9 * yyzz22) + r10 * (y[1] * xy22 + z[1] * xz22),
         (5, 4) => {
-            (r16 * xx22 + r17 * yyzz22) * xx21 + r18 * xx22 * yyzz21
+            (r16 * xx22 + r17 * yyzz22) * xx21
+                + r18 * xx22 * yyzz21
                 + r19 * (yy22 * yy21 + zz22 * zz21)
-                + r20 * (xy22 * xy21 + xz22 * xz21) + r21 * (yy22 * zz21 + zz22 * yy21)
+                + r20 * (xy22 * xy21 + xz22 * xz21)
+                + r21 * (yy22 * zz21 + zz22 * yy21)
                 + r22 * yz22 * yz21
         }
         (5, 5) => {
-            (r16 * xx22 + r17 * yyzz22) * xx22 + r18 * xx22 * yyzz22
+            (r16 * xx22 + r17 * yyzz22) * xx22
+                + r18 * xx22 * yyzz22
                 + r19 * (yy22 * yy22 + zz22 * zz22)
-                + r20 * (xy22 * xy22 + xz22 * xz22) + r21 * (yy22 * zz22 + zz22 * yy22)
+                + r20 * (xy22 * xy22 + xz22 * xz22)
+                + r21 * (yy22 * zz22 + zz22 * yy22)
                 + r22 * yz22 * yz22
         }
         (5, 6) => x[2] * (r8 * xx22 + r9 * yyzz22) + r10 * (z[2] * xz22),
         (5, 7) => {
             (r16 * xx22 + r17 * yyzz22) * xx31
                 + (r18 * xx22 + r19 * zz22 + r21 * yy22) * zz31
-                + r20 * (xy22 * xy31 + xz22 * xz31) + r22 * yz22 * yz31
+                + r20 * (xy22 * xy31 + xz22 * xz31)
+                + r22 * yz22 * yz31
         }
         (5, 8) => {
             (r16 * xx22 + r17 * yyzz22) * xx32
                 + (r18 * xx22 + r19 * zz22 + r21 * yy22) * zz32
-                + r20 * (xy22 * xy32 + xz22 * xz32) + r22 * yz22 * yz32
+                + r20 * (xy22 * xy32 + xz22 * xz32)
+                + r22 * yz22 * yz32
         }
         (5, 9) => {
             (r16 * xx22 + r17 * yyzz22) * xx33
@@ -1197,20 +1209,29 @@ fn compute_w_element(
         (7, 0) => r3 * xx31 + r4 * zz31,
         (7, 1) => x[0] * (r8 * xx31 + r9 * zz31) + r10 * (y[0] * xy31 + z[0] * xz31),
         (7, 2) => {
-            (r16 * xx31 + r17 * zz31) * xx11 + r18 * xx31 * yyzz11
-                + r19 * zz31 * zz11 + r20 * (xy31 * xy11 + xz31 * xz11)
-                + r21 * zz31 * yy11 + r22 * yz31 * yz11
+            (r16 * xx31 + r17 * zz31) * xx11
+                + r18 * xx31 * yyzz11
+                + r19 * zz31 * zz11
+                + r20 * (xy31 * xy11 + xz31 * xz11)
+                + r21 * zz31 * yy11
+                + r22 * yz31 * yz11
         }
         (7, 3) => x[1] * (r8 * xx31 + r9 * zz31) + r10 * (y[1] * xy31 + z[1] * xz31),
         (7, 4) => {
-            (r16 * xx31 + r17 * zz31) * xx21 + r18 * xx31 * yyzz21
-                + r19 * zz31 * zz21 + r20 * (xy31 * xy21 + xz31 * xz21)
-                + r21 * zz31 * yy21 + r22 * yz31 * yz21
+            (r16 * xx31 + r17 * zz31) * xx21
+                + r18 * xx31 * yyzz21
+                + r19 * zz31 * zz21
+                + r20 * (xy31 * xy21 + xz31 * xz21)
+                + r21 * zz31 * yy21
+                + r22 * yz31 * yz21
         }
         (7, 5) => {
-            (r16 * xx31 + r17 * zz31) * xx22 + r18 * xx31 * yyzz22
-                + r19 * zz31 * zz22 + r20 * (xy31 * xy22 + xz31 * xz22)
-                + r21 * zz31 * yy22 + r22 * yz31 * yz22
+            (r16 * xx31 + r17 * zz31) * xx22
+                + r18 * xx31 * yyzz22
+                + r19 * zz31 * zz22
+                + r20 * (xy31 * xy22 + xz31 * xz22)
+                + r21 * zz31 * yy22
+                + r22 * yz31 * yz22
         }
         (7, 6) => x[2] * (r8 * xx31 + r9 * zz31) + r10 * (z[2] * xz31),
         (7, 7) => {
@@ -1226,74 +1247,88 @@ fn compute_w_element(
                 + r22 * yz31 * yz32
         }
         (7, 9) => {
-            (r16 * xx31 + r17 * zz31) * xx33
-                + (r18 * xx31 + r19 * zz31) * zz33
-                + r20 * xz31 * xz33
+            (r16 * xx31 + r17 * zz31) * xx33 + (r18 * xx31 + r19 * zz31) * zz33 + r20 * xz31 * xz33
         }
 
         // ----- A = (pz, py) -----
         (8, 0) => r3 * xx32 + r4 * zz32,
         (8, 1) => x[0] * (r8 * xx32 + r9 * zz32) + r10 * (y[0] * xy32 + z[0] * xz32),
         (8, 2) => {
-            (r16 * xx32 + r17 * zz32) * xx11 + r18 * xx32 * yyzz11
-                + r19 * zz32 * zz11 + r20 * (xy32 * xy11 + xz32 * xz11)
-                + r21 * zz32 * yy11 + r22 * yz32 * yz11
+            (r16 * xx32 + r17 * zz32) * xx11
+                + r18 * xx32 * yyzz11
+                + r19 * zz32 * zz11
+                + r20 * (xy32 * xy11 + xz32 * xz11)
+                + r21 * zz32 * yy11
+                + r22 * yz32 * yz11
         }
         (8, 3) => x[1] * (r8 * xx32 + r9 * zz32) + r10 * (y[1] * xy32 + z[1] * xz32),
         (8, 4) => {
-            (r16 * xx32 + r17 * zz32) * xx21 + r18 * xx32 * yyzz21
-                + r19 * zz32 * zz21 + r20 * (xy32 * xy21 + xz32 * xz21)
-                + r21 * zz32 * yy21 + r22 * yz32 * yz21
+            (r16 * xx32 + r17 * zz32) * xx21
+                + r18 * xx32 * yyzz21
+                + r19 * zz32 * zz21
+                + r20 * (xy32 * xy21 + xz32 * xz21)
+                + r21 * zz32 * yy21
+                + r22 * yz32 * yz21
         }
         (8, 5) => {
-            (r16 * xx32 + r17 * zz32) * xx22 + r18 * xx32 * yyzz22
-                + r19 * zz32 * zz22 + r20 * (xy32 * xy22 + xz32 * xz22)
-                + r21 * zz32 * yy22 + r22 * yz32 * yz22
+            (r16 * xx32 + r17 * zz32) * xx22
+                + r18 * xx32 * yyzz22
+                + r19 * zz32 * zz22
+                + r20 * (xy32 * xy22 + xz32 * xz22)
+                + r21 * zz32 * yy22
+                + r22 * yz32 * yz22
         }
         (8, 6) => x[2] * (r8 * xx32 + r9 * zz32) + r10 * (z[2] * xz32),
         (8, 7) => {
-            (r16 * xx32 + r17 * zz32) * xx31 + (r18 * xx32 + r19 * zz32) * zz31
-                + r20 * (xy32 * xy31 + xz32 * xz31) + r22 * yz32 * yz31
+            (r16 * xx32 + r17 * zz32) * xx31
+                + (r18 * xx32 + r19 * zz32) * zz31
+                + r20 * (xy32 * xy31 + xz32 * xz31)
+                + r22 * yz32 * yz31
         }
         (8, 8) => {
-            (r16 * xx32 + r17 * zz32) * xx32 + (r18 * xx32 + r19 * zz32) * zz32
-                + r20 * (xy32 * xy32 + xz32 * xz32) + r22 * yz32 * yz32
+            (r16 * xx32 + r17 * zz32) * xx32
+                + (r18 * xx32 + r19 * zz32) * zz32
+                + r20 * (xy32 * xy32 + xz32 * xz32)
+                + r22 * yz32 * yz32
         }
         (8, 9) => {
-            (r16 * xx32 + r17 * zz32) * xx33 + (r18 * xx32 + r19 * zz32) * zz33
-                + r20 * xz32 * xz33
+            (r16 * xx32 + r17 * zz32) * xx33 + (r18 * xx32 + r19 * zz32) * zz33 + r20 * xz32 * xz33
         }
 
         // ----- A = (pz, pz) -----
         (9, 0) => r3 * xx33 + r4 * zz33,
         (9, 1) => x[0] * (r8 * xx33 + r9 * zz33) + r10 * (z[0] * xz33),
         (9, 2) => {
-            (r16 * xx33 + r17 * zz33) * xx11 + r18 * xx33 * yyzz11
-                + r19 * zz33 * zz11 + r20 * xz33 * xz11
+            (r16 * xx33 + r17 * zz33) * xx11
+                + r18 * xx33 * yyzz11
+                + r19 * zz33 * zz11
+                + r20 * xz33 * xz11
                 + r21 * zz33 * yy11
         }
         (9, 3) => x[1] * (r8 * xx33 + r9 * zz33) + r10 * (z[1] * xz33),
         (9, 4) => {
-            (r16 * xx33 + r17 * zz33) * xx21 + r18 * xx33 * yyzz21
-                + r19 * zz33 * zz21 + r20 * xz33 * xz21
+            (r16 * xx33 + r17 * zz33) * xx21
+                + r18 * xx33 * yyzz21
+                + r19 * zz33 * zz21
+                + r20 * xz33 * xz21
                 + r21 * zz33 * yy21
         }
         (9, 5) => {
-            (r16 * xx33 + r17 * zz33) * xx22 + r18 * xx33 * yyzz22
-                + r19 * zz33 * zz22 + r20 * xz33 * xz22 + r21 * zz33 * yy22
+            (r16 * xx33 + r17 * zz33) * xx22
+                + r18 * xx33 * yyzz22
+                + r19 * zz33 * zz22
+                + r20 * xz33 * xz22
+                + r21 * zz33 * yy22
         }
         (9, 6) => x[2] * (r8 * xx33 + r9 * zz33) + r10 * (z[2] * xz33),
         (9, 7) => {
-            (r16 * xx33 + r17 * zz33) * xx31 + (r18 * xx33 + r19 * zz33) * zz31
-                + r20 * xz33 * xz31
+            (r16 * xx33 + r17 * zz33) * xx31 + (r18 * xx33 + r19 * zz33) * zz31 + r20 * xz33 * xz31
         }
         (9, 8) => {
-            (r16 * xx33 + r17 * zz33) * xx32 + (r18 * xx33 + r19 * zz33) * zz32
-                + r20 * xz33 * xz32
+            (r16 * xx33 + r17 * zz33) * xx32 + (r18 * xx33 + r19 * zz33) * zz32 + r20 * xz33 * xz32
         }
         (9, 9) => {
-            (r16 * xx33 + r17 * zz33) * xx33 + (r18 * xx33 + r19 * zz33) * zz33
-                + r20 * xz33 * xz33
+            (r16 * xx33 + r17 * zz33) * xx33 + (r18 * xx33 + r19 * zz33) * zz33 + r20 * xz33 * xz33
         }
 
         _ => 0.0,

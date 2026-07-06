@@ -201,8 +201,8 @@ impl SystemBuilder {
 
             // Copy residues, updating atom_range.
             for mut res in sys.residues {
-                res.atom_range = (res.atom_range.start + atom_offset)
-                    ..(res.atom_range.end + atom_offset);
+                res.atom_range =
+                    (res.atom_range.start + atom_offset)..(res.atom_range.end + atom_offset);
                 combined.residues.push(res);
             }
 
@@ -283,17 +283,41 @@ impl SystemBuilder {
         let config = IonConfig::default();
 
         // Step 1: Neutralize.
-        let n_neutralize_cat =
-            add_ions(system, &self.ff.residue_lib, cation, IonCount::Neutralize, &config, None)?;
-        let n_neutralize_an =
-            add_ions(system, &self.ff.residue_lib, anion, IonCount::Neutralize, &config, None)?;
+        let n_neutralize_cat = add_ions(
+            system,
+            &self.ff.residue_lib,
+            cation,
+            IonCount::Neutralize,
+            &config,
+            None,
+        )?;
+        let n_neutralize_an = add_ions(
+            system,
+            &self.ff.residue_lib,
+            anion,
+            IonCount::Neutralize,
+            &config,
+            None,
+        )?;
 
         // Step 2: Add salt at the target concentration.
         let conc_count = IonCount::Concentration(concentration);
-        let n_excess_cat =
-            add_ions(system, &self.ff.residue_lib, cation, conc_count, &config, None)?;
-        let n_excess_an =
-            add_ions(system, &self.ff.residue_lib, anion, conc_count, &config, None)?;
+        let n_excess_cat = add_ions(
+            system,
+            &self.ff.residue_lib,
+            cation,
+            conc_count,
+            &config,
+            None,
+        )?;
+        let n_excess_an = add_ions(
+            system,
+            &self.ff.residue_lib,
+            anion,
+            conc_count,
+            &config,
+            None,
+        )?;
 
         Ok((
             n_neutralize_cat + n_excess_cat,
@@ -512,8 +536,7 @@ impl SystemBuilder {
 
                 // Find matching template atom.
                 if let Some(tmpl_atom) = tmpl.atoms.iter().find(|ta| ta.name == atom_name) {
-                    let element =
-                        element_from_type(&tmpl_atom.atom_type).unwrap_or("");
+                    let element = element_from_type(&tmpl_atom.atom_type).unwrap_or("");
                     let mass = mass_for_element(element);
                     let atomic_number = if tmpl_atom.element_number > 0 {
                         tmpl_atom.element_number
@@ -658,11 +681,7 @@ impl SystemBuilder {
             if current_key.as_ref() != Some(&key) {
                 residue_groups.push(ResidueGroup {
                     name: cif_atom.residue_name.clone(),
-                    chain_id: cif_atom
-                        .auth_chain_id
-                        .chars()
-                        .next()
-                        .unwrap_or(' '),
+                    chain_id: cif_atom.auth_chain_id.chars().next().unwrap_or(' '),
                     res_seq: cif_atom.res_seq,
                     atom_indices: Vec::new(),
                 });
@@ -695,12 +714,8 @@ impl SystemBuilder {
             for (pos_in_chain, &group_idx) in chain_res_indices.iter().enumerate() {
                 let group = &residue_groups[group_idx];
 
-                let amber_name = self.resolve_residue_name(
-                    &group.name,
-                    pos_in_chain,
-                    n_in_chain,
-                    chain_idx,
-                );
+                let amber_name =
+                    self.resolve_residue_name(&group.name, pos_in_chain, n_in_chain, chain_idx);
 
                 let template = self.ff.residue_lib.get(&amber_name);
 
@@ -753,11 +768,7 @@ fn mol2_to_system(mol2: &Mol2Molecule) -> Result<System, String> {
             atoms.push(mol2_atom_to_system_atom(ma));
         }
 
-        let bonds: Vec<(usize, usize)> = mol2
-            .bonds
-            .iter()
-            .map(|b| (b.atom1, b.atom2))
-            .collect();
+        let bonds: Vec<(usize, usize)> = mol2.bonds.iter().map(|b| (b.atom1, b.atom2)).collect();
 
         let res_name = if mol2.atoms.is_empty() {
             "UNK"
@@ -790,13 +801,7 @@ fn mol2_to_system(mol2: &Mol2Molecule) -> Result<System, String> {
                 }
             }
 
-            system.add_residue(
-                &sub.name,
-                ' ',
-                sub.id as i32,
-                atoms,
-                local_bonds,
-            );
+            system.add_residue(&sub.name, ' ', sub.id as i32, atoms, local_bonds);
         }
 
         // Add inter-substructure bonds as system bonds.
@@ -914,8 +919,7 @@ fn build_residue_atoms_from_cif(
         for tb in &tmpl.bonds {
             let name1 = &tmpl.atoms[tb.atom1].name;
             let name2 = &tmpl.atoms[tb.atom2].name;
-            if let (Some(&idx1), Some(&idx2)) =
-                (name_to_local.get(name1), name_to_local.get(name2))
+            if let (Some(&idx1), Some(&idx2)) = (name_to_local.get(name1), name_to_local.get(name2))
             {
                 internal_bonds.push((idx1, idx2));
             }
@@ -1000,11 +1004,7 @@ fn system_to_pdb_write_data(system: &System) -> PdbWriteData {
 // ===========================================================================
 
 /// Find a global atom index by name within a residue.
-fn find_atom_by_name(
-    system: &System,
-    res: &crate::system::Residue,
-    name: &str,
-) -> Option<usize> {
+fn find_atom_by_name(system: &System, res: &crate::system::Residue, name: &str) -> Option<usize> {
     system.atoms[res.atom_range.clone()]
         .iter()
         .enumerate()
@@ -1016,16 +1016,89 @@ fn find_atom_by_name(
 fn is_standard_residue(name: &str) -> bool {
     matches!(
         name,
-        "ALA" | "ARG" | "ASN" | "ASP" | "CYS" | "CYX" | "GLN" | "GLU" | "GLY" | "HID"
-            | "HIE" | "HIP" | "HIS" | "HYP" | "ILE" | "LEU" | "LYS" | "MET" | "PHE"
-            | "PRO" | "SER" | "THR" | "TRP" | "TYR" | "VAL" | "WAT" | "HOH"
-            | "NALA" | "NARG" | "NASN" | "NASP" | "NCYS" | "NCYX" | "NGLN" | "NGLU"
-            | "NGLY" | "NHID" | "NHIE" | "NHIP" | "NHYP" | "NILE" | "NLEU" | "NLYS"
-            | "NMET" | "NPHE" | "NPRO" | "NSER" | "NTHR" | "NTRP" | "NTYR" | "NVAL"
-            | "CALA" | "CARG" | "CASN" | "CASP" | "CCYS" | "CCYX" | "CGLN" | "CGLU"
-            | "CGLY" | "CHID" | "CHIE" | "CHIP" | "CHYP" | "CILE" | "CLEU" | "CLYS"
-            | "CMET" | "CPHE" | "CPRO" | "CSER" | "CTHR" | "CTRP" | "CTYR" | "CVAL"
-            | "DA" | "DC" | "DG" | "DT" | "RA" | "RC" | "RG" | "RU"
+        "ALA"
+            | "ARG"
+            | "ASN"
+            | "ASP"
+            | "CYS"
+            | "CYX"
+            | "GLN"
+            | "GLU"
+            | "GLY"
+            | "HID"
+            | "HIE"
+            | "HIP"
+            | "HIS"
+            | "HYP"
+            | "ILE"
+            | "LEU"
+            | "LYS"
+            | "MET"
+            | "PHE"
+            | "PRO"
+            | "SER"
+            | "THR"
+            | "TRP"
+            | "TYR"
+            | "VAL"
+            | "WAT"
+            | "HOH"
+            | "NALA"
+            | "NARG"
+            | "NASN"
+            | "NASP"
+            | "NCYS"
+            | "NCYX"
+            | "NGLN"
+            | "NGLU"
+            | "NGLY"
+            | "NHID"
+            | "NHIE"
+            | "NHIP"
+            | "NHYP"
+            | "NILE"
+            | "NLEU"
+            | "NLYS"
+            | "NMET"
+            | "NPHE"
+            | "NPRO"
+            | "NSER"
+            | "NTHR"
+            | "NTRP"
+            | "NTYR"
+            | "NVAL"
+            | "CALA"
+            | "CARG"
+            | "CASN"
+            | "CASP"
+            | "CCYS"
+            | "CCYX"
+            | "CGLN"
+            | "CGLU"
+            | "CGLY"
+            | "CHID"
+            | "CHIE"
+            | "CHIP"
+            | "CHYP"
+            | "CILE"
+            | "CLEU"
+            | "CLYS"
+            | "CMET"
+            | "CPHE"
+            | "CPRO"
+            | "CSER"
+            | "CTHR"
+            | "CTRP"
+            | "CTYR"
+            | "CVAL"
+            | "DA"
+            | "DC"
+            | "DG"
+            | "DT"
+            | "RA"
+            | "RC"
+            | "RG"
+            | "RU"
     )
 }
 
