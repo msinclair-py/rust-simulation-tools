@@ -124,8 +124,7 @@ pub fn parse_inpcrd<P: AsRef<Path>>(path: P) -> Result<AmberCoordinates, String>
                 Some([90.0, 90.0, 90.0])
             };
 
-            let positions: Vec<[f64; 3]> =
-                values.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+            let positions: Vec<[f64; 3]> = values.as_chunks::<3>().0.to_vec();
 
             return Ok(AmberCoordinates {
                 n_atoms,
@@ -144,7 +143,7 @@ pub fn parse_inpcrd<P: AsRef<Path>>(path: P) -> Result<AmberCoordinates, String>
         ));
     }
 
-    let positions: Vec<[f64; 3]> = values.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let positions: Vec<[f64; 3]> = values.as_chunks::<3>().0.to_vec();
 
     Ok(AmberCoordinates {
         n_atoms,
