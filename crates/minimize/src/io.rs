@@ -92,7 +92,7 @@ pub fn read_inpcrd(path: &Path) -> Result<(Vec<[f64; 3]>, Option<[f64; 3]>), Str
         ));
     }
 
-    let positions: Vec<[f64; 3]> = values.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let positions: Vec<[f64; 3]> = values.as_chunks::<3>().0.to_vec();
 
     // Parse optional box dimensions (6 values: x, y, z, alpha, beta, gamma).
     let box_dims = if let Some(box_line) = pending_box_line {
