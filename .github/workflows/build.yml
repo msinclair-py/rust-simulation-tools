@@ -61,6 +61,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Set up Python (PyO3 needs a supported interpreter for clippy)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -71,11 +76,6 @@ jobs:
 
       - name: Run Clippy
         run: cargo clippy -- -D warnings
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
 
       - name: Install Python linting tools
         run: |
