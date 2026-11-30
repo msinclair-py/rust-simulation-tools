@@ -87,7 +87,8 @@ pub struct AmberTopology {
     // Topology lists
     /// Angles: (atom_i, atom_j, atom_k, type_index) all 0-based
     pub angles: Vec<(usize, usize, usize, usize)>,
-    /// Dihedrals: (i, j, k, l, type_index, is_improper)
+    /// Dihedrals: (i, j, k, l, type_index, ignore_14). `ignore_14` is set for
+    /// impropers and for the extra terms of multi-term dihedrals.
     pub dihedrals: Vec<(usize, usize, usize, usize, usize, bool)>,
 
     // Exclusion lists

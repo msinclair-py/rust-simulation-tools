@@ -1,9 +1,11 @@
-//! Force field parameter data structures.
+//! The Parameter set: merged AMBER force-field parameters with tleap's
+//! precedence rules applied.
 //!
-//! This module defines all parameter types used to represent a molecular mechanics
-//! force field in the AMBER family of force fields. The structures here correspond
-//! to the parameters found in AMBER parm `.dat` files, `frcmod` files, and related
-//! formats.
+//! Parameters are keyed by an orientation-normalised tuple of atom types.
+//! Loading a later file ([`ParameterSet::overlay`]) replaces the whole entry
+//! for an exact key, including every Fourier term of a dihedral. Wildcard
+//! (`X`) entries are distinct keys; at lookup time the most specific matching
+//! entry wins.
 
 use std::collections::HashMap;
 
@@ -134,237 +136,344 @@ pub struct NbEquiv {
     pub types: Vec<String>,
 }
 
-/// Complete set of force field parameters.
+/// Merged force-field parameters with AMBER/tleap precedence applied.
 ///
-/// Aggregates all bonded and non-bonded parameter types, and provides
-/// lookup methods with wildcard and equivalence support.
-#[derive(Debug, Clone, Default)]
-pub struct ForceFieldParams {
-    /// Atom type definitions keyed by type name
-    pub atom_types: HashMap<String, AtomType>,
-    /// Bond stretching parameters
-    pub bond_params: Vec<BondParam>,
-    /// Angle bending parameters
-    pub angle_params: Vec<AngleParam>,
-    /// Proper dihedral (torsion) parameters
-    pub dihedral_params: Vec<DihedralParam>,
-    /// Improper dihedral parameters
-    pub improper_params: Vec<ImproperParam>,
-    /// Lennard-Jones parameters keyed by atom type name
-    pub lj_params: HashMap<String, LjParam>,
-    /// Non-bonded equivalence groups
-    pub nb_equivalences: Vec<NbEquiv>,
-    /// 1-4 electrostatic scaling factor (default 1.2, meaning divide by 1.2)
+/// See the module docs for the precedence rules. Construct one by parsing a
+/// parm `.dat` or frcmod file, then [`overlay`](Self::overlay) later files on
+/// top.
+#[derive(Debug, Clone)]
+pub struct ParameterSet {
+    atom_types: HashMap<String, AtomType>,
+    bonds: HashMap<[String; 2], BondParam>,
+    angles: HashMap<[String; 3], AngleParam>,
+    dihedrals: HashMap<[String; 4], DihedralParam>,
+    impropers: HashMap<ImproperKey, ImproperParam>,
+    lj: HashMap<String, LjParam>,
+    nb_equivalences: Vec<NbEquiv>,
+    /// 1-4 electrostatic scaling factor (divide by this).
     pub scee: f64,
-    /// 1-4 van der Waals scaling factor (default 2.0, meaning divide by 2.0)
+    /// 1-4 van der Waals scaling factor (divide by this).
     pub scnb: f64,
 }
 
-impl ForceFieldParams {
-    /// Create a new `ForceFieldParams` with AMBER default scaling factors.
+/// Improper key: the three outer types sorted, then the central type.
+type ImproperKey = ([String; 3], String);
+
+const WILDCARD: &str = "X";
+
+impl Default for ParameterSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ParameterSet {
+    /// An empty parameter set with AMBER default 1-4 scaling (1.2, 2.0).
     pub fn new() -> Self {
         Self {
+            atom_types: HashMap::new(),
+            bonds: HashMap::new(),
+            angles: HashMap::new(),
+            dihedrals: HashMap::new(),
+            impropers: HashMap::new(),
+            lj: HashMap::new(),
+            nb_equivalences: Vec::new(),
             scee: 1.2,
             scnb: 2.0,
-            ..Default::default()
         }
     }
 
-    /// Merge another parameter set into this one (frcmod overlay).
+    /// Apply a later-loaded parameter set on top of this one.
     ///
-    /// New parameters override existing ones for matching type combinations.
-    /// This is the mechanism by which `frcmod` files modify a base force field.
-    pub fn merge(&mut self, other: &ForceFieldParams) {
-        // Merge atom types (override existing)
-        for (name, at) in &other.atom_types {
-            self.atom_types.insert(name.clone(), at.clone());
+    /// Every entry in `later` replaces the entry with the same exact key here
+    /// (for dihedrals, the whole multi-term set). Wildcard keys are separate
+    /// keys, so a specific entry never deletes a wildcard one or vice versa.
+    pub fn overlay(&mut self, later: &ParameterSet) {
+        for (k, v) in &later.atom_types {
+            self.atom_types.insert(k.clone(), v.clone());
         }
-
-        // Merge bond params (override matching, append new)
-        for bp in &other.bond_params {
-            let key = bond_key(&bp.type1, &bp.type2);
-            if let Some(existing) = self
-                .bond_params
-                .iter_mut()
-                .find(|p| bond_key(&p.type1, &p.type2) == key)
-            {
-                *existing = bp.clone();
-            } else {
-                self.bond_params.push(bp.clone());
-            }
+        for (k, v) in &later.bonds {
+            self.bonds.insert(k.clone(), v.clone());
         }
-
-        // Merge angle params (override matching, append new)
-        for ap in &other.angle_params {
-            let key = angle_key(&ap.type1, &ap.type2, &ap.type3);
-            if let Some(existing) = self
-                .angle_params
-                .iter_mut()
-                .find(|p| angle_key(&p.type1, &p.type2, &p.type3) == key)
-            {
-                *existing = ap.clone();
-            } else {
-                self.angle_params.push(ap.clone());
-            }
+        for (k, v) in &later.angles {
+            self.angles.insert(k.clone(), v.clone());
         }
-
-        // Dihedrals can have multiple entries for the same type combo (multi-term),
-        // but frcmod replaces all terms for a given combo
-        for dp in &other.dihedral_params {
-            self.dihedral_params.push(dp.clone());
+        for (k, v) in &later.dihedrals {
+            self.dihedrals.insert(k.clone(), v.clone());
         }
-
-        // Improper dihedrals: append
-        for ip in &other.improper_params {
-            self.improper_params.push(ip.clone());
+        for (k, v) in &later.impropers {
+            self.impropers.insert(k.clone(), v.clone());
         }
-
-        // Merge LJ params (override existing)
-        for (name, lj) in &other.lj_params {
-            self.lj_params.insert(name.clone(), lj.clone());
+        for (k, v) in &later.lj {
+            self.lj.insert(k.clone(), v.clone());
         }
-
-        // Merge equivalences: append
-        for eq in &other.nb_equivalences {
-            self.nb_equivalences.push(eq.clone());
-        }
+        self.nb_equivalences
+            .extend(later.nb_equivalences.iter().cloned());
     }
 
-    /// Look up bond parameters for two atom types (order-independent).
-    pub fn find_bond(&self, t1: &str, t2: &str) -> Option<&BondParam> {
-        let key = bond_key(t1, t2);
-        self.bond_params
+    // ----- construction (parsers) -------------------------------------------
+
+    pub(crate) fn insert_atom_type(&mut self, at: AtomType) {
+        self.atom_types.insert(at.name.clone(), at);
+    }
+
+    pub(crate) fn insert_bond(&mut self, p: BondParam) {
+        self.bonds.insert(bond_key(&p.type1, &p.type2), p);
+    }
+
+    pub(crate) fn insert_angle(&mut self, p: AngleParam) {
+        self.angles
+            .insert(angle_key(&p.type1, &p.type2, &p.type3), p);
+    }
+
+    /// Insert a dihedral entry, replacing any existing entry with the same key.
+    pub(crate) fn insert_dihedral(&mut self, p: DihedralParam) {
+        self.dihedrals
+            .insert(dihedral_key(&p.type1, &p.type2, &p.type3, &p.type4), p);
+    }
+
+    pub(crate) fn insert_improper(&mut self, p: ImproperParam) {
+        self.impropers
+            .insert(improper_key(&p.type1, &p.type2, &p.type3, &p.type4), p);
+    }
+
+    pub(crate) fn insert_lj(&mut self, p: LjParam) {
+        self.lj.insert(p.atom_type.clone(), p);
+    }
+
+    pub(crate) fn push_nb_equivalence(&mut self, eq: NbEquiv) {
+        self.nb_equivalences.push(eq);
+    }
+
+    // ----- queries ----------------------------------------------------------
+
+    /// Atom type definition (mass, element, ...).
+    pub fn atom_type(&self, name: &str) -> Option<&AtomType> {
+        self.atom_types.get(name)
+    }
+
+    /// Bond parameters for two atom types (order-independent).
+    pub fn bond(&self, t1: &str, t2: &str) -> Option<&BondParam> {
+        self.bonds.get(&bond_key(t1, t2))
+    }
+
+    /// Angle parameters; `t2` is the central type.
+    pub fn angle(&self, t1: &str, t2: &str, t3: &str) -> Option<&AngleParam> {
+        self.angles.get(&angle_key(t1, t2, t3))
+    }
+
+    /// The effective dihedral entry for a proper torsion `t1-t2-t3-t4`.
+    ///
+    /// The most specific entry wins: an exact match, then a wildcard at one
+    /// end, then wildcards at both ends. The returned entry carries all of
+    /// its Fourier terms; entries are never combined.
+    pub fn dihedral(&self, t1: &str, t2: &str, t3: &str, t4: &str) -> Option<&DihedralParam> {
+        let x = WILDCARD;
+        [
+            [t1, t2, t3, t4],
+            [x, t2, t3, t4],
+            [t1, t2, t3, x],
+            [x, t2, t3, x],
+        ]
+        .iter()
+        .find_map(|[a, b, c, d]| self.dihedrals.get(&dihedral_key(a, b, c, d)))
+    }
+
+    /// The effective improper entry for outer types `t1`, `t2`, `t4` around
+    /// central type `t3`.
+    ///
+    /// Outer types match in any order. The entry with the fewest wildcards
+    /// wins.
+    pub fn improper(&self, t1: &str, t2: &str, t3: &str, t4: &str) -> Option<&ImproperParam> {
+        let outer = [t1, t2, t4];
+        // Try 0, 1, 2, then 3 wildcards; within a level, a fixed order.
+        let mut patterns: Vec<[&str; 3]> = (0u8..8)
+            .map(|mask| {
+                let mut p = outer;
+                for (bit, slot) in p.iter_mut().enumerate() {
+                    if mask & (1 << bit) != 0 {
+                        *slot = WILDCARD;
+                    }
+                }
+                p
+            })
+            .collect();
+        patterns.sort_by_key(|p| p.iter().filter(|t| **t == WILDCARD).count());
+        patterns
             .iter()
-            .find(|p| bond_key(&p.type1, &p.type2) == key)
+            .find_map(|[a, b, d]| self.impropers.get(&improper_key(a, b, t3, d)))
     }
 
-    /// Look up angle parameters for three atom types.
-    ///
-    /// The central atom (`t2`) is fixed; `t1` and `t3` may be swapped.
-    pub fn find_angle(&self, t1: &str, t2: &str, t3: &str) -> Option<&AngleParam> {
-        let key = angle_key(t1, t2, t3);
-        self.angle_params
-            .iter()
-            .find(|p| angle_key(&p.type1, &p.type2, &p.type3) == key)
-    }
-
-    /// Look up dihedral parameters with wildcard matching.
-    ///
-    /// Returns all matching dihedral parameter entries. Both forward and
-    /// reverse atom-type orderings are considered.
-    pub fn find_dihedrals(&self, t1: &str, t2: &str, t3: &str, t4: &str) -> Vec<&DihedralParam> {
-        let mut results = Vec::new();
-        for dp in &self.dihedral_params {
-            if dihedral_matches(&dp.type1, &dp.type2, &dp.type3, &dp.type4, t1, t2, t3, t4) {
-                results.push(dp);
-            }
-        }
-        results
-    }
-
-    /// Look up improper dihedral parameters with wildcard matching.
-    ///
-    /// In AMBER convention, `t3` is the central atom type.
-    pub fn find_improper(&self, t1: &str, t2: &str, t3: &str, t4: &str) -> Option<&ImproperParam> {
-        self.improper_params
-            .iter()
-            .find(|p| improper_matches(&p.type1, &p.type2, &p.type3, &p.type4, t1, t2, t3, t4))
-    }
-
-    /// Look up Lennard-Jones parameters for an atom type, following equivalences.
-    ///
-    /// Performs a direct lookup first; if no match is found, searches the
-    /// non-bonded equivalence groups and returns parameters for the master type.
-    pub fn find_lj(&self, atom_type: &str) -> Option<&LjParam> {
-        // Direct lookup first
-        if let Some(lj) = self.lj_params.get(atom_type) {
+    /// Lennard-Jones parameters for an atom type, following non-bonded
+    /// equivalences (the first type of an equivalence group is the master).
+    pub fn lj(&self, atom_type: &str) -> Option<&LjParam> {
+        if let Some(lj) = self.lj.get(atom_type) {
             return Some(lj);
         }
-        // Check equivalences
-        for eq in &self.nb_equivalences {
-            if eq.types.iter().any(|t| t == atom_type) {
-                // Use the first type in the equivalence list as the master
-                if let Some(lj) = self.lj_params.get(&eq.types[0]) {
-                    return Some(lj);
-                }
-            }
-        }
-        None
+        self.nb_equivalences
+            .iter()
+            .filter(|eq| eq.types.iter().any(|t| t == atom_type))
+            .find_map(|eq| self.lj.get(&eq.types[0]))
     }
 }
 
-/// Canonical key for bond lookup (alphabetically sorted).
-fn bond_key(t1: &str, t2: &str) -> (String, String) {
-    if t1 <= t2 {
-        (t1.to_string(), t2.to_string())
-    } else {
-        (t2.to_string(), t1.to_string())
-    }
+fn bond_key(t1: &str, t2: &str) -> [String; 2] {
+    let (a, b) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+    [a.to_string(), b.to_string()]
 }
 
-/// Canonical key for angle lookup.
-///
-/// The central atom (`t2`) is fixed; `t1` and `t3` are sorted alphabetically
-/// so that A-B-C and C-B-A produce the same key.
-fn angle_key(t1: &str, t2: &str, t3: &str) -> (String, String, String) {
-    if t1 <= t3 {
-        (t1.to_string(), t2.to_string(), t3.to_string())
-    } else {
-        (t3.to_string(), t2.to_string(), t1.to_string())
-    }
+/// The central type stays in the middle; the ends are sorted.
+fn angle_key(t1: &str, t2: &str, t3: &str) -> [String; 3] {
+    let (a, c) = if t1 <= t3 { (t1, t3) } else { (t3, t1) };
+    [a.to_string(), t2.to_string(), c.to_string()]
 }
 
-/// Check if a dihedral parameter matches, considering `"X"` wildcards and direction.
-///
-/// Both forward (1-2-3-4) and reverse (4-3-2-1) orderings are checked.
-#[allow(clippy::too_many_arguments)]
-fn dihedral_matches(
-    p1: &str,
-    p2: &str,
-    p3: &str,
-    p4: &str,
-    t1: &str,
-    t2: &str,
-    t3: &str,
-    t4: &str,
-) -> bool {
-    let fwd = (p1 == t1 || p1 == "X") && (p2 == t2) && (p3 == t3) && (p4 == t4 || p4 == "X");
-    let rev = (p1 == t4 || p1 == "X") && (p2 == t3) && (p3 == t2) && (p4 == t1 || p4 == "X");
-    fwd || rev
+/// A torsion and its reverse are the same key.
+fn dihedral_key(t1: &str, t2: &str, t3: &str, t4: &str) -> [String; 4] {
+    let fwd = [t1, t2, t3, t4];
+    let rev = [t4, t3, t2, t1];
+    let k = if fwd <= rev { fwd } else { rev };
+    k.map(str::to_string)
 }
 
-/// Check if an improper parameter matches.
-///
-/// In AMBER convention, `p3`/`t3` is always the central atom and must match
-/// exactly. The other three positions (`t1`, `t2`, `t4`) are matched against
-/// `p1`, `p2`, `p4` in any order, with `"X"` acting as a wildcard.
-#[allow(clippy::too_many_arguments)]
-fn improper_matches(
-    p1: &str,
-    p2: &str,
-    p3: &str,
-    p4: &str,
-    t1: &str,
-    t2: &str,
-    t3: &str,
-    t4: &str,
-) -> bool {
-    // The central atom (p3/t3) must match exactly
-    if p3 != t3 {
-        return false;
-    }
-    // The other three can match in any combination with wildcard support
-    let mut targets = vec![t1, t2, t4];
-    let patterns = [p1, p2, p4];
-    for pat in &patterns {
-        if *pat == "X" {
-            continue;
-        }
-        if let Some(pos) = targets.iter().position(|t| *t == *pat) {
-            targets.remove(pos);
-        } else {
-            return false;
+fn improper_key(t1: &str, t2: &str, t3: &str, t4: &str) -> ImproperKey {
+    let mut outer = [t1, t2, t4];
+    outer.sort_unstable();
+    (outer.map(str::to_string), t3.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dih(t: [&str; 4], terms: &[(f64, f64)]) -> DihedralParam {
+        DihedralParam {
+            type1: t[0].into(),
+            type2: t[1].into(),
+            type3: t[2].into(),
+            type4: t[3].into(),
+            divider: 1.0,
+            terms: terms
+                .iter()
+                .map(|&(k, n)| DihedralTerm {
+                    force_constant: k,
+                    periodicity: n,
+                    phase: 0.0,
+                })
+                .collect(),
         }
     }
-    true
+
+    fn imp(t: [&str; 4], k: f64) -> ImproperParam {
+        ImproperParam {
+            type1: t[0].into(),
+            type2: t[1].into(),
+            type3: t[2].into(),
+            type4: t[3].into(),
+            force_constant: k,
+            periodicity: 2.0,
+            phase: 180.0,
+        }
+    }
+
+    fn ks(p: &DihedralParam) -> Vec<f64> {
+        p.terms.iter().map(|t| t.force_constant).collect()
+    }
+
+    #[test]
+    fn overlay_replaces_all_terms_of_a_dihedral() {
+        let mut base = ParameterSet::new();
+        base.insert_dihedral(dih(["C", "N", "CX", "CT"], &[(0.2, 1.0), (0.4, 3.0)]));
+        let mut frcmod = ParameterSet::new();
+        frcmod.insert_dihedral(dih(["CT", "CX", "N", "C"], &[(0.0, 4.0)]));
+        base.overlay(&frcmod);
+        // Reverse orientation in the frcmod still replaces the base entry.
+        assert_eq!(ks(base.dihedral("C", "N", "CX", "CT").unwrap()), vec![0.0]);
+    }
+
+    #[test]
+    fn specific_dihedral_beats_wildcard_and_wildcard_survives_overlay() {
+        let mut base = ParameterSet::new();
+        base.insert_dihedral(dih(["X", "C", "N", "X"], &[(2.5, 2.0)]));
+        let mut frcmod = ParameterSet::new();
+        frcmod.insert_dihedral(dih(["H", "N", "C", "O"], &[(2.0, 1.0), (2.5, 2.0)]));
+        base.overlay(&frcmod);
+        assert_eq!(
+            ks(base.dihedral("O", "C", "N", "H").unwrap()),
+            vec![2.0, 2.5]
+        );
+        assert_eq!(ks(base.dihedral("CT", "C", "N", "CT").unwrap()), vec![2.5]);
+        assert!(base.dihedral("CT", "CT", "CT", "CT").is_none());
+    }
+
+    #[test]
+    fn dihedral_single_end_wildcard() {
+        let mut ps = ParameterSet::new();
+        ps.insert_dihedral(dih(["X", "C", "N", "X"], &[(1.0, 2.0)]));
+        ps.insert_dihedral(dih(["X", "C", "N", "H"], &[(3.0, 2.0)]));
+        assert_eq!(ks(ps.dihedral("H", "N", "C", "O").unwrap()), vec![3.0]);
+    }
+
+    #[test]
+    fn most_specific_improper_wins_regardless_of_load_order() {
+        let mut base = ParameterSet::new();
+        base.insert_improper(imp(["C", "CX", "N", "H"], 1.1));
+        let mut later = ParameterSet::new();
+        later.insert_improper(imp(["X", "X", "N", "H"], 1.0));
+        base.overlay(&later);
+        // Outer types in any order.
+        assert_eq!(
+            base.improper("H", "C", "N", "CX").unwrap().force_constant,
+            1.1
+        );
+        assert_eq!(
+            base.improper("CT", "H", "N", "CT").unwrap().force_constant,
+            1.0
+        );
+        assert!(base.improper("CT", "H", "C", "CT").is_none());
+    }
+
+    #[test]
+    fn overlay_replaces_improper_with_same_key() {
+        let mut base = ParameterSet::new();
+        base.insert_improper(imp(["X", "X", "N", "H"], 1.0));
+        let mut later = ParameterSet::new();
+        later.insert_improper(imp(["X", "H", "N", "X"], 1.5));
+        base.overlay(&later);
+        assert_eq!(
+            base.improper("CT", "H", "N", "C").unwrap().force_constant,
+            1.5
+        );
+    }
+
+    #[test]
+    fn bonds_angles_and_lj_equivalence() {
+        let mut ps = ParameterSet::new();
+        ps.insert_bond(BondParam {
+            type1: "N".into(),
+            type2: "CT".into(),
+            force_constant: 337.0,
+            eq_length: 1.449,
+        });
+        ps.insert_angle(AngleParam {
+            type1: "N".into(),
+            type2: "CT".into(),
+            type3: "C".into(),
+            force_constant: 63.0,
+            eq_angle: 110.1,
+        });
+        ps.insert_lj(LjParam {
+            atom_type: "N".into(),
+            radius: 1.824,
+            well_depth: 0.17,
+        });
+        ps.push_nb_equivalence(NbEquiv {
+            types: vec!["N".into(), "NA".into()],
+        });
+        assert!(ps.bond("CT", "N").is_some());
+        assert!(ps.angle("C", "CT", "N").is_some());
+        assert!(ps.angle("CT", "N", "C").is_none());
+        assert_eq!(ps.lj("NA").unwrap().radius, 1.824);
+        assert!(ps.lj("ZZ").is_none());
+    }
 }
