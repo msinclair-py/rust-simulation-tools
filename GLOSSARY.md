@@ -1,0 +1,21 @@
+# rust-simulation-tools
+
+Building, parameterizing, minimizing and analysing AMBER-style molecular systems in Rust, with Python bindings.
+
+## Language
+
+**Topology**:
+The in-memory description of a molecular system's atoms, connectivity, and assigned force-field terms (bonds, angles, dihedrals, impropers, nonbonded parameters, exclusions). Produced by the system builder, the prmtop reader, or by taking a subset of another Topology.
+_Avoid_: PrmtopData, AmberTopology, system (when you mean the topology)
+
+**Prmtop**:
+The AMBER on-disk file format for a Topology. A serialisation, not a concept in its own right.
+_Avoid_: parm7 (except when naming the file extension)
+
+**Parameter set**:
+The merged force-field parameters available for typing a system, loaded from a base parameter file plus any number of frcmod overlays, with AMBER's precedence rules already applied.
+_Avoid_: force field params, ff params
+
+**Frcmod**:
+A force-field modification file whose entries override matching entries in the Parameter set loaded before it.
+_Avoid_: patch, overlay file

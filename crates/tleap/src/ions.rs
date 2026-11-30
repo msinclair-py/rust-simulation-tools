@@ -6,6 +6,7 @@
 //! enforced to prevent clustering.
 
 use crate::system::{Atom, System};
+use rst_core::element;
 use rst_core::forcefield::atom_types::element_from_type;
 use rst_core::forcefield::residue_lib::ResidueLibrary;
 
@@ -97,62 +98,6 @@ fn template_charge(lib: &ResidueLibrary, ion_name: &str) -> Result<f64, String> 
         .get(ion_name)
         .ok_or_else(|| format!("Ion template '{ion_name}' not found in residue library"))?;
     Ok(template.atoms.iter().map(|a| a.charge).sum())
-}
-
-/// Look up the mass for a given element symbol.
-///
-/// Returns a reasonable default (0.0) only for unrecognized elements.
-fn mass_for_element(element: &str) -> f64 {
-    match element {
-        "H" => 1.008,
-        "He" => 4.003,
-        "Li" => 6.941,
-        "C" => 12.011,
-        "N" => 14.007,
-        "O" => 15.999,
-        "F" => 18.998,
-        "Na" => 22.990,
-        "Mg" => 24.305,
-        "P" => 30.974,
-        "S" => 32.065,
-        "Cl" => 35.453,
-        "K" => 39.098,
-        "Ca" => 40.078,
-        "Fe" => 55.845,
-        "Zn" => 65.380,
-        "Br" => 79.904,
-        "Rb" => 85.468,
-        "I" => 126.904,
-        "Cs" => 132.905,
-        _ => 0.0,
-    }
-}
-
-/// Atomic number for a given element symbol.
-fn atomic_number_for_element(element: &str) -> i32 {
-    match element {
-        "H" => 1,
-        "He" => 2,
-        "Li" => 3,
-        "C" => 6,
-        "N" => 7,
-        "O" => 8,
-        "F" => 9,
-        "Na" => 11,
-        "Mg" => 12,
-        "P" => 15,
-        "S" => 16,
-        "Cl" => 17,
-        "K" => 19,
-        "Ca" => 20,
-        "Fe" => 26,
-        "Zn" => 30,
-        "Br" => 35,
-        "Rb" => 37,
-        "I" => 53,
-        "Cs" => 55,
-        _ => 0,
-    }
 }
 
 /// A candidate water molecule: its residue index and oxygen position.
@@ -349,11 +294,11 @@ pub fn add_ions(
             element_from_type(ion_name).unwrap_or("X")
         })
         .to_string();
-    let ion_mass = mass_for_element(&ion_element);
+    let ion_mass = element::mass(&ion_element);
     let ion_atomic_number = if ion_element_number > 0 {
         ion_element_number
     } else {
-        atomic_number_for_element(&ion_element)
+        element::atomic_number(&ion_element) as i32
     };
 
     // Total charge of the ion template (sum of all atoms, but for monatomic

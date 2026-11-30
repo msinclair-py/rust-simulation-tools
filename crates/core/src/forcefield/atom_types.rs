@@ -80,7 +80,42 @@ pub fn element_from_type(atom_type: &str) -> Option<&'static str> {
         // ---- Extra points / lone pairs (no element) ----
         "EP" | "LP" => None,
 
-        // Unknown type
+        // Unknown type: GAFF-style lowercase types start with the element.
+        _ => element_from_gaff_prefix(atom_type),
+    }
+}
+
+/// Fallback for unlisted GAFF-style (lowercase) types: infer the element
+/// from the leading letter(s), e.g. `"cz9"` → `"C"`, `"br2"` → `"Br"`.
+fn element_from_gaff_prefix(atom_type: &str) -> Option<&'static str> {
+    let b = atom_type.as_bytes();
+    match b.first()? {
+        b'c' if b.get(1) == Some(&b'l') => Some("Cl"),
+        b'b' if b.get(1) == Some(&b'r') => Some("Br"),
+        b'c' => Some("C"),
+        b'n' => Some("N"),
+        b'o' => Some("O"),
+        b'h' => Some("H"),
+        b's' => Some("S"),
+        b'p' => Some("P"),
+        b'f' => Some("F"),
+        b'i' => Some("I"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::element_from_type;
+
+    #[test]
+    fn known_and_fallback_types() {
+        assert_eq!(element_from_type("CT"), Some("C"));
+        assert_eq!(element_from_type("c3"), Some("C"));
+        assert_eq!(element_from_type("cz9"), Some("C"));
+        assert_eq!(element_from_type("br2"), Some("Br"));
+        assert_eq!(element_from_type("EP"), None);
+        assert_eq!(element_from_type("XYZ"), None);
+        assert_eq!(element_from_type(""), None);
     }
 }
