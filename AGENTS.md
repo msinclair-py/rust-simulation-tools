@@ -16,5 +16,5 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root, created lazi
 
 ## Git workflow
 
-- `develop` is the integration branch. Branch features and bug fixes off `develop` and open PRs back onto `develop`; merge them with **squash merges**.
+- `develop` is the integration branch. Branch features and bug fixes off `develop` and open PRs back onto `develop`.
 - `main` receives periodic release PRs from `develop`. Don't open feature or fix PRs directly against `main`.
