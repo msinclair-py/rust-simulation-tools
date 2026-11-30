@@ -9,6 +9,7 @@
 #![allow(clippy::type_complexity)]
 
 pub mod amber;
+pub mod element;
 pub mod fingerprint;
 pub mod forcefield;
 pub mod graph;

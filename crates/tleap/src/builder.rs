@@ -26,6 +26,7 @@ use std::path::Path;
 
 use rst_core::amber::inpcrd_writer::{write_inpcrd, InpcrdData};
 use rst_core::amber::prmtop_writer::{write_prmtop, PrmtopData};
+use rst_core::element;
 use rst_core::forcefield::atom_types::element_from_type;
 use rst_core::forcefield::loader::LoadedForceField;
 use rst_core::forcefield::residue_lib::ResidueTemplate;
@@ -537,11 +538,11 @@ impl SystemBuilder {
                 // Find matching template atom.
                 if let Some(tmpl_atom) = tmpl.atoms.iter().find(|ta| ta.name == atom_name) {
                     let element = element_from_type(&tmpl_atom.atom_type).unwrap_or("");
-                    let mass = mass_for_element(element);
+                    let mass = element::mass(element);
                     let atomic_number = if tmpl_atom.element_number > 0 {
                         tmpl_atom.element_number
                     } else {
-                        atomic_number_for_element(element)
+                        element::atomic_number(element) as i32
                     };
 
                     let local_idx = atoms.len();
@@ -569,8 +570,8 @@ impl SystemBuilder {
                         atom_type: guess_atom_type(atom_name, &pdb_atom.element),
                         element: pdb_atom.element.clone(),
                         charge: 0.0,
-                        mass: mass_for_element(&pdb_atom.element),
-                        atomic_number: atomic_number_for_element(&pdb_atom.element),
+                        mass: element::mass(&pdb_atom.element),
+                        atomic_number: element::atomic_number(&pdb_atom.element) as i32,
                         position: pdb_atom.position,
                         residue_idx: 0,
                         born_radius: 0.0,
@@ -611,8 +612,8 @@ impl SystemBuilder {
                     atom_type: guess_atom_type(atom_name, &pdb_atom.element),
                     element: pdb_atom.element.clone(),
                     charge: 0.0,
-                    mass: mass_for_element(&pdb_atom.element),
-                    atomic_number: atomic_number_for_element(&pdb_atom.element),
+                    mass: element::mass(&pdb_atom.element),
+                    atomic_number: element::atomic_number(&pdb_atom.element) as i32,
                     position: pdb_atom.position,
                     residue_idx: 0,
                     born_radius: 0.0,
@@ -827,14 +828,14 @@ fn mol2_to_system(mol2: &Mol2Molecule) -> Result<System, String> {
 
 /// Convert a single mol2 atom to a system atom.
 fn mol2_atom_to_system_atom(ma: &rst_core::mol2::Mol2Atom) -> Atom {
-    let element = gaff_type_to_element(&ma.atom_type);
+    let element = element_from_type(&ma.atom_type).unwrap_or("X");
     Atom {
         name: ma.name.clone(),
         atom_type: ma.atom_type.clone(),
         element: element.to_string(),
         charge: ma.charge,
-        mass: mass_for_element(element),
-        atomic_number: atomic_number_for_element(element),
+        mass: element::mass(element),
+        atomic_number: element::atomic_number(element) as i32,
         position: ma.position,
         residue_idx: 0,
         born_radius: 0.0,
@@ -874,11 +875,11 @@ fn build_residue_atoms_from_cif(
 
             if let Some(tmpl_atom) = tmpl.atoms.iter().find(|ta| ta.name == atom_name) {
                 let element = element_from_type(&tmpl_atom.atom_type).unwrap_or("");
-                let mass = mass_for_element(element);
+                let mass = element::mass(element);
                 let atomic_number = if tmpl_atom.element_number > 0 {
                     tmpl_atom.element_number
                 } else {
-                    atomic_number_for_element(element)
+                    element::atomic_number(element) as i32
                 };
 
                 let local_idx = atoms.len();
@@ -905,8 +906,8 @@ fn build_residue_atoms_from_cif(
                     atom_type: guess_atom_type(atom_name, &cif_atom.element),
                     element: cif_atom.element.clone(),
                     charge: 0.0,
-                    mass: mass_for_element(&cif_atom.element),
-                    atomic_number: atomic_number_for_element(&cif_atom.element),
+                    mass: element::mass(&cif_atom.element),
+                    atomic_number: element::atomic_number(&cif_atom.element) as i32,
                     position: cif_atom.position,
                     residue_idx: 0,
                     born_radius: 0.0,
@@ -937,8 +938,8 @@ fn build_residue_atoms_from_cif(
                 atom_type: guess_atom_type(atom_name, &cif_atom.element),
                 element: cif_atom.element.clone(),
                 charge: 0.0,
-                mass: mass_for_element(&cif_atom.element),
-                atomic_number: atomic_number_for_element(&cif_atom.element),
+                mass: element::mass(&cif_atom.element),
+                atomic_number: element::atomic_number(&cif_atom.element) as i32,
                 position: cif_atom.position,
                 residue_idx: 0,
                 born_radius: 0.0,
@@ -1118,89 +1119,5 @@ fn guess_atom_type(atom_name: &str, element: &str) -> String {
         "S" => "S".to_string(),
         "P" => "P".to_string(),
         _ => element.to_string(),
-    }
-}
-
-/// Derive element from a GAFF2 atom type.
-///
-/// GAFF2 types are lowercase and start with the element letter(s).
-fn gaff_type_to_element(gaff_type: &str) -> &str {
-    // Try the forcefield module first.
-    if let Some(elem) = element_from_type(gaff_type) {
-        return elem;
-    }
-
-    // Fallback: parse the first character(s) of the type name.
-    let bytes = gaff_type.as_bytes();
-    if bytes.is_empty() {
-        return "X";
-    }
-    match bytes[0] {
-        b'c' => "C",
-        b'n' => "N",
-        b'o' => "O",
-        b'h' => "H",
-        b's' => "S",
-        b'p' => "P",
-        b'f' => "F",
-        b'i' => "I",
-        b'b' if bytes.len() > 1 && bytes[1] == b'r' => "Br",
-        _ => "X",
-    }
-}
-
-/// Look up atomic mass for a given element symbol.
-fn mass_for_element(element: &str) -> f64 {
-    match element {
-        "H" => 1.008,
-        "He" => 4.003,
-        "Li" => 6.941,
-        "C" => 12.011,
-        "N" => 14.007,
-        "O" => 15.999,
-        "F" => 18.998,
-        "Na" => 22.990,
-        "Mg" => 24.305,
-        "P" => 30.974,
-        "S" => 32.065,
-        "Cl" => 35.453,
-        "K" => 39.098,
-        "Ca" => 40.078,
-        "Fe" => 55.845,
-        "Zn" => 65.380,
-        "Br" => 79.904,
-        "Rb" => 85.468,
-        "I" => 126.904,
-        "Cs" => 132.905,
-        "" => 0.0,
-        _ => 0.0,
-    }
-}
-
-/// Look up atomic number for a given element symbol.
-fn atomic_number_for_element(element: &str) -> i32 {
-    match element {
-        "H" => 1,
-        "He" => 2,
-        "Li" => 3,
-        "C" => 6,
-        "N" => 7,
-        "O" => 8,
-        "F" => 9,
-        "Na" => 11,
-        "Mg" => 12,
-        "P" => 15,
-        "S" => 16,
-        "Cl" => 17,
-        "K" => 19,
-        "Ca" => 20,
-        "Fe" => 26,
-        "Zn" => 30,
-        "Br" => 35,
-        "Rb" => 37,
-        "I" => 53,
-        "Cs" => 55,
-        "" => 0,
-        _ => 0,
     }
 }

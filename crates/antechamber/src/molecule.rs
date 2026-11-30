@@ -95,7 +95,7 @@ impl AcMolecule {
             .iter()
             .enumerate()
             .map(|(i, a)| {
-                let an = rst_core::sdf::SdfMolecule::atomic_number(&a.element);
+                let an = rst_core::element::atomic_number(&a.element);
                 AcAtom {
                     name: format!("{}{}", a.element, i + 1),
                     element: a.element.clone(),
@@ -179,8 +179,7 @@ impl AcMolecule {
             }
         };
 
-        let atomic_number_from_element =
-            |e: &str| -> u8 { rst_core::sdf::SdfMolecule::atomic_number(e) };
+        let atomic_number_from_element = |e: &str| -> u8 { rst_core::element::atomic_number(e) };
 
         let mut atoms: Vec<AcAtom> = mol2
             .atoms
