@@ -3,7 +3,7 @@
 //! Creates a self-consistent `AmberTopology` for a subset of atoms by
 //! re-indexing bonds, angles, dihedrals, and exclusion lists.
 
-use rst_core::amber::prmtop::AmberTopology;
+use rst_core::amber::prmtop::{AmberTopology, CmapTerm};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -27,6 +27,22 @@ pub fn extract_subtopology(topology: &AmberTopology, atom_indices: &[usize]) -> 
     for (new_idx, &old_idx) in atom_indices.iter().enumerate() {
         old_to_new.insert(old_idx, new_idx);
     }
+
+    // Keep CMAP terms whose five atoms are all in the subset.
+    let cmaps: Vec<_> = topology
+        .cmaps
+        .iter()
+        .filter_map(|t| {
+            let mut atoms = [0; 5];
+            for (dst, old) in atoms.iter_mut().zip(t.atoms) {
+                *dst = *old_to_new.get(&old)?;
+            }
+            Some(CmapTerm {
+                atoms,
+                grid: t.grid,
+            })
+        })
+        .collect();
 
     // Subset per-atom arrays
     let atom_names: Vec<String> = atom_indices
@@ -165,6 +181,8 @@ pub fn extract_subtopology(topology: &AmberTopology, atom_indices: &[usize]) -> 
         lj_acoef: Arc::clone(&topology.lj_acoef),
         lj_bcoef: Arc::clone(&topology.lj_bcoef),
         nb_parm_index: Arc::clone(&topology.nb_parm_index),
+        cmap_grids: Arc::clone(&topology.cmap_grids),
+        cmaps,
     }
 }
 

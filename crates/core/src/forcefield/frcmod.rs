@@ -2,7 +2,7 @@
 //!
 //! The frcmod format contains sections that override or add to a base AMBER
 //! parameter set. Unlike the full parm `.dat` format, frcmod files use explicit
-//! section headers (`MASS`, `BOND`, `ANGL`, `DIHE`, `IMPR`, `NONBON`) and omit
+//! section headers (`MASS`, `BOND`, `ANGL`, `DIHE`, `IMPR`, `NONBON`, `CMAP`) and omit
 //! sections that are not modified (e.g., hydrophilic atoms, H-bond 10-12, and
 //! non-bonded equivalences).
 //!
@@ -14,7 +14,7 @@ use super::fields::{
     TWO_TYPES_WIDTH,
 };
 use super::parameters::{
-    AngleParam, AtomType, BondParam, DihedralParam, DihedralTerm, ImproperParam, LjParam,
+    AngleParam, AtomType, BondParam, CmapGrid, DihedralParam, DihedralTerm, ImproperParam, LjParam,
     ParameterSet,
 };
 
@@ -28,8 +28,7 @@ enum Section {
     Dihedral,
     Improper,
     Nonbon,
-    /// Sections we recognize but skip (e.g., CMAP).
-    Unknown,
+    Cmap,
 }
 
 /// Attempt to classify a line as a section header.
@@ -45,7 +44,7 @@ fn classify_header(line: &str) -> Option<Section> {
         s if s == "DIHE" || s == "DIHEDRAL" => Some(Section::Dihedral),
         s if s == "IMPR" || s == "IMPROPER" => Some(Section::Improper),
         s if s == "NONBON" || s == "NONB" => Some(Section::Nonbon),
-        s if s == "CMAP" || s.starts_with("CMAP") => Some(Section::Unknown),
+        "CMAP" => Some(Section::Cmap),
         _ => None,
     }
 }
@@ -74,6 +73,7 @@ pub fn parse_frcmod(content: &str) -> Result<ParameterSet, String> {
     // Accumulator for multi-term dihedrals. When a dihedral line has a negative
     // periodicity (PN < 0), additional terms follow for the same type combination.
     let mut pending_dihedral: Option<DihedralParam> = None;
+    let mut cmap = CmapReader::default();
 
     while idx < lines.len() {
         let line = lines[idx];
@@ -84,6 +84,7 @@ pub fn parse_frcmod(content: &str) -> Result<ParameterSet, String> {
             if let Some(dih) = pending_dihedral.take() {
                 params.insert_dihedral(dih);
             }
+            cmap.finish(&mut params)?;
             current_section = section;
             idx += 1;
             continue;
@@ -98,8 +99,7 @@ pub fn parse_frcmod(content: &str) -> Result<ParameterSet, String> {
             continue;
         }
 
-        // Skip content in unknown sections (e.g., CMAP data).
-        if current_section == Section::Unknown || current_section == Section::Title {
+        if current_section == Section::Title {
             idx += 1;
             continue;
         }
@@ -113,7 +113,8 @@ pub fn parse_frcmod(content: &str) -> Result<ParameterSet, String> {
             }
             Section::Improper => parse_improper_line(line, &mut params)?,
             Section::Nonbon => parse_nonbon_line(line, &mut params)?,
-            Section::Title | Section::Unknown => unreachable!(),
+            Section::Cmap => cmap.line(line, &mut params)?,
+            Section::Title => unreachable!(),
         }
 
         idx += 1;
@@ -123,8 +124,123 @@ pub fn parse_frcmod(content: &str) -> Result<ParameterSet, String> {
     if let Some(dih) = pending_dihedral.take() {
         params.insert_dihedral(dih);
     }
+    cmap.finish(&mut params)?;
 
     Ok(params)
+}
+
+/// Which `%FLAG` field of a CMAP block the following data lines belong to.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum CmapField {
+    #[default]
+    None,
+    Title,
+    ResList,
+    Parameter,
+}
+
+/// Accumulates one CMAP block at a time:
+///
+/// ```text
+/// %FLAG CMAP_COUNT   1
+/// %FLAG CMAP_TITLE
+/// Gly CMAP
+/// %FLAG CMAP_RESLIST  1
+/// GLY
+/// %FLAG CMAP_RESOLUTION 24
+/// %FLAG CMAP_PARAMETER
+///   0.82366   1.09817 ...   (resolution² values)
+/// ```
+#[derive(Debug, Default)]
+struct CmapReader {
+    open: bool,
+    field: CmapField,
+    title: Option<String>,
+    residues: Vec<String>,
+    resolution: usize,
+    values: Vec<f64>,
+}
+
+impl CmapReader {
+    fn line(&mut self, line: &str, params: &mut ParameterSet) -> Result<(), String> {
+        let trimmed = line.trim();
+        if trimmed.starts_with("%COMMENT") {
+            return Ok(());
+        }
+        if let Some(flag) = trimmed.strip_prefix("%FLAG") {
+            let mut words = flag.split_whitespace();
+            let name = words.next().unwrap_or("");
+            let arg = |w: Option<&str>| -> Result<usize, String> {
+                w.and_then(|v| v.parse().ok())
+                    .ok_or_else(|| format!("CMAP: expected a count after {name}: '{line}'"))
+            };
+            self.field = CmapField::None;
+            match name {
+                "CMAP_COUNT" => {
+                    self.finish(params)?;
+                    self.open = true;
+                }
+                "CMAP_TITLE" => self.field = CmapField::Title,
+                "CMAP_RESLIST" => self.field = CmapField::ResList,
+                "CMAP_RESOLUTION" => self.resolution = arg(words.next())?,
+                "CMAP_PARAMETER" => self.field = CmapField::Parameter,
+                _ => return Err(format!("CMAP: unsupported flag '{trimmed}'")),
+            }
+            return Ok(());
+        }
+        if !self.open {
+            return Err(format!("CMAP: data before %FLAG CMAP_COUNT: '{line}'"));
+        }
+        match self.field {
+            CmapField::Title => {
+                self.title = Some(trimmed.to_string());
+                self.field = CmapField::None;
+            }
+            CmapField::ResList => self
+                .residues
+                .extend(trimmed.split_whitespace().map(str::to_string)),
+            CmapField::Parameter => {
+                for w in trimmed.split_whitespace() {
+                    let v = w
+                        .parse()
+                        .map_err(|_| format!("CMAP: bad grid value '{w}' in '{line}'"))?;
+                    self.values.push(v);
+                }
+            }
+            CmapField::None => return Err(format!("CMAP: unexpected line '{line}'")),
+        }
+        Ok(())
+    }
+
+    /// Validate and store the block being read, if any.
+    fn finish(&mut self, params: &mut ParameterSet) -> Result<(), String> {
+        if !std::mem::take(&mut self.open) {
+            return Ok(());
+        }
+        let block = std::mem::take(self);
+        let title = block.title.ok_or("CMAP: block without CMAP_TITLE")?;
+        // The RESLIST count is advisory: frcmod.ff19SB declares 11 residues
+        // for "Leu CMAP" but lists 12 (CNX), and tleap applies all of them.
+        if block.residues.is_empty() {
+            return Err(format!("CMAP '{title}': empty RESLIST"));
+        }
+        if block.resolution == 0 || block.values.len() != block.resolution * block.resolution {
+            return Err(format!(
+                "CMAP '{title}': expected {}² grid values, found {}",
+                block.resolution,
+                block.values.len()
+            ));
+        }
+        params.push_cmap(
+            CmapGrid {
+                title,
+                resolution: block.resolution,
+                values: block.values,
+            },
+            &block.residues,
+        );
+        Ok(())
+    }
 }
 
 /// Parse a MASS section line.
@@ -400,4 +516,32 @@ fn parse_nonbon_line(line: &str, params: &mut ParameterSet) -> Result<(), String
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forcefield::data;
+
+    #[test]
+    fn ff19sb_cmap_grids_are_parsed() {
+        let p = parse_frcmod(data::FRCMOD_FF19SB).unwrap();
+        let (gly, g) = p.cmap("GLY").unwrap();
+        assert_eq!(g.title, "Gly CMAP");
+        assert_eq!(g.resolution, 24);
+        assert_eq!(g.values.len(), 576);
+        assert_eq!(g.values[0], 0.82366);
+        let (leu, l) = p.cmap("PHE").unwrap();
+        assert_eq!(l.title, "Leu CMAP");
+        assert!(gly < leu);
+        assert_eq!(p.cmap("HIE").unwrap().0, leu);
+        assert!(p.cmap("ACE").is_none());
+    }
+
+    #[test]
+    fn cmap_value_count_is_checked() {
+        let bad = "t\nCMAP\n%FLAG CMAP_COUNT 1\n%FLAG CMAP_TITLE\nX\n%FLAG CMAP_RESLIST 1\nALA\n\
+                   %FLAG CMAP_RESOLUTION 2\n%FLAG CMAP_PARAMETER\n 1.0 2.0 3.0\n";
+        assert!(parse_frcmod(bad).unwrap_err().contains("grid values"));
+    }
 }

@@ -5,7 +5,7 @@ Building, parameterizing, minimizing and analysing AMBER-style molecular systems
 ## Language
 
 **Topology**:
-The in-memory description of a molecular system's atoms, connectivity, and assigned force-field terms (bonds, angles, dihedrals, impropers, nonbonded parameters, exclusions). Produced by the system builder, the prmtop reader, or by taking a subset of another Topology.
+The in-memory description of a molecular system's atoms, connectivity, and assigned force-field terms (bonds, angles, dihedrals, impropers, CMAP terms, nonbonded parameters, exclusions). Produced by the system builder, the prmtop reader, or by taking a subset of another Topology.
 _Avoid_: PrmtopData, AmberTopology, system (when you mean the topology)
 
 **Prmtop**:
@@ -19,3 +19,7 @@ _Avoid_: force field params, ff params
 **Frcmod**:
 A force-field modification file whose entries override matching entries in the Parameter set loaded before it.
 _Avoid_: patch, overlay file
+
+**CMAP**:
+A residue-specific correction to the backbone energy, tabulated on a grid of the φ and ψ torsion angles. A Parameter set holds the grids; a Topology holds one CMAP term per non-terminal residue that has a grid. ff19SB relies on CMAP in place of the backbone torsions it zeroes.
+_Avoid_: correction map, cross-term (alone)

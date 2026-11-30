@@ -136,6 +136,20 @@ pub struct NbEquiv {
     pub types: Vec<String>,
 }
 
+/// A CMAP correction grid: energy (kcal/mol) on a periodic φ/ψ grid.
+///
+/// `values` has `resolution²` entries in the order they appear in the
+/// parameter file (the same order a prmtop stores them).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CmapGrid {
+    /// Title from the parameter file (e.g. "Ala CMAP").
+    pub title: String,
+    /// Grid points per dimension (24 for ff19SB, i.e. 15° spacing).
+    pub resolution: usize,
+    /// Grid energies in kcal/mol.
+    pub values: Vec<f64>,
+}
+
 /// Merged force-field parameters with AMBER/tleap precedence applied.
 ///
 /// See the module docs for the precedence rules. Construct one by parsing a
@@ -150,6 +164,10 @@ pub struct ParameterSet {
     impropers: HashMap<ImproperKey, ImproperParam>,
     lj: HashMap<String, LjParam>,
     nb_equivalences: Vec<NbEquiv>,
+    /// CMAP grids in definition order.
+    cmap_grids: Vec<CmapGrid>,
+    /// Residue name -> index into `cmap_grids`.
+    cmap_residues: HashMap<String, usize>,
     /// 1-4 electrostatic scaling factor (divide by this).
     pub scee: f64,
     /// 1-4 van der Waals scaling factor (divide by this).
@@ -178,6 +196,8 @@ impl ParameterSet {
             impropers: HashMap::new(),
             lj: HashMap::new(),
             nb_equivalences: Vec::new(),
+            cmap_grids: Vec::new(),
+            cmap_residues: HashMap::new(),
             scee: 1.2,
             scnb: 2.0,
         }
@@ -209,6 +229,11 @@ impl ParameterSet {
         }
         self.nb_equivalences
             .extend(later.nb_equivalences.iter().cloned());
+        let offset = self.cmap_grids.len();
+        self.cmap_grids.extend(later.cmap_grids.iter().cloned());
+        for (res, &i) in &later.cmap_residues {
+            self.cmap_residues.insert(res.clone(), offset + i);
+        }
     }
 
     // ----- construction (parsers) -------------------------------------------
@@ -243,6 +268,16 @@ impl ParameterSet {
 
     pub(crate) fn push_nb_equivalence(&mut self, eq: NbEquiv) {
         self.nb_equivalences.push(eq);
+    }
+
+    /// Add a CMAP grid applying to `residues`, replacing any earlier grid
+    /// for those residue names.
+    pub(crate) fn push_cmap(&mut self, grid: CmapGrid, residues: &[String]) {
+        let i = self.cmap_grids.len();
+        self.cmap_grids.push(grid);
+        for r in residues {
+            self.cmap_residues.insert(r.clone(), i);
+        }
     }
 
     // ----- queries ----------------------------------------------------------
@@ -302,6 +337,15 @@ impl ParameterSet {
         patterns
             .iter()
             .find_map(|[a, b, d]| self.impropers.get(&improper_key(a, b, t3, d)))
+    }
+
+    /// The CMAP grid for a residue name, with its definition rank.
+    ///
+    /// The rank orders grids as they were defined across loaded files;
+    /// tleap writes the grids a system uses in this order.
+    pub fn cmap(&self, residue: &str) -> Option<(usize, &CmapGrid)> {
+        let &i = self.cmap_residues.get(residue)?;
+        Some((i, &self.cmap_grids[i]))
     }
 
     /// Lennard-Jones parameters for an atom type, following non-bonded
@@ -475,5 +519,30 @@ mod tests {
         assert!(ps.angle("CT", "N", "C").is_none());
         assert_eq!(ps.lj("NA").unwrap().radius, 1.824);
         assert!(ps.lj("ZZ").is_none());
+    }
+
+    #[test]
+    fn later_cmap_replaces_grid_for_residue_and_keeps_order() {
+        let grid = |t: &str| CmapGrid {
+            title: t.into(),
+            resolution: 1,
+            values: vec![0.0],
+        };
+        let mut base = ParameterSet::new();
+        base.push_cmap(grid("Gly"), &["GLY".into()]);
+        base.push_cmap(grid("Ala"), &["ALA".into(), "SER".into()]);
+        let mut later = ParameterSet::new();
+        later.push_cmap(grid("Ser2"), &["SER".into()]);
+        base.overlay(&later);
+
+        let (gly, g) = base.cmap("GLY").unwrap();
+        let (ala, a) = base.cmap("ALA").unwrap();
+        let (ser, s) = base.cmap("SER").unwrap();
+        assert_eq!(
+            (g.title.as_str(), a.title.as_str(), s.title.as_str()),
+            ("Gly", "Ala", "Ser2")
+        );
+        assert!(gly < ala && ala < ser);
+        assert!(base.cmap("PRO").is_none());
     }
 }

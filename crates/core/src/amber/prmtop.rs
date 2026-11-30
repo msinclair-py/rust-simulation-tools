@@ -12,6 +12,8 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::forcefield::CmapGrid;
+
 // ============================================================================
 // Unit Conversion Constants
 // ============================================================================
@@ -103,6 +105,19 @@ pub struct AmberTopology {
     pub lj_acoef: Arc<Vec<f64>>,
     pub lj_bcoef: Arc<Vec<f64>>,
     pub nb_parm_index: Arc<Vec<i64>>,
+
+    // CMAP backbone corrections (empty when the prmtop has none)
+    /// CMAP grids, indexed by [`CmapTerm::grid`].
+    pub cmap_grids: Arc<Vec<CmapGrid>>,
+    pub cmaps: Vec<CmapTerm>,
+}
+
+/// One CMAP term: the five backbone atoms C(i-1), N, CA, C, N(i+1)
+/// (0-based) whose φ/ψ select an energy from `cmap_grids[grid]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CmapTerm {
+    pub atoms: [usize; 5],
+    pub grid: usize,
 }
 
 /// Atom selection grouped by residue for fingerprint calculations.
@@ -319,12 +334,15 @@ impl AmberTopology {
 /// Internal parser state for reading FLAG/FORMAT sections.
 struct PrmtopParser {
     sections: HashMap<String, Vec<String>>,
+    /// First `%COMMENT` line of each section, without the prefix.
+    comments: HashMap<String, String>,
 }
 
 impl PrmtopParser {
     fn new() -> Self {
         Self {
             sections: HashMap::new(),
+            comments: HashMap::new(),
         }
     }
 
@@ -352,7 +370,14 @@ impl PrmtopParser {
             } else if line.starts_with("%FORMAT") {
                 // Skip format line, we'll parse dynamically
                 continue;
-            } else if line.starts_with("%VERSION") || line.starts_with("%COMMENT") {
+            } else if let Some(comment) = line.strip_prefix("%COMMENT") {
+                if let Some(flag) = &current_flag {
+                    self.comments
+                        .entry(flag.clone())
+                        .or_insert_with(|| comment.trim().to_string());
+                }
+                continue;
+            } else if line.starts_with("%VERSION") {
                 // Skip header lines
                 continue;
             } else if current_flag.is_some() {
@@ -695,6 +720,8 @@ pub fn parse_prmtop<P: AsRef<Path>>(path: P) -> Result<AmberTopology, String> {
         .and_then(|v| v.first().copied())
         .unwrap_or(2.0);
 
+    let (cmap_grids, cmaps) = parse_cmap(&parser)?;
+
     Ok(AmberTopology {
         n_atoms,
         n_residues,
@@ -730,5 +757,61 @@ pub fn parse_prmtop<P: AsRef<Path>>(path: P) -> Result<AmberTopology, String> {
         lj_acoef: Arc::new(acoef),
         lj_bcoef: Arc::new(bcoef),
         nb_parm_index: Arc::new(nb_parm_index),
+        cmap_grids: Arc::new(cmap_grids),
+        cmaps,
     })
+}
+
+/// Parse the AMBER `CMAP_*` sections, if present.
+fn parse_cmap(parser: &PrmtopParser) -> Result<(Vec<CmapGrid>, Vec<CmapTerm>), String> {
+    let Ok(count) = parser.parse_integers("CMAP_COUNT") else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let n_grids = *count.get(1).ok_or("CMAP_COUNT needs two values")? as usize;
+    let resolutions = parser.parse_integers("CMAP_RESOLUTION")?;
+    if resolutions.len() != n_grids {
+        return Err(format!(
+            "CMAP_RESOLUTION has {} entries, expected {n_grids}",
+            resolutions.len()
+        ));
+    }
+    let grids = resolutions
+        .iter()
+        .enumerate()
+        .map(|(i, &res)| {
+            let flag = format!("CMAP_PARAMETER_{:02}", i + 1);
+            let values = parser.parse_floats(&flag)?;
+            let resolution = res as usize;
+            if values.len() != resolution * resolution {
+                return Err(format!(
+                    "{flag}: expected {resolution}² values, found {}",
+                    values.len()
+                ));
+            }
+            Ok(CmapGrid {
+                title: parser.comments.get(&flag).cloned().unwrap_or_default(),
+                resolution,
+                values,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let index = parser.parse_integers("CMAP_INDEX")?;
+    let (rows, rest) = index.as_chunks::<6>();
+    if !rest.is_empty() {
+        return Err("CMAP_INDEX length is not a multiple of 6".into());
+    }
+    let terms = rows
+        .iter()
+        .map(|r| {
+            let grid = r[5] as usize;
+            if grid == 0 || grid > grids.len() {
+                return Err(format!("CMAP_INDEX refers to missing grid {grid}"));
+            }
+            Ok(CmapTerm {
+                atoms: [0, 1, 2, 3, 4].map(|k| (r[k] - 1) as usize),
+                grid: grid - 1,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((grids, terms))
 }
