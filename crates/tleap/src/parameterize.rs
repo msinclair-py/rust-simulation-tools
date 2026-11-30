@@ -3,7 +3,7 @@
 //!
 //! The main entry point is [`generate_prmtop_data`], which takes a fully built
 //! [`System`] (atoms, bonds, residues, coordinates already populated from template
-//! matching) and a [`ForceFieldParams`] database, then enumerates all bonded
+//! matching) and a [`ParameterSet`] database, then enumerates all bonded
 //! interactions, looks up parameters, builds LJ tables and exclusion lists, and
 //! packages everything into a [`PrmtopData`] ready for the prmtop writer.
 
@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::system::System;
 use rst_core::amber::inpcrd_writer::InpcrdData;
 use rst_core::amber::prmtop_writer::{BoxInfo, PrmtopData};
-use rst_core::forcefield::parameters::ForceFieldParams;
+use rst_core::forcefield::parameters::ParameterSet;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -109,7 +109,7 @@ struct ResolvedImproper {
 /// a bonded interaction present in the system.
 pub fn generate_prmtop_data(
     system: &System,
-    ff_params: &ForceFieldParams,
+    ff_params: &ParameterSet,
     title: &str,
 ) -> Result<PrmtopData, String> {
     let n_atoms = system.n_atoms();
@@ -164,7 +164,7 @@ pub fn generate_prmtop_data(
     let atom_names: Vec<String> = system.atoms.iter().map(|a| a.name.clone()).collect();
     let charges: Vec<f64> = system.atoms.iter().map(|a| a.charge).collect();
     let atomic_numbers: Vec<i32> = system.atoms.iter().map(|a| a.atomic_number).collect();
-    let masses: Vec<f64> = system.atoms.iter().map(|a| a.mass).collect();
+    let masses = atom_type_masses(system, ff_params)?;
     let amber_atom_types: Vec<String> = system.atoms.iter().map(|a| a.atom_type.clone()).collect();
 
     // Step 11: Build residue arrays.
@@ -315,6 +315,34 @@ fn enumerate_dihedrals(n_atoms: usize, adj: &[Vec<usize>]) -> Vec<(usize, usize,
 
 /// Enumerate candidate improper dihedrals.
 ///
+/// Order the three outer atoms of an improper the way tleap does: atoms whose
+/// type is named in the matched parameter take that position (lowest atom
+/// index first when a type repeats), and wildcard positions are filled with
+/// the remaining atoms in index order.
+fn order_improper_atoms(
+    system: &System,
+    neighbors: &[usize],
+    param: &rst_core::forcefield::ImproperParam,
+) -> [usize; 3] {
+    let mut remaining: Vec<usize> = neighbors.to_vec();
+    remaining.sort_unstable();
+    let pattern = [&param.type1, &param.type2, &param.type4];
+    let mut slots: [Option<usize>; 3] = [None; 3];
+    for (slot, ty) in slots.iter_mut().zip(pattern) {
+        if ty.as_str() == "X" {
+            continue;
+        }
+        if let Some(pos) = remaining
+            .iter()
+            .position(|&a| system.atoms[a].atom_type == *ty)
+        {
+            *slot = Some(remaining.remove(pos));
+        }
+    }
+    let mut rest = remaining.into_iter();
+    slots.map(|s| s.or_else(|| rest.next()).expect("three neighbours"))
+}
+
 /// For each atom that has exactly 3 bonds and is a plausible sp2 center
 /// (C, N, or similar), check whether the force field defines an improper
 /// parameter for the combination. Returns (i, j, k, l) tuples in AMBER
@@ -322,7 +350,7 @@ fn enumerate_dihedrals(n_atoms: usize, adj: &[Vec<usize>]) -> Vec<(usize, usize,
 fn enumerate_impropers(
     system: &System,
     adj: &[Vec<usize>],
-    ff_params: &ForceFieldParams,
+    ff_params: &ParameterSet,
 ) -> Vec<(usize, usize, usize, usize)> {
     let mut impropers = Vec::new();
 
@@ -337,59 +365,13 @@ fn enumerate_impropers(
             continue;
         }
 
-        let a = neighbors[0];
-        let b = neighbors[1];
-        let c = neighbors[2];
-
-        let ct = &system.atoms[center].atom_type;
-
-        // Try all permutations of the three bonded atoms at positions 1, 2, 4
-        // in the AMBER improper convention (position 3 = center).
-        // We check each permutation against the force field and take the
-        // first match, which respects AMBER's specificity ordering.
-        let perms: [(usize, usize, usize); 6] = [
-            (a, b, c),
-            (a, c, b),
-            (b, a, c),
-            (b, c, a),
-            (c, a, b),
-            (c, b, a),
-        ];
-
-        let mut found = false;
-        for (p1, p2, p4) in &perms {
-            let t1 = &system.atoms[*p1].atom_type;
-            let t2 = &system.atoms[*p2].atom_type;
-            let t4 = &system.atoms[*p4].atom_type;
-
-            if ff_params.find_improper(t1, t2, ct, t4).is_some() {
-                impropers.push((*p1, *p2, center, *p4));
-                found = true;
-                break;
-            }
-        }
-
-        // If no specific match found, try with wildcards by using a canonical
-        // ordering: sort the three bonded atoms by atom type name, then by index.
-        if !found {
-            let mut sorted_neighbors = [a, b, c];
-            sorted_neighbors.sort_by(|&x, &y| {
-                system.atoms[x]
-                    .atom_type
-                    .cmp(&system.atoms[y].atom_type)
-                    .then(x.cmp(&y))
-            });
-            let s1 = sorted_neighbors[0];
-            let s2 = sorted_neighbors[1];
-            let s4 = sorted_neighbors[2];
-
-            let t1 = &system.atoms[s1].atom_type;
-            let t2 = &system.atoms[s2].atom_type;
-            let t4 = &system.atoms[s4].atom_type;
-
-            if ff_params.find_improper(t1, t2, ct, t4).is_some() {
-                impropers.push((s1, s2, center, s4));
-            }
+        let t = |i: usize| system.atoms[i].atom_type.as_str();
+        let [n0, n1, n2] = [neighbors[0], neighbors[1], neighbors[2]];
+        if let Some(param) =
+            ff_params.improper(t(n0), t(n1), &system.atoms[center].atom_type, t(n2))
+        {
+            let [p1, p2, p4] = order_improper_atoms(system, neighbors, param);
+            impropers.push((p1, p2, center, p4));
         }
     }
 
@@ -406,7 +388,7 @@ fn enumerate_impropers(
 #[allow(clippy::type_complexity)]
 fn resolve_bond_params(
     system: &System,
-    ff_params: &ForceFieldParams,
+    ff_params: &ParameterSet,
 ) -> Result<(Vec<BondType>, Vec<(usize, usize, usize)>), String> {
     let mut bond_types: Vec<BondType> = Vec::new();
     let mut bond_type_map: HashMap<String, usize> = HashMap::new();
@@ -416,7 +398,7 @@ fn resolve_bond_params(
         let t1 = &system.atoms[bond.atom1].atom_type;
         let t2 = &system.atoms[bond.atom2].atom_type;
 
-        let param = ff_params.find_bond(t1, t2).ok_or_else(|| {
+        let param = ff_params.bond(t1, t2).ok_or_else(|| {
             format!(
                 "Missing bond parameter for {}-{} (atoms {} {}, {} {})",
                 t1,
@@ -453,7 +435,7 @@ fn resolve_bond_params(
 fn resolve_angle_params(
     system: &System,
     angles: &[(usize, usize, usize)],
-    ff_params: &ForceFieldParams,
+    ff_params: &ParameterSet,
 ) -> Result<(Vec<AngleType>, Vec<(usize, usize, usize, usize)>), String> {
     let mut angle_types: Vec<AngleType> = Vec::new();
     let mut angle_type_map: HashMap<String, usize> = HashMap::new();
@@ -464,7 +446,7 @@ fn resolve_angle_params(
         let t2 = &system.atoms[j].atom_type;
         let t3 = &system.atoms[k].atom_type;
 
-        let param = ff_params.find_angle(t1, t2, t3).ok_or_else(|| {
+        let param = ff_params.angle(t1, t2, t3).ok_or_else(|| {
             format!(
                 "Missing angle parameter for {}-{}-{} (atoms {}, {}, {})",
                 t1, t2, t3, i, j, k,
@@ -499,7 +481,7 @@ fn resolve_angle_params(
 fn resolve_dihedral_params(
     system: &System,
     dihedrals: &[(usize, usize, usize, usize)],
-    ff_params: &ForceFieldParams,
+    ff_params: &ParameterSet,
 ) -> Result<(Vec<DihedralType>, Vec<ResolvedDihedral>), String> {
     let mut dihedral_types: Vec<DihedralType> = Vec::new();
     let mut dihedral_type_map: HashMap<String, usize> = HashMap::new();
@@ -522,22 +504,15 @@ fn resolve_dihedral_params(
         let t3 = &system.atoms[k].atom_type;
         let t4 = &system.atoms[l].atom_type;
 
-        let matches = ff_params.find_dihedrals(t1, t2, t3, t4);
-        if matches.is_empty() {
-            return Err(format!(
+        let dp = ff_params.dihedral(t1, t2, t3, t4).ok_or_else(|| {
+            format!(
                 "Missing dihedral parameter for {}-{}-{}-{} (atoms {}, {}, {}, {})",
                 t1, t2, t3, t4, i, j, k, l,
-            ));
-        }
-
-        // Use the best (most specific) match. In AMBER convention, specific
-        // matches (no wildcards) override wildcard matches. If there are
-        // multiple entries for the same type combo, they represent multi-term
-        // Fourier expansions whose terms should all be included.
-        let best = select_best_dihedral(&matches, t1, t2, t3, t4);
+            )
+        })?;
 
         let mut type_indices = Vec::new();
-        for dp in best {
+        {
             let divider = if dp.divider > 0.0 { dp.divider } else { 1.0 };
             for term in &dp.terms {
                 let effective_fc = term.force_constant / divider;
@@ -572,37 +547,6 @@ fn resolve_dihedral_params(
     Ok((dihedral_types, resolved))
 }
 
-/// Select the best (most specific) dihedral parameter match.
-///
-/// AMBER precedence: specific types (no wildcards) win over wildcard entries.
-/// If both specific and wildcard matches exist, only the specific ones are used.
-fn select_best_dihedral<'a>(
-    matches: &[&'a rst_core::forcefield::parameters::DihedralParam],
-    _t1: &str,
-    _t2: &str,
-    _t3: &str,
-    _t4: &str,
-) -> Vec<&'a rst_core::forcefield::parameters::DihedralParam> {
-    // Partition into specific (no X wildcards) and wildcard matches.
-    let mut specific: Vec<&rst_core::forcefield::parameters::DihedralParam> = Vec::new();
-    let mut wildcard: Vec<&rst_core::forcefield::parameters::DihedralParam> = Vec::new();
-
-    for dp in matches {
-        let is_specific = dp.type1 != "X" && dp.type2 != "X" && dp.type3 != "X" && dp.type4 != "X";
-        if is_specific {
-            specific.push(dp);
-        } else {
-            wildcard.push(dp);
-        }
-    }
-
-    if !specific.is_empty() {
-        specific
-    } else {
-        wildcard
-    }
-}
-
 // ===========================================================================
 // Step 5d: Resolve improper parameters
 // ===========================================================================
@@ -611,7 +555,7 @@ fn select_best_dihedral<'a>(
 fn resolve_improper_params(
     system: &System,
     impropers: &[(usize, usize, usize, usize)],
-    ff_params: &ForceFieldParams,
+    ff_params: &ParameterSet,
 ) -> Result<(Vec<DihedralType>, Vec<ResolvedImproper>), String> {
     let mut imp_types: Vec<DihedralType> = Vec::new();
     let mut imp_type_map: HashMap<String, usize> = HashMap::new();
@@ -634,13 +578,10 @@ fn resolve_improper_params(
         let t3 = &system.atoms[k].atom_type; // central atom
         let t4 = &system.atoms[l].atom_type;
 
-        let param = match ff_params.find_improper(t1, t2, t3, t4) {
+        let param = match ff_params.improper(t1, t2, t3, t4) {
             Some(p) => p,
-            None => {
-                // Improper not found is not fatal; the enumeration step already
-                // filters, but a race condition could still produce misses. Skip.
-                continue;
-            }
+            // Like tleap, an improper with no parameters is skipped.
+            None => continue,
         };
 
         let key = format!(
@@ -671,6 +612,20 @@ fn resolve_improper_params(
     Ok((imp_types, resolved))
 }
 
+/// Per-atom masses from the force-field atom types, as tleap writes them.
+fn atom_type_masses(system: &System, ff_params: &ParameterSet) -> Result<Vec<f64>, String> {
+    system
+        .atoms
+        .iter()
+        .map(|a| {
+            ff_params
+                .atom_type(&a.atom_type)
+                .map(|t| t.mass)
+                .ok_or_else(|| format!("No mass for atom type '{}' (atom {})", a.atom_type, a.name))
+        })
+        .collect()
+}
+
 // ===========================================================================
 // Step 6: Build LJ parameter tables
 // ===========================================================================
@@ -682,7 +637,7 @@ fn resolve_improper_params(
 #[allow(clippy::type_complexity)]
 fn build_lj_tables(
     system: &System,
-    ff_params: &ForceFieldParams,
+    ff_params: &ParameterSet,
 ) -> Result<(Vec<usize>, usize, Vec<i32>, Vec<f64>, Vec<f64>), String> {
     // Collect unique atom types in the order they first appear.
     let mut type_name_to_idx: HashMap<String, usize> = HashMap::new();
@@ -711,7 +666,7 @@ fn build_lj_tables(
     let mut eps_vec: Vec<f64> = Vec::with_capacity(n_types);
 
     for tname in &type_names {
-        match ff_params.find_lj(tname) {
+        match ff_params.lj(tname) {
             Some(lj) => {
                 radii_vec.push(lj.radius);
                 eps_vec.push(lj.well_depth);

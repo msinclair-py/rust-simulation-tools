@@ -18,14 +18,15 @@
 //! 10. **MOD4/NONBON** -- Lennard-Jones parameters (until `END`)
 
 use super::parameters::{
-    AngleParam, AtomType, BondParam, DihedralParam, DihedralTerm, ForceFieldParams, ImproperParam,
-    LjParam, NbEquiv,
+    AngleParam, AtomType, BondParam, DihedralParam, DihedralTerm, ImproperParam, LjParam, NbEquiv,
+    ParameterSet,
 };
 
 use crate::forcefield::atom_types::element_from_type;
+use crate::forcefield::fields::{parse_four_types, parse_three_types, parse_two_types};
 
 /// Parse the complete contents of an AMBER parm `.dat` file into a
-/// [`ForceFieldParams`] structure.
+/// [`ParameterSet`] structure.
 ///
 /// The input should be the full text content of a file such as `parm19.dat`
 /// or `gaff2.dat`. All sections are parsed sequentially; blank lines act as
@@ -35,8 +36,8 @@ use crate::forcefield::atom_types::element_from_type;
 ///
 /// Returns `Err(String)` if a required section is missing, a line cannot be
 /// parsed, or the file structure does not match the expected format.
-pub fn parse_parm_dat(content: &str) -> Result<ForceFieldParams, String> {
-    let mut params = ForceFieldParams::new();
+pub fn parse_parm_dat(content: &str) -> Result<ParameterSet, String> {
+    let mut params = ParameterSet::new();
     let lines: Vec<&str> = content.lines().collect();
 
     if lines.is_empty() {
@@ -99,7 +100,7 @@ pub fn parse_parm_dat(content: &str) -> Result<ForceFieldParams, String> {
 fn parse_mass_section(
     lines: &[&str],
     start: usize,
-    params: &mut ForceFieldParams,
+    params: &mut ParameterSet,
 ) -> Result<usize, String> {
     let mut idx = start;
     while idx < lines.len() {
@@ -139,16 +140,13 @@ fn parse_mass_section(
 
         let element = element_from_type(atom_type).unwrap_or("").to_string();
 
-        params.atom_types.insert(
-            atom_type.to_string(),
-            AtomType {
-                name: atom_type.to_string(),
-                element,
-                mass,
-                polarizability,
-                hybridization: String::new(),
-            },
-        );
+        params.insert_atom_type(AtomType {
+            name: atom_type.to_string(),
+            element,
+            mass,
+            polarizability,
+            hybridization: String::new(),
+        });
 
         idx += 1;
     }
@@ -163,7 +161,7 @@ fn parse_mass_section(
 fn parse_bond_section(
     lines: &[&str],
     start: usize,
-    params: &mut ForceFieldParams,
+    params: &mut ParameterSet,
 ) -> Result<usize, String> {
     let mut idx = start;
     while idx < lines.len() {
@@ -192,7 +190,7 @@ fn parse_bond_section(
             .parse()
             .map_err(|e| format!("Bad bond eq_length on line {}: {}", idx + 1, e))?;
 
-        params.bond_params.push(BondParam {
+        params.insert_bond(BondParam {
             type1: t1,
             type2: t2,
             force_constant,
@@ -211,7 +209,7 @@ fn parse_bond_section(
 fn parse_angle_section(
     lines: &[&str],
     start: usize,
-    params: &mut ForceFieldParams,
+    params: &mut ParameterSet,
 ) -> Result<usize, String> {
     let mut idx = start;
     while idx < lines.len() {
@@ -240,7 +238,7 @@ fn parse_angle_section(
             .parse()
             .map_err(|e| format!("Bad angle eq_angle on line {}: {}", idx + 1, e))?;
 
-        params.angle_params.push(AngleParam {
+        params.insert_angle(AngleParam {
             type1: t1,
             type2: t2,
             type3: t3,
@@ -265,7 +263,7 @@ fn parse_angle_section(
 fn parse_dihedral_section(
     lines: &[&str],
     start: usize,
-    params: &mut ForceFieldParams,
+    params: &mut ParameterSet,
 ) -> Result<usize, String> {
     let mut idx = start;
     while idx < lines.len() {
@@ -352,7 +350,7 @@ fn parse_dihedral_section(
             }
         }
 
-        params.dihedral_params.push(DihedralParam {
+        params.insert_dihedral(DihedralParam {
             type1: t1,
             type2: t2,
             type3: t3,
@@ -374,7 +372,7 @@ fn parse_dihedral_section(
 fn parse_improper_section(
     lines: &[&str],
     start: usize,
-    params: &mut ForceFieldParams,
+    params: &mut ParameterSet,
 ) -> Result<usize, String> {
     let mut idx = start;
     while idx < lines.len() {
@@ -407,7 +405,7 @@ fn parse_improper_section(
             .parse()
             .map_err(|e| format!("Bad improper PN on line {}: {}", idx + 1, e))?;
 
-        params.improper_params.push(ImproperParam {
+        params.insert_improper(ImproperParam {
             type1: t1,
             type2: t2,
             type3: t3,
@@ -468,7 +466,7 @@ fn skip_hbond_section(lines: &[&str], start: usize) -> usize {
 /// Each line contains a list of atom types that share the same vdW
 /// parameters. The section ends at a blank line or when the `MOD4` header
 /// is reached.
-fn parse_nb_equiv_section(lines: &[&str], start: usize, params: &mut ForceFieldParams) -> usize {
+fn parse_nb_equiv_section(lines: &[&str], start: usize, params: &mut ParameterSet) -> usize {
     let mut idx = start;
     while idx < lines.len() {
         let line = lines[idx];
@@ -484,7 +482,7 @@ fn parse_nb_equiv_section(lines: &[&str], start: usize, params: &mut ForceFieldP
         // This should be a line of space-separated atom type names.
         let types: Vec<String> = trimmed.split_whitespace().map(String::from).collect();
         if types.len() > 1 {
-            params.nb_equivalences.push(NbEquiv { types });
+            params.push_nb_equivalence(NbEquiv { types });
         }
         idx += 1;
     }
@@ -501,7 +499,7 @@ fn parse_nb_equiv_section(lines: &[&str], start: usize, params: &mut ForceFieldP
 fn parse_lj_section(
     lines: &[&str],
     start: usize,
-    params: &mut ForceFieldParams,
+    params: &mut ParameterSet,
 ) -> Result<usize, String> {
     let mut idx = start;
 
@@ -548,14 +546,11 @@ fn parse_lj_section(
             .parse()
             .map_err(|e| format!("Bad LJ well_depth on line {}: {}", idx + 1, e))?;
 
-        params.lj_params.insert(
-            atom_type.to_string(),
-            LjParam {
-                atom_type: atom_type.to_string(),
-                radius,
-                well_depth,
-            },
-        );
+        params.insert_lj(LjParam {
+            atom_type: atom_type.to_string(),
+            radius,
+            well_depth,
+        });
 
         idx += 1;
     }
@@ -568,55 +563,6 @@ fn parse_lj_section(
 // ---------------------------------------------------------------------------
 // Atom type field parsers
 // ---------------------------------------------------------------------------
-
-/// Parse two atom types separated by `-` from the first 5 characters.
-///
-/// The format is `XX-YY` where each type is 2 characters wide and the
-/// separator `-` sits at position 2.
-fn parse_two_types(line: &str) -> Option<(String, String)> {
-    if line.len() < 5 {
-        return None;
-    }
-    let t1 = line.get(..2)?.trim().to_string();
-    let t2 = line.get(3..5)?.trim().to_string();
-    if t1.is_empty() || t2.is_empty() {
-        return None;
-    }
-    Some((t1, t2))
-}
-
-/// Parse three atom types separated by `-` from the first 8 characters.
-///
-/// Format: `XX-YY-ZZ`
-fn parse_three_types(line: &str) -> Option<(String, String, String)> {
-    if line.len() < 8 {
-        return None;
-    }
-    let t1 = line.get(..2)?.trim().to_string();
-    let t2 = line.get(3..5)?.trim().to_string();
-    let t3 = line.get(6..8)?.trim().to_string();
-    if t1.is_empty() || t2.is_empty() || t3.is_empty() {
-        return None;
-    }
-    Some((t1, t2, t3))
-}
-
-/// Parse four atom types separated by `-` from the first 11 characters.
-///
-/// Format: `XX-YY-ZZ-WW`
-fn parse_four_types(line: &str) -> Option<(String, String, String, String)> {
-    if line.len() < 11 {
-        return None;
-    }
-    let t1 = line.get(..2)?.trim().to_string();
-    let t2 = line.get(3..5)?.trim().to_string();
-    let t3 = line.get(6..8)?.trim().to_string();
-    let t4 = line.get(9..11)?.trim().to_string();
-    if t1.is_empty() || t2.is_empty() || t3.is_empty() || t4.is_empty() {
-        return None;
-    }
-    Some((t1, t2, t3, t4))
-}
 
 // ---------------------------------------------------------------------------
 // Utility helpers
