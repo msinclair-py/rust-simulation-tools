@@ -54,6 +54,30 @@ jobs:
         run: |
           pytest tests/ -v --cov=rust_simulation_tools --cov-report=xml --cov-report=term
 
+  rust-tests:
+    name: Rust tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+
+      # rst-bindings is a PyO3 extension module with no Rust tests; its test
+      # binary cannot link without libpython on Linux. Clippy still covers it.
+      - name: Run Rust tests
+        run: cargo test --workspace --exclude rst-bindings
+
   lint:
     name: Lint and format checks
     runs-on: ubuntu-latest
@@ -74,8 +98,8 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt -- --check
 
-      - name: Run Clippy
-        run: cargo clippy -- -D warnings
+      - name: Run Clippy (all crates and targets, including tests)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Install Python linting tools
         run: |
@@ -149,7 +173,7 @@ jobs:
     name: Release to PyPI
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, build-wheels, build-sdist]
+    needs: [test, rust-tests, build-wheels, build-sdist]
     permissions:
       id-token: write
 
