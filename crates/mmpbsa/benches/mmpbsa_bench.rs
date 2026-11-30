@@ -177,6 +177,8 @@ fn build_synthetic_topology(n_residues: usize, atoms_per_residue: usize) -> Ambe
         lj_acoef: Arc::new(lj_acoef),
         lj_bcoef: Arc::new(lj_bcoef),
         nb_parm_index: Arc::new(nb_parm_index),
+        cmap_grids: Default::default(),
+        cmaps: Vec::new(),
     }
 }
 

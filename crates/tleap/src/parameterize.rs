@@ -7,12 +7,14 @@
 //! interactions, looks up parameters, builds LJ tables and exclusion lists, and
 //! packages everything into a [`PrmtopData`] ready for the prmtop writer.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::system::System;
 use rst_core::amber::inpcrd_writer::InpcrdData;
+use rst_core::amber::prmtop::CmapTerm;
 use rst_core::amber::prmtop_writer::{BoxInfo, PrmtopData};
 use rst_core::forcefield::parameters::ParameterSet;
+use rst_core::forcefield::CmapGrid;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -152,10 +154,14 @@ pub fn generate_prmtop_data(
     let (angles_inc_h, angles_without_h) = format_angle_topology(system, &resolved_angles);
     let (dihedrals_inc_h, dihedrals_without_h) = format_dihedral_topology(
         system,
+        &adj,
         &resolved_dihedrals,
         &resolved_impropers,
         dihedral_type_offset,
     );
+
+    // Step 8b: CMAP backbone corrections.
+    let (cmap_grids, cmaps) = assign_cmaps(system, &adj, ff_params);
 
     // Step 9: Assign Born radii and screening parameters.
     let (radii, screen) = assign_born_params(system, &adj);
@@ -223,7 +229,57 @@ pub fn generate_prmtop_data(
         box_info,
         radii,
         screen,
+        cmap_grids,
+        cmaps,
     })
+}
+
+/// CMAP terms on C(i-1)-N-CA-C-N(i+1) for every residue whose name has a
+/// CMAP grid and that is bonded to both neighbours (so never a terminus).
+///
+/// Terms are in residue order. Only the grids used are returned, in the
+/// order they were defined in the force field, as tleap writes them.
+fn assign_cmaps(
+    system: &System,
+    adj: &[Vec<usize>],
+    ff_params: &ParameterSet,
+) -> (Vec<CmapGrid>, Vec<CmapTerm>) {
+    let mut found: Vec<([usize; 5], usize)> = Vec::new();
+    let mut used: BTreeMap<usize, &CmapGrid> = BTreeMap::new();
+    for res in &system.residues {
+        let Some((rank, grid)) = ff_params.cmap(&res.name) else {
+            continue;
+        };
+        let own = |name: &str| {
+            res.atom_range
+                .clone()
+                .find(|&a| system.atoms[a].name == name)
+        };
+        let neighbour = |atom: usize, name: &str| {
+            adj[atom]
+                .iter()
+                .copied()
+                .find(|&b| !res.atom_range.contains(&b) && system.atoms[b].name == name)
+        };
+        let (Some(n), Some(ca), Some(c)) = (own("N"), own("CA"), own("C")) else {
+            continue;
+        };
+        let (Some(prev_c), Some(next_n)) = (neighbour(n, "C"), neighbour(c, "N")) else {
+            continue;
+        };
+        found.push(([prev_c, n, ca, c, next_n], rank));
+        used.insert(rank, grid);
+    }
+    let position: HashMap<usize, usize> = used.keys().enumerate().map(|(i, &r)| (r, i)).collect();
+    let grids = used.into_values().cloned().collect();
+    let terms = found
+        .into_iter()
+        .map(|(atoms, rank)| CmapTerm {
+            atoms,
+            grid: position[&rank],
+        })
+        .collect();
+    (grids, terms)
 }
 
 /// Generate inpcrd data from a system.
@@ -842,49 +898,53 @@ fn format_angle_topology(
 
 /// Format proper and improper dihedral topology entries, split by hydrogen content.
 ///
-/// Each dihedral becomes a quintuplet:
+/// Each dihedral term becomes a quintuplet:
 ///   (atom_i*3, atom_j*3, +/-atom_k*3, +/-atom_l*3, type_index_1based)
 ///
-/// Sign conventions for multi-term dihedrals:
-/// - For a dihedral with N Fourier terms (N > 1), the first N-1 entries have
-///   negative `atom_k` to signal "ignore end-group interactions" (1-4 nonbonded
-///   are only computed once for the last term).
-/// - `atom_l` is negated for multi-term proper dihedrals to signal "this is part
-///   of a multi-term dihedral, do not compute 1-4 NB again".
+/// AMBER sign conventions:
+/// - A negative `atom_k` means "do not compute the 1-4 nonbonded pair for
+///   this term". Each 1-4 pair is computed exactly once: on the first term
+///   of the first torsion that reaches it, and never for pairs that are also
+///   1-2 or 1-3 (small rings).
+/// - A negative `atom_l` means "improper torsion"; it is set only for
+///   impropers, which also always have a negative `atom_k`.
 ///
-/// For improper dihedrals, `atom_l` is always negative (AMBER convention).
+/// A sign cannot mark atom 0, so a proper torsion with atom 0 in the third or
+/// fourth position is written reversed, as tleap does.
 fn format_dihedral_topology(
     system: &System,
+    adj: &[Vec<usize>],
     resolved_dihedrals: &[ResolvedDihedral],
     resolved_impropers: &[ResolvedImproper],
     imp_type_offset: usize,
 ) -> (Vec<i32>, Vec<i32>) {
     let mut inc_h: Vec<i32> = Vec::new();
     let mut without_h: Vec<i32> = Vec::new();
+    let mut counted_14: HashSet<(usize, usize)> = HashSet::new();
+    let within_two_bonds =
+        |a: usize, b: usize| adj[a].contains(&b) || adj[a].iter().any(|&m| adj[m].contains(&b));
 
     // Proper dihedrals.
     for rd in resolved_dihedrals {
-        let n_terms = rd.type_indices.len();
         let has_h = involves_hydrogen(system, &[rd.i, rd.j, rd.k, rd.l]);
+        let [i, j, k, l] = if rd.k == 0 || rd.l == 0 {
+            [rd.l, rd.k, rd.j, rd.i]
+        } else {
+            [rd.i, rd.j, rd.k, rd.l]
+        };
+        let pair = (i.min(l), i.max(l));
+        let mut compute_14 = !within_two_bonds(i, l) && counted_14.insert(pair);
 
-        for (term_pos, &type_idx) in rd.type_indices.iter().enumerate() {
-            let ai = (rd.i * 3) as i32;
-            let aj = (rd.j * 3) as i32;
-            let mut ak = (rd.k * 3) as i32;
-            let mut al = (rd.l * 3) as i32;
-
-            if n_terms > 1 {
-                // For multi-term dihedrals: negate l for all terms to signal
-                // multi-term, and negate k for all but the last term to suppress
-                // redundant 1-4 NB calculations.
-                al = -al;
-                if term_pos < n_terms - 1 {
-                    ak = -ak;
-                }
-            }
-
-            let type_1based = (type_idx + 1) as i32;
-            let entry = [ai, aj, ak, al, type_1based];
+        for &type_idx in &rd.type_indices {
+            let ak = (k * 3) as i32;
+            let entry = [
+                (i * 3) as i32,
+                (j * 3) as i32,
+                if compute_14 { ak } else { -ak },
+                (l * 3) as i32,
+                (type_idx + 1) as i32,
+            ];
+            compute_14 = false;
 
             if has_h {
                 inc_h.extend_from_slice(&entry);
@@ -898,10 +958,17 @@ fn format_dihedral_topology(
     for ri in resolved_impropers {
         let has_h = involves_hydrogen(system, &[ri.i, ri.j, ri.k, ri.l]);
 
-        let ai = (ri.i * 3) as i32;
+        // Outer atoms i and l may swap (cos(nφ) with phase 0/180 is even
+        // in φ) so that atom 0 is never the one carrying the improper sign.
+        let (i, l) = if ri.l == 0 {
+            (ri.l, ri.i)
+        } else {
+            (ri.i, ri.l)
+        };
+        let ai = (i * 3) as i32;
         let aj = (ri.j * 3) as i32;
-        let ak = (ri.k * 3) as i32;
-        let al = -((ri.l * 3) as i32); // negative l for impropers
+        let ak = -((ri.k * 3) as i32); // impropers never carry a 1-4 pair
+        let al = -((l * 3) as i32); // negative l marks an improper
         let type_1based = (ri.type_idx + imp_type_offset + 1) as i32;
 
         let entry = [ai, aj, ak, al, type_1based];

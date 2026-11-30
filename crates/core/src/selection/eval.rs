@@ -306,6 +306,8 @@ mod tests {
             lj_acoef: std::sync::Arc::new(vec![]),
             lj_bcoef: std::sync::Arc::new(vec![]),
             nb_parm_index: std::sync::Arc::new(vec![]),
+            cmap_grids: Default::default(),
+            cmaps: Vec::new(),
         }
     }
 

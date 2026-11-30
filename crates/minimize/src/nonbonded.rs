@@ -450,6 +450,8 @@ mod tests {
             lj_acoef: Arc::new(vec![0.0]),
             lj_bcoef: Arc::new(vec![0.0]),
             nb_parm_index: Arc::new(vec![1]),
+            cmap_grids: Default::default(),
+            cmaps: Vec::new(),
         }
     }
 

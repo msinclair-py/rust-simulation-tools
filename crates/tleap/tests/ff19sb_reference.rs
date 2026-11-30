@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rst_core::amber::prmtop::{parse_prmtop, AmberTopology};
 use rst_core::amber::prmtop_writer::write_prmtop;
@@ -114,7 +115,13 @@ fn build_ours() -> AmberTopology {
     let data = builder
         .parameterize(&system, "peptide")
         .expect("parameterize");
-    let tmp = std::env::temp_dir().join(format!("rst_ff19sb_{}.prmtop", std::process::id()));
+    // Tests run in parallel threads of one process: one file per call.
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "rst_ff19sb_{}_{}.prmtop",
+        std::process::id(),
+        CALLS.fetch_add(1, Ordering::Relaxed)
+    ));
     write_prmtop(&data, &tmp).expect("write prmtop");
     let top = parse_prmtop(&tmp).expect("parse our prmtop");
     let _ = std::fs::remove_file(&tmp);
@@ -175,4 +182,47 @@ fn masses_match_tleap() {
             .collect()
     };
     assert_no_diffs(diff("mass", &to_map(&ours), &to_map(&reference)));
+}
+
+#[test]
+fn cmaps_match_tleap() {
+    let reference = parse_prmtop(data_dir().join("reference.prmtop")).unwrap();
+    let ours = build_ours();
+    assert!(!reference.cmaps.is_empty());
+    // Grids: same set, same order (definition order of those used).
+    assert_eq!(*ours.cmap_grids, *reference.cmap_grids);
+    // Terms, in order, as (atoms by name, grid title).
+    let terms = |top: &AmberTopology| -> Vec<(Vec<AtomKey>, String)> {
+        let keys = atom_keys(top);
+        top.cmaps
+            .iter()
+            .map(|t| {
+                (
+                    t.atoms.iter().map(|&a| keys[a].clone()).collect(),
+                    top.cmap_grids[t.grid].title.clone(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(terms(&ours), terms(&reference));
+}
+
+/// Each 1-4 pair must be computed exactly once (sign of the third atom).
+#[test]
+fn one_four_pairs_match_tleap() {
+    let reference = parse_prmtop(data_dir().join("reference.prmtop")).unwrap();
+    let ours = build_ours();
+    let pairs = |top: &AmberTopology| -> BTreeMap<Vec<AtomKey>, usize> {
+        let keys = atom_keys(top);
+        let mut out = BTreeMap::new();
+        for &(i, _, _, l, _, ignore_14) in &top.dihedrals {
+            if !ignore_14 {
+                let mut p = vec![keys[i].clone(), keys[l].clone()];
+                p.sort();
+                *out.entry(p).or_default() += 1;
+            }
+        }
+        out
+    };
+    assert_no_diffs(diff("1-4 pair", &pairs(&ours), &pairs(&reference)));
 }

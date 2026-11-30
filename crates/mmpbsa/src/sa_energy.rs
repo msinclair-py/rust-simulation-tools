@@ -117,6 +117,8 @@ mod tests {
             lj_acoef: Arc::new(vec![]),
             lj_bcoef: Arc::new(vec![]),
             nb_parm_index: Arc::new(vec![]),
+            cmap_grids: Default::default(),
+            cmaps: Vec::new(),
         };
 
         let coords = [[0.0, 0.0, 0.0]];

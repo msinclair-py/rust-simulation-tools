@@ -27,7 +27,7 @@ pub mod residue_lib;
 pub use atom_types::element_from_type;
 pub use loader::LoadedForceField;
 pub use parameters::{
-    AngleParam, AtomType, BondParam, DihedralParam, DihedralTerm, ImproperParam, LjParam, NbEquiv,
-    ParameterSet,
+    AngleParam, AtomType, BondParam, CmapGrid, DihedralParam, DihedralTerm, ImproperParam, LjParam,
+    NbEquiv, ParameterSet,
 };
 pub use residue_lib::{ResidueLibrary, ResidueTemplate};

@@ -16,7 +16,8 @@ use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::Path;
 
-use super::prmtop::AMBER_CHARGE_FACTOR;
+use super::prmtop::{CmapTerm, AMBER_CHARGE_FACTOR};
+use crate::forcefield::CmapGrid;
 
 // ============================================================================
 // Data Structures
@@ -97,6 +98,11 @@ pub struct PrmtopData {
     pub radii: Vec<f64>,
     /// GB screening parameters per atom.
     pub screen: Vec<f64>,
+
+    /// CMAP grids used by `cmaps`, in the order they are written.
+    pub cmap_grids: Vec<CmapGrid>,
+    /// CMAP terms (0-based atoms and grid index).
+    pub cmaps: Vec<CmapTerm>,
 }
 
 /// Periodic box and solvent information for the SOLVENT_POINTERS,
@@ -229,6 +235,9 @@ pub fn write_prmtop_string(data: &PrmtopData) -> Result<String, String> {
     write_float_section(&mut out, "SCEE_SCALE_FACTOR", &data.scee_scale_factors);
     write_float_section(&mut out, "SCNB_SCALE_FACTOR", &data.scnb_scale_factors);
 
+    // ---- SOLTY (unused, but sander and ParmEd require NATYP entries) ----
+    write_float_section(&mut out, "SOLTY", &vec![0.0; data.n_types]);
+
     // ---- LJ coefficients ----
     write_float_section(&mut out, "LENNARD_JONES_ACOEF", &data.lj_acoef);
     write_float_section(&mut out, "LENNARD_JONES_BCOEF", &data.lj_bcoef);
@@ -329,6 +338,13 @@ pub fn write_prmtop_string(data: &PrmtopData) -> Result<String, String> {
     // ---- SCREEN ----
     write_float_section(&mut out, "SCREEN", &data.screen);
 
+    // ---- IPOL (no polarizability) ----
+    write_integer_section(&mut out, "IPOL", &[0]);
+
+    if !data.cmaps.is_empty() {
+        write_cmap_sections(&mut out, data);
+    }
+
     // Compute the maximum residue size for POINTERS[28] (NMXRS).
     // This was already done in build_pointers, but we verify the output is
     // consistent by construction.
@@ -343,6 +359,17 @@ pub fn write_prmtop_string(data: &PrmtopData) -> Result<String, String> {
 /// Basic consistency checks before writing.
 fn validate(data: &PrmtopData) -> Result<(), String> {
     let n_atoms = data.atom_names.len();
+
+    for t in &data.cmaps {
+        if t.grid >= data.cmap_grids.len() || t.atoms.iter().any(|&a| a >= n_atoms) {
+            return Err(format!("CMAP term {t:?} is out of range"));
+        }
+    }
+    for g in &data.cmap_grids {
+        if g.values.len() != g.resolution * g.resolution {
+            return Err(format!("CMAP grid '{}' has the wrong size", g.title));
+        }
+    }
 
     if data.charges.len() != n_atoms {
         return Err(format!(
@@ -586,6 +613,55 @@ fn write_flag_format(out: &mut String, flag: &str, format: &str) {
     let _ = writeln!(out, "%FORMAT({})", format);
 }
 
+/// Write the AMBER `CMAP_*` sections in the layout tleap uses.
+fn write_cmap_sections(out: &mut String, data: &PrmtopData) {
+    let counts = [data.cmaps.len() as i32, data.cmap_grids.len() as i32];
+    write_fixed_int_section(out, "CMAP_COUNT", &counts, 2, 8);
+    let resolutions: Vec<i32> = data
+        .cmap_grids
+        .iter()
+        .map(|g| g.resolution as i32)
+        .collect();
+    write_fixed_int_section(out, "CMAP_RESOLUTION", &resolutions, 20, 4);
+    for (i, grid) in data.cmap_grids.iter().enumerate() {
+        let _ = writeln!(out, "%FLAG CMAP_PARAMETER_{:02}", i + 1);
+        let _ = writeln!(out, "%COMMENT  {}", grid.title);
+        let _ = writeln!(out, "%FORMAT(8F9.5)");
+        for row in grid.values.chunks(8) {
+            for v in row {
+                let _ = write!(out, "{v:9.5}");
+            }
+            out.push('\n');
+        }
+    }
+    let index: Vec<i32> = data
+        .cmaps
+        .iter()
+        .flat_map(|t| {
+            let [a, b, c, d, e] = t.atoms.map(|x| x as i32 + 1);
+            [a, b, c, d, e, t.grid as i32 + 1]
+        })
+        .collect();
+    write_fixed_int_section(out, "CMAP_INDEX", &index, 6, 8);
+}
+
+/// Write an integer section with `per_line` values of `width` characters.
+fn write_fixed_int_section(
+    out: &mut String,
+    flag: &str,
+    values: &[i32],
+    per_line: usize,
+    width: usize,
+) {
+    write_flag_format(out, flag, &format!("{per_line}I{width}"));
+    for row in values.chunks(per_line) {
+        for v in row {
+            let _ = write!(out, "{v:>width$}");
+        }
+        out.push('\n');
+    }
+}
+
 /// Write the TITLE data line. The title is written as a single line, padded
 /// or truncated to 80 characters, using `(20a4)` format.
 fn write_title_line(out: &mut String, title: &str) {
@@ -684,41 +760,36 @@ fn write_string_section(out: &mut String, flag: &str, values: &[&str], width: us
 
 /// Format a floating-point value in AMBER's `(E16.8)` style.
 ///
-/// AMBER/Fortran scientific notation: `  1.23456789E+02`
-/// - Total field width: 16 characters
-/// - 8 digits after the decimal point
-/// - Two-digit exponent with explicit sign
-/// - No leading `+` on positive mantissa (space instead)
-///
-/// Rust's `{:16.8E}` produces a compatible output on most platforms, but
-/// we normalize the exponent to always be at least two digits with an
-/// explicit `+` or `-` sign to match Fortran conventions exactly.
+/// AMBER/Fortran scientific notation, right-justified in exactly 16
+/// characters: `  1.23456789E+02`, with a signed, at least two-digit
+/// exponent. Readers such as sander and ParmEd parse these columns by
+/// fixed width, so the field must never be wider.
 fn write_amber_float(out: &mut String, val: f64) {
-    // Use Rust's built-in scientific notation as a starting point.
-    let raw = format!("{:16.8E}", val);
+    let raw = format!("{val:.8E}");
+    let (mantissa, exp) = raw.split_once('E').expect("E notation");
+    let exp: i32 = exp.parse().expect("integer exponent");
+    let sign = if exp < 0 { '-' } else { '+' };
+    let field = format!("{mantissa}E{sign}{:02}", exp.abs());
+    let _ = write!(out, "{field:>16}");
+}
 
-    // Rust formats exponents like "E2" or "E-2" or "E10". AMBER wants
-    // "E+02" or "E-02" or "E+10". We need to normalize.
-    if let Some(e_pos) = raw.find('E') {
-        let (mantissa, exp_part) = raw.split_at(e_pos);
-        let exp_str = &exp_part[1..]; // skip 'E'
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        let (sign, digits) = if let Some(stripped) = exp_str.strip_prefix('-') {
-            ("-", stripped)
-        } else if let Some(stripped) = exp_str.strip_prefix('+') {
-            ("+", stripped)
-        } else {
-            ("+", exp_str)
-        };
-
-        // Parse the exponent digits and re-format with at least 2 digits.
-        let exp_val: i32 = digits.trim().parse().unwrap_or(0);
-        let formatted = format!("{}E{}{:02}", mantissa, sign, exp_val);
-
-        // Right-justify in 16 characters.
-        let _ = write!(out, "{:>16}", formatted);
-    } else {
-        // Fallback: should not happen for finite floats.
-        let _ = write!(out, "{:>16}", raw);
+    #[test]
+    fn amber_floats_are_exactly_16_wide() {
+        for (v, want) in [
+            (2.04636429, "  2.04636429E+00"),
+            (-6.673006259, " -6.67300626E+00"),
+            (0.0123, "  1.23000000E-02"),
+            (-0.0123, " -1.23000000E-02"),
+            (0.0, "  0.00000000E+00"),
+            (1.5e-120, " 1.50000000E-120"),
+        ] {
+            let mut s = String::new();
+            write_amber_float(&mut s, v);
+            assert_eq!(s, want);
+        }
     }
 }
