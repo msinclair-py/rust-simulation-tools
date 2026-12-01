@@ -1,14 +1,11 @@
 //! DCD trajectory file reader.
 //!
 //! Reads CHARMM/NAMD/X-PLOR DCD binary trajectory format.
-//! Coordinates are converted from Angstrom to nm.
+//! Positions and box lengths are returned in Å, as stored in the file (ADR-0002).
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-
-/// Angstrom to nm conversion factor
-pub const ANGSTROM_TO_NM: f64 = 0.1;
 
 // ============================================================================
 // Data Structures
@@ -81,7 +78,8 @@ impl DcdReader {
         self.header.n_atoms
     }
 
-    /// Read the next frame, returning positions in nm.
+    /// Read the next frame: positions in Å and, if present, the unit cell as
+    /// `[a, b, c, alpha, beta, gamma]` (lengths in Å, angles in degrees).
     /// Returns None if at end of trajectory.
     pub fn read_frame(&mut self) -> Result<Option<(Vec<[f64; 3]>, Option<[f64; 6]>)>, String> {
         if self.current_frame >= self.header.n_frames {
@@ -391,15 +389,7 @@ fn read_frame_internal<R: Read>(
         let c = read_f64(reader)?;
         let _block_end = read_block_size(reader, is_big_endian)?;
 
-        // Convert box lengths to nm, keep angles in degrees
-        Some([
-            a * ANGSTROM_TO_NM,
-            b * ANGSTROM_TO_NM,
-            c * ANGSTROM_TO_NM,
-            alpha,
-            beta,
-            gamma,
-        ])
+        Some([a, b, c, alpha, beta, gamma])
     } else {
         None
     };
@@ -425,15 +415,8 @@ fn read_frame_internal<R: Read>(
         .collect::<Result<Vec<_>, _>>()?;
     let _z_end = read_block_size(reader, is_big_endian)?;
 
-    // Combine into positions array (converting to nm)
     let positions: Vec<[f64; 3]> = (0..n_atoms)
-        .map(|i| {
-            [
-                x_coords[i] as f64 * ANGSTROM_TO_NM,
-                y_coords[i] as f64 * ANGSTROM_TO_NM,
-                z_coords[i] as f64 * ANGSTROM_TO_NM,
-            ]
-        })
+        .map(|i| [x_coords[i] as f64, y_coords[i] as f64, z_coords[i] as f64])
         .collect();
 
     Ok((positions, box_info))

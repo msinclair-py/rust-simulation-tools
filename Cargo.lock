@@ -716,6 +716,7 @@ dependencies = [
  "nalgebra",
  "ndarray",
  "rayon",
+ "tempfile",
 ]
 
 [[package]]

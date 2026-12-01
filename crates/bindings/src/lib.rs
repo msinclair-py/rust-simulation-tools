@@ -19,6 +19,7 @@ use rst_core::kabsch::kabsch_align;
 use rst_core::sasa::{get_vdw_radius, SASAEngine};
 use rst_core::selection::Selection;
 use rst_core::trajectory::dcd::{read_dcd_header, DcdReader};
+use rst_core::units::{scale_coords, ANGSTROM_TO_NM, NM_TO_ANGSTROM};
 use rst_core::wrapping::unwrap_system;
 
 use rst_ipsae::{ChainType, ScoringParams};
@@ -79,12 +80,29 @@ fn array2_to_coords(arr: &ndarray::ArrayView2<f64>) -> Vec<[f64; 3]> {
         .collect()
 }
 
-/// Convert coordinates from nm (rst_core convention) to Angstroms (AMBER/mmpbsa convention).
+// Unit edge (ADR-0002): Rust readers and physics work in Å; the Python API
+// takes and returns nm. These two helpers are the only crossing points.
+
+/// Python-side nm → Rust-side Å.
 fn coords_nm_to_angstrom(coords: &[[f64; 3]]) -> Vec<[f64; 3]> {
-    coords
-        .iter()
-        .map(|c| [c[0] * 10.0, c[1] * 10.0, c[2] * 10.0])
-        .collect()
+    scale_coords(coords, NM_TO_ANGSTROM)
+}
+
+/// Rust-side Å → Python-side nm.
+fn coords_angstrom_to_nm(coords: &[[f64; 3]]) -> Vec<[f64; 3]> {
+    scale_coords(coords, ANGSTROM_TO_NM)
+}
+
+/// Unit-cell `[a, b, c, alpha, beta, gamma]`: lengths Å → nm, angles unchanged.
+fn unit_cell_angstrom_to_nm(cell: &[f64; 6]) -> [f64; 6] {
+    [
+        cell[0] * ANGSTROM_TO_NM,
+        cell[1] * ANGSTROM_TO_NM,
+        cell[2] * ANGSTROM_TO_NM,
+        cell[3],
+        cell[4],
+        cell[5],
+    ]
 }
 
 // ============================================================================
@@ -221,8 +239,7 @@ fn unwrap_dcd_py<'py>(
 
         match reader.read_frame() {
             Ok(Some((coords, Some(box_info)))) => {
-                // DCD reader returns coordinates in nm, box_info is [a, b, c, alpha, beta, gamma]
-                // Convert nm to same units and extract box lengths
+                // box_info is [a, b, c, alpha, beta, gamma]; lengths in Å
                 trajectory.push(coords);
                 box_dimensions.push([box_info[0], box_info[1], box_info[2]]);
             }
@@ -253,12 +270,14 @@ fn unwrap_dcd_py<'py>(
     // Convert to numpy arrays
     let n_frames = unwrapped.len();
 
-    let traj_array = trajectory_to_array3(&unwrapped);
+    let unwrapped_nm: Vec<Vec<[f64; 3]>> =
+        unwrapped.iter().map(|f| coords_angstrom_to_nm(f)).collect();
+    let traj_array = trajectory_to_array3(&unwrapped_nm);
     let mut box_array = Array2::<f64>::zeros((n_frames, 3));
     for (i, box_dim) in box_dimensions.iter().enumerate() {
-        box_array[[i, 0]] = box_dim[0];
-        box_array[[i, 1]] = box_dim[1];
-        box_array[[i, 2]] = box_dim[2];
+        box_array[[i, 0]] = box_dim[0] * ANGSTROM_TO_NM;
+        box_array[[i, 1]] = box_dim[1] * ANGSTROM_TO_NM;
+        box_array[[i, 2]] = box_dim[2] * ANGSTROM_TO_NM;
     }
 
     Ok((
@@ -994,16 +1013,23 @@ fn read_inpcrd_py<'py>(
     path: &str,
 ) -> PyResult<(Bound<'py, PyArray2<f64>>, Option<Vec<f64>>)> {
     let coords = parse_inpcrd(path).map_err(PyIOError::new_err)?;
+    let positions_nm = coords_angstrom_to_nm(&coords.positions);
 
-    let n_atoms = coords.positions.len();
+    let n_atoms = positions_nm.len();
     let mut coord_array = Array2::<f64>::zeros((n_atoms, 3));
-    for (i, &[x, y, z]) in coords.positions.iter().enumerate() {
+    for (i, &[x, y, z]) in positions_nm.iter().enumerate() {
         coord_array[[i, 0]] = x;
         coord_array[[i, 1]] = y;
         coord_array[[i, 2]] = z;
     }
 
-    let box_dims = coords.box_dimensions.map(|b| vec![b[0], b[1], b[2]]);
+    let box_dims = coords.box_dimensions.map(|b| {
+        vec![
+            b[0] * ANGSTROM_TO_NM,
+            b[1] * ANGSTROM_TO_NM,
+            b[2] * ANGSTROM_TO_NM,
+        ]
+    });
 
     Ok((coord_array.to_pyarray_bound(py), box_dims))
 }
@@ -1055,6 +1081,7 @@ impl PyDcdReader {
     ) -> PyResult<Option<(Bound<'py, PyArray2<f64>>, Option<Vec<f64>>)>> {
         match self.reader.read_frame() {
             Ok(Some((coords, box_info))) => {
+                let coords = coords_angstrom_to_nm(&coords);
                 let n_atoms = coords.len();
                 let mut coord_array = Array2::<f64>::zeros((n_atoms, 3));
                 for (i, &[x, y, z]) in coords.iter().enumerate() {
@@ -1063,7 +1090,7 @@ impl PyDcdReader {
                     coord_array[[i, 2]] = z;
                 }
 
-                let box_list = box_info.map(|b| vec![b[0], b[1], b[2], b[3], b[4], b[5]]);
+                let box_list = box_info.map(|b| unit_cell_angstrom_to_nm(&b).to_vec());
 
                 Ok(Some((coord_array.to_pyarray_bound(py), box_list)))
             }
@@ -1100,6 +1127,7 @@ impl PyDcdReader {
         let mut box_array = Array2::<f64>::zeros((n_frames, 6));
 
         for (frame_idx, coords) in all_positions.iter().enumerate() {
+            let coords = coords_angstrom_to_nm(coords);
             for (atom_idx, &[x, y, z]) in coords.iter().enumerate() {
                 traj_array[[frame_idx, atom_idx, 0]] = x;
                 traj_array[[frame_idx, atom_idx, 1]] = y;
@@ -1108,7 +1136,7 @@ impl PyDcdReader {
 
             if let Some(box_dims) = &all_boxes[frame_idx] {
                 has_box = true;
-                for (i, &val) in box_dims.iter().enumerate() {
+                for (i, &val) in unit_cell_angstrom_to_nm(box_dims).iter().enumerate() {
                     box_array[[frame_idx, i]] = val;
                 }
             }
@@ -1260,6 +1288,8 @@ impl PyFingerprintSession {
             Some(data) => data,
             None => return Ok(None),
         };
+        // Fingerprint follows OpenMM conventions (nm, kJ/mol).
+        let positions = coords_angstrom_to_nm(&positions);
 
         if self.target_selection.is_none() {
             return Err(PyValueError::new_err("Target selection not set"));
@@ -2981,8 +3011,8 @@ fn minimize_py(
 ) -> PyResult<PyMinimizeResult> {
     let topology = parse_prmtop(prmtop_path).map_err(PyIOError::new_err)?;
 
-    let (mut positions, mut box_dims) =
-        minimize_io::read_inpcrd(std::path::Path::new(inpcrd_path)).map_err(PyIOError::new_err)?;
+    let crd = parse_inpcrd(inpcrd_path).map_err(PyIOError::new_err)?;
+    let (mut positions, mut box_dims) = (crd.positions, crd.box_dimensions);
 
     let cfg = config.map(|c| c.inner.clone()).unwrap_or_default();
 
@@ -3024,8 +3054,8 @@ fn minimize_topology_py(
     config: Option<&PyMinimizeConfig>,
     output: Option<&str>,
 ) -> PyResult<PyMinimizeResult> {
-    let (mut positions, mut box_dims) =
-        minimize_io::read_inpcrd(std::path::Path::new(inpcrd_path)).map_err(PyIOError::new_err)?;
+    let crd = parse_inpcrd(inpcrd_path).map_err(PyIOError::new_err)?;
+    let (mut positions, mut box_dims) = (crd.positions, crd.box_dimensions);
 
     let cfg = config.map(|c| c.inner.clone()).unwrap_or_default();
 

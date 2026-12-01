@@ -83,7 +83,7 @@ pub enum TrajectoryFormat {
         /// Whether the mdcrd file contains box dimensions.
         has_box: bool,
     },
-    /// DCD (binary) format. Coordinates are converted from nm to Angstroms.
+    /// DCD (binary) format. Coordinates are read in Å.
     Dcd,
 }
 
@@ -617,21 +617,15 @@ pub fn compute_binding_energy(
             let mut reader = DcdReader::open(trajectory_path)?;
             let mut frame_idx: usize = 0;
             let mut batch: Vec<Vec<[f64; 3]>> = Vec::with_capacity(BATCH_SIZE);
-            while let Some((coords_nm, box_info)) = reader.read_frame()? {
+            while let Some((coords, box_info)) = reader.read_frame()? {
                 if frame_idx >= end_frame {
                     break;
                 }
                 if frame_idx >= start_frame && (frame_idx - start_frame).is_multiple_of(stride) {
-                    // DCD coordinates are in nm, convert to Angstroms
-                    let coords: Vec<[f64; 3]> = coords_nm
-                        .iter()
-                        .map(|c| [c[0] * 10.0, c[1] * 10.0, c[2] * 10.0])
-                        .collect();
                     let mut coords = slice_frame_to_complex(&coords, &complex_atom_indices);
-                    // DCD box_info is [a, b, c, alpha, beta, gamma] in nm;
-                    // convert box lengths to Angstroms for reimaging
+                    // box_info is [a, b, c, alpha, beta, gamma]; lengths in Å
                     if let Some(box_info) = box_info {
-                        let box_dims = [box_info[0] * 10.0, box_info[1] * 10.0, box_info[2] * 10.0];
+                        let box_dims = [box_info[0], box_info[1], box_info[2]];
                         reimage_complex(&mut coords, &effective_complex_top.bonds, box_dims);
                     }
                     last_frame_coords = coords.clone();

@@ -13,13 +13,7 @@ use std::time::Instant;
 fn main() {
     let topo = parse_prmtop("data/mmpbsa.prmtop").expect("Failed to parse prmtop");
     let inpcrd = parse_inpcrd("data/mmpbsa.inpcrd").expect("Failed to parse inpcrd");
-
-    // Convert nm -> Angstroms
-    let coords: Vec<[f64; 3]> = inpcrd
-        .positions
-        .iter()
-        .map(|c| [c[0] * 10.0, c[1] * 10.0, c[2] * 10.0])
-        .collect();
+    let coords = inpcrd.positions;
 
     println!(
         "System: {} atoms, {} residues",

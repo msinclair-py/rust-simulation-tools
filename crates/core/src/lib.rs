@@ -22,5 +22,6 @@ pub mod sasa;
 pub mod sdf;
 pub mod selection;
 pub mod trajectory;
+pub mod units;
 pub mod util;
 pub mod wrapping;
