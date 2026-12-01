@@ -1,25 +1,54 @@
-//! Reference values for the MM energy of the `data/mmpbsa.prmtop` solute,
+//! Reference values for the MM energy of the `data/mmpbsa.prmtop` solute
+//! (`tests/fixtures/solute`),
 //! pinned before the kernels moved to `rst-mm`. Any change here is a change
 //! in physics, not a refactor.
 
-use rst_core::amber::{inpcrd::parse_inpcrd, prmtop::parse_prmtop};
+use std::path::Path;
+
+use rst_core::amber::inpcrd::parse_inpcrd;
+use rst_core::amber::inpcrd_writer::{write_inpcrd, InpcrdData};
+use rst_core::amber::prmtop::parse_prmtop;
+use rst_core::amber::prmtop_writer::write_prmtop;
 use rst_core::topology::Topology;
 use rst_mmpbsa::decomposition::decompose_binding_energy;
 use rst_mmpbsa::gb_energy::GbParams;
 use rst_mmpbsa::sa_energy::SaParams;
 
-/// The protein of `data/mmpbsa.prmtop` (water and ions stripped) and its
-/// `data/mmpbsa.inpcrd` coordinates.
+/// The protein of `data/mmpbsa.prmtop` (water and ions stripped) with its
+/// `data/mmpbsa.inpcrd` coordinates, committed because `data/` is not.
+const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/solute/");
+
 fn solute() -> (Topology, Vec<[f64; 3]>) {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/");
-    let top = parse_prmtop(format!("{root}mmpbsa.prmtop")).unwrap();
-    let crd = parse_inpcrd(format!("{root}mmpbsa.inpcrd")).unwrap();
+    let top = parse_prmtop(format!("{FIXTURE}solute.prmtop")).unwrap();
+    let crd = parse_inpcrd(format!("{FIXTURE}solute.inpcrd")).unwrap();
+    (top, crd.positions)
+}
+
+/// Rewrites the fixture from the local, untracked `data/` directory:
+/// `cargo test -p rst-mmpbsa --test mm_reference -- --ignored`.
+#[test]
+#[ignore = "needs the untracked data/mmpbsa.{prmtop,inpcrd}"]
+fn regenerate_solute_fixture() {
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/");
+    let top = parse_prmtop(format!("{data}mmpbsa.prmtop")).unwrap();
+    let crd = parse_inpcrd(format!("{data}mmpbsa.inpcrd")).unwrap();
     let keep: Vec<usize> = (0..top.n_residues())
         .filter(|&r| !matches!(top.residue_labels()[r].as_str(), "WAT" | "Na+" | "Cl-"))
         .flat_map(|r| top.residue_range(r))
         .collect();
-    let coords = keep.iter().map(|&i| crd.positions[i]).collect();
-    (top.subset(&keep).unwrap(), coords)
+    std::fs::create_dir_all(FIXTURE).unwrap();
+    write_prmtop(
+        &top.subset(&keep).unwrap(),
+        Path::new(&format!("{FIXTURE}solute.prmtop")),
+    )
+    .unwrap();
+    let crd = InpcrdData {
+        title: "data/mmpbsa.inpcrd, protein only".into(),
+        positions: keep.iter().map(|&i| crd.positions[i]).collect(),
+        box_dimensions: None,
+        box_angles: None,
+    };
+    write_inpcrd(&crd, Path::new(&format!("{FIXTURE}solute.inpcrd"))).unwrap();
 }
 
 #[track_caller]
