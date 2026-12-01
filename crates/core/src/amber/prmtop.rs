@@ -21,11 +21,7 @@ use crate::forcefield::CmapGrid;
 /// AMBER charge to elementary charge: q_e = q_amber / 18.2223
 pub const AMBER_CHARGE_FACTOR: f64 = 18.2223;
 
-/// kcal/mol to kJ/mol
-pub const KCAL_TO_KJ: f64 = 4.184;
-
-/// Angstrom to nm
-pub const ANGSTROM_TO_NM: f64 = 0.1;
+use crate::units::{ANGSTROM_TO_NM, KCAL_TO_KJ};
 
 // ============================================================================
 // Data Structures
