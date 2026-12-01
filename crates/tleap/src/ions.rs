@@ -106,14 +106,14 @@ struct WaterCandidate {
     oxygen_pos: [f64; 3],
 }
 
-/// Count the number of water residues (name == `"WAT"`) in the system.
+/// Count the number of water residues in the system.
 fn count_water_residues(system: &System) -> usize {
-    system.residues.iter().filter(|r| r.name == "WAT").count()
+    system.residues.iter().filter(|r| r.is_water()).count()
 }
 
 /// Collect all water molecules from the system.
 ///
-/// A water molecule is identified by residue name `"WAT"`. The oxygen atom is
+/// A water molecule is a residue for which [`Residue::is_water`] holds. The oxygen atom is
 /// taken as the first atom in the residue whose name starts with `'O'`, whose
 /// element is `"O"`, or whose atomic number is 8. Falls back to the first atom
 /// of the residue if no oxygen is found.
@@ -121,7 +121,7 @@ fn collect_waters(system: &System) -> Vec<WaterCandidate> {
     let mut waters = Vec::new();
 
     for (res_idx, res) in system.residues.iter().enumerate() {
-        if res.name != "WAT" {
+        if !res.is_water() {
             continue;
         }
 
@@ -394,7 +394,7 @@ pub fn add_ions(
     // Keep water last, as tleap does and AMBER's SOLVENT_POINTERS expect:
     // the new ions go after the solute and any earlier ions, before water.
     let (water, rest): (Vec<usize>, Vec<usize>) =
-        (0..system.residues.len()).partition(|&r| system.residues[r].name == "WAT");
+        (0..system.residues.len()).partition(|&r| system.residues[r].is_water());
     system.reorder_residues(&[rest, water].concat());
 
     let n_placed = replacements.len();

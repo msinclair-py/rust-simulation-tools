@@ -29,17 +29,10 @@ const DEFAULT_SCEE: f64 = 1.2;
 /// Default 1-4 van der Waals scaling factor for ff19SB.
 const DEFAULT_SCNB: f64 = 2.0;
 
-/// Residue names recognized as solvent (water models).
-const SOLVENT_RESIDUES: &[&str] = &["WAT", "HOH", "TIP", "TP3", "TP4", "TP5", "OPC", "SPC"];
-
 /// Whether an atom belongs to a (rigid) water residue. Angles and torsions
 /// never leave a water molecule, so checking one atom is enough.
 fn in_rigid_water(system: &System, atom: usize) -> bool {
-    SOLVENT_RESIDUES.contains(
-        &system.residues[system.atoms[atom].residue_idx]
-            .name
-            .as_str(),
-    )
+    system.residues[system.atoms[atom].residue_idx].is_water()
 }
 
 /// Residue names recognized as monatomic ions.
@@ -1108,7 +1101,7 @@ fn find_last_solute_residue(system: &System) -> usize {
     let mut last_solute: usize = 0; // default: no solute residues
 
     for (idx, res) in system.residues.iter().enumerate() {
-        if !is_solvent_or_ion(&res.name) {
+        if !is_solvent_or_ion(res) {
             last_solute = idx + 1; // 1-based
         }
     }
@@ -1128,7 +1121,7 @@ fn find_first_solvent_molecule(system: &System, molecules: &[crate::system::Mole
         .residues
         .iter()
         .enumerate()
-        .filter(|(_, r)| is_solvent_or_ion(&r.name))
+        .filter(|(_, r)| is_solvent_or_ion(r))
         .map(|(idx, _)| idx)
         .collect();
 
@@ -1151,8 +1144,8 @@ fn find_first_solvent_molecule(system: &System, molecules: &[crate::system::Mole
 }
 
 /// Check whether a residue name corresponds to solvent or an ion.
-fn is_solvent_or_ion(name: &str) -> bool {
-    SOLVENT_RESIDUES.contains(&name) || ION_RESIDUES.contains(&name)
+fn is_solvent_or_ion(res: &crate::system::Residue) -> bool {
+    res.is_water() || ION_RESIDUES.contains(&res.name.as_str())
 }
 
 // ===========================================================================
