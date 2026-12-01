@@ -25,6 +25,21 @@ pub enum ChargeMethod {
     Gasteiger,
 }
 
+impl std::str::FromStr for ChargeMethod {
+    type Err = String;
+
+    /// Accepts `am1bcc`/`am1-bcc` and `gasteiger`/`gas` (in their common casings).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "am1bcc" | "AM1BCC" | "am1-bcc" | "AM1-BCC" => Ok(Self::Am1Bcc),
+            "gasteiger" | "Gasteiger" | "GASTEIGER" | "gas" => Ok(Self::Gasteiger),
+            _ => Err(format!(
+                "Unknown charge method '{s}'. Use 'am1bcc' or 'gasteiger'"
+            )),
+        }
+    }
+}
+
 /// Configuration for antechamber parameterization.
 #[derive(Debug, Clone)]
 pub struct AntechamberConfig {
@@ -113,6 +128,65 @@ pub fn run_antechamber(
     equivalence::average_equivalent_charges(&mut mol);
 
     Ok(AntechamberResult { molecule: mol })
+}
+
+/// Why a ligand file could not be parameterized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LigandFileError {
+    /// The file extension is not one of `sdf`, `mol`, `mol2` (holds the extension).
+    UnsupportedFormat(String),
+    /// The file could not be read or parsed.
+    Read(String),
+    /// The file parsed but contained no molecules.
+    Empty,
+    /// The antechamber pipeline rejected the molecule.
+    Parameterize(String),
+}
+
+impl std::fmt::Display for LigandFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedFormat(ext) => write!(
+                f,
+                "Unsupported ligand format '{ext}'. Use .sdf, .mol, or .mol2"
+            ),
+            Self::Read(msg) | Self::Parameterize(msg) => f.write_str(msg),
+            Self::Empty => f.write_str("No molecules found in ligand file"),
+        }
+    }
+}
+
+impl std::error::Error for LigandFileError {}
+
+/// Read the first molecule from an SDF (`.sdf`, `.mol`) or mol2 (`.mol2`) file.
+pub fn read_ligand(path: &std::path::Path) -> Result<AcMolecule, LigandFileError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    match ext.as_str() {
+        "sdf" | "mol" => {
+            let mols = rst_core::sdf::parse_sdf_file(path).map_err(LigandFileError::Read)?;
+            let first = mols.first().ok_or(LigandFileError::Empty)?;
+            Ok(AcMolecule::from_sdf(first))
+        }
+        "mol2" => {
+            let mol2 = rst_core::mol2::parse_mol2_file(path).map_err(LigandFileError::Read)?;
+            Ok(AcMolecule::from_mol2(&mol2))
+        }
+        _ => Err(LigandFileError::UnsupportedFormat(ext)),
+    }
+}
+
+/// Read a ligand file and run the full antechamber pipeline on it.
+pub fn parameterize_file(
+    path: &std::path::Path,
+    config: &AntechamberConfig,
+) -> Result<AntechamberResult, LigandFileError> {
+    let mol = read_ligand(path)?;
+    run_antechamber(mol, config).map_err(LigandFileError::Parameterize)
 }
 
 /// Convert an antechamber result to a mol2 molecule for output.
