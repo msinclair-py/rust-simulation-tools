@@ -4,7 +4,6 @@ use crate::selection::ast::*;
 use crate::selection::error::SelectionError;
 use crate::selection::keywords;
 use crate::topology::Topology;
-use crate::units::{ANGSTROM_TO_NM, KCAL_TO_KJ};
 
 /// Context for evaluating selection expressions.
 pub struct SelectionContext<'a> {
@@ -78,8 +77,8 @@ impl<'a> SelectionContext<'a> {
                         NumericField::Mass => self.topology.masses()[i],
                         NumericField::Charge => self.topology.charges()[i],
                         NumericField::Radius => self.topology.radii()[i],
-                        NumericField::Sigma => self.topology.lj_sigma_epsilon(i).0 * ANGSTROM_TO_NM,
-                        NumericField::Epsilon => self.topology.lj_sigma_epsilon(i).1 * KCAL_TO_KJ,
+                        NumericField::Sigma => self.topology.lj_sigma_epsilon(i).0,
+                        NumericField::Epsilon => self.topology.lj_sigma_epsilon(i).1,
                     };
                     mask[i] = op.compare(lhs, *value);
                 }
@@ -503,5 +502,15 @@ mod tests {
         let resindex_result = ctx.eval_str("resindex 0:2").unwrap();
         let resid_result = ctx.eval_str("resid 1:3").unwrap();
         assert_eq!(resindex_result, resid_result);
+    }
+
+    #[test]
+    fn test_select_lj_in_angstrom_and_kcal() {
+        let top = make_test_topology();
+        let ctx = SelectionContext::new(&top);
+        // Type 0: Rmin/2 1.9 Å → σ = 3.8 / 2^(1/6) ≈ 3.39 Å, ε 0.12 kcal/mol.
+        // Type 1: Rmin/2 1.5 Å → σ ≈ 2.67 Å, ε 0.07 kcal/mol.
+        assert_eq!(ctx.eval_str("sigma > 3.0").unwrap(), vec![0, 2, 4, 5]);
+        assert_eq!(ctx.eval_str("epsilon < 0.1").unwrap(), vec![1, 3]);
     }
 }
