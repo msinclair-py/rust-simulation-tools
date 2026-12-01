@@ -134,40 +134,13 @@ impl SystemBuilder {
     /// * `path` - Path to the input file (.sdf, .mol, or .mol2).
     /// * `net_charge` - Net molecular charge.
     pub fn load_ligand(&self, path: &Path, net_charge: i32) -> Result<System, String> {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-
-        let ac_mol = match ext.as_str() {
-            "sdf" | "mol" => {
-                let mols = rst_core::sdf::parse_sdf_file(path)?;
-                if mols.is_empty() {
-                    return Err("No molecules found in SDF file".into());
-                }
-                rst_antechamber::molecule::AcMolecule::from_sdf(&mols[0])
-            }
-            "mol2" => {
-                let mol2_input = parse_mol2_file(path)?;
-                rst_antechamber::molecule::AcMolecule::from_mol2(&mol2_input)
-            }
-            _ => {
-                return Err(format!(
-                    "Unsupported ligand format '{}'. Use .sdf, .mol, or .mol2",
-                    ext
-                ));
-            }
-        };
-
         let config = rst_antechamber::AntechamberConfig {
             net_charge,
             charge_method: rst_antechamber::ChargeMethod::Am1Bcc,
         };
-
-        let result = rst_antechamber::run_antechamber(ac_mol, &config)?;
-        let mol2_out = rst_antechamber::to_mol2(&result);
-        mol2_to_system(&mol2_out)
+        let result =
+            rst_antechamber::parameterize_file(path, &config).map_err(|e| e.to_string())?;
+        mol2_to_system(&rst_antechamber::to_mol2(&result))
     }
 
     /// Load an mmCIF file and convert to a [`System`].

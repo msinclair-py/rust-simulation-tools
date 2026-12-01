@@ -3159,51 +3159,16 @@ fn parameterize_ligand_py(
     net_charge: i32,
     charge_method: &str,
 ) -> PyResult<()> {
-    let path = std::path::Path::new(input_path);
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-
-    let ac_mol = match ext.as_str() {
-        "sdf" | "mol" => {
-            let mols = rst_core::sdf::parse_sdf_file(path).map_err(PyIOError::new_err)?;
-            if mols.is_empty() {
-                return Err(PyValueError::new_err("No molecules found in SDF file"));
-            }
-            rst_antechamber::molecule::AcMolecule::from_sdf(&mols[0])
-        }
-        "mol2" => {
-            let mol2 = rst_core::mol2::parse_mol2_file(path).map_err(PyIOError::new_err)?;
-            rst_antechamber::molecule::AcMolecule::from_mol2(&mol2)
-        }
-        _ => {
-            return Err(PyValueError::new_err(format!(
-                "Unsupported input format '{}'. Use .sdf, .mol, or .mol2",
-                ext
-            )));
-        }
-    };
-
-    let method = match charge_method {
-        "am1bcc" | "AM1BCC" | "am1-bcc" | "AM1-BCC" => rst_antechamber::ChargeMethod::Am1Bcc,
-        "gasteiger" | "Gasteiger" | "GASTEIGER" | "gas" => rst_antechamber::ChargeMethod::Gasteiger,
-        _ => {
-            return Err(PyValueError::new_err(format!(
-                "Unknown charge method '{}'. Use 'am1bcc' or 'gasteiger'",
-                charge_method
-            )));
-        }
-    };
-
     let config = rst_antechamber::AntechamberConfig {
         net_charge,
-        charge_method: method,
+        charge_method: charge_method.parse().map_err(PyValueError::new_err)?,
     };
 
-    let result =
-        rst_antechamber::run_antechamber(ac_mol, &config).map_err(PyValueError::new_err)?;
+    let result = rst_antechamber::parameterize_file(std::path::Path::new(input_path), &config)
+        .map_err(|e| match e {
+            rst_antechamber::LigandFileError::Read(msg) => PyIOError::new_err(msg),
+            other => PyValueError::new_err(other.to_string()),
+        })?;
 
     let mol2_out = rst_antechamber::to_mol2(&result);
 
