@@ -8,13 +8,13 @@
 
 use crate::gb_energy::{compute_gb_energy, GbParams};
 use crate::mdcrd::MdcrdReader;
-use crate::mm_energy::{build_exclusion_set, compute_mm_energy_with_nb, PairBitmap};
 use crate::pb_energy::{compute_pb_energy, PbParams};
 use crate::sa_energy::{compute_sa_energy, SaParams};
 use crate::subsystem::extract_coords;
 use rayon::prelude::*;
 use rst_core::topology::{Bond, Topology};
 use rst_core::trajectory::dcd::DcdReader;
+use rst_mm::MmModel;
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -117,11 +117,11 @@ pub struct BindingConfig {
 /// * `coords` - Full complex coordinates (Angstroms)
 /// * `gb_params` - GB parameters
 /// * `sa_params` - SA parameters
-/// Pre-built non-bonded pair sets for complex, receptor, and ligand topologies.
-struct PrebuiltNbSets {
-    complex_excluded: PairBitmap,
-    receptor_excluded: PairBitmap,
-    ligand_excluded: PairBitmap,
+/// Pre-built MM models for complex, receptor, and ligand topologies.
+struct PrebuiltModels {
+    complex: MmModel,
+    receptor: MmModel,
+    ligand: MmModel,
 }
 
 /// Build the effective complex subsystem from receptor + ligand residues.
@@ -334,7 +334,7 @@ fn compute_frame_energy(
     coords: &[[f64; 3]],
     solvation_method: &SolvationMethod,
     sa_params: &SaParams,
-    nb_sets: &PrebuiltNbSets,
+    models: &PrebuiltModels,
 ) -> FrameEnergy {
     // Extract receptor and ligand coordinates upfront
     let r_coords = extract_coords(coords, receptor_atoms);
@@ -343,7 +343,7 @@ fn compute_frame_energy(
     // Compute all three subsystems in parallel using nested rayon::join
     let (complex_e, (receptor_e, ligand_e)) = rayon::join(
         || {
-            let c_mm = compute_mm_energy_with_nb(complex_top, coords, &nb_sets.complex_excluded);
+            let c_mm = models.complex.energy(complex_top, coords);
             let c_polar = compute_polar_energy(complex_top, coords, solvation_method);
             let c_sa = compute_sa_energy(complex_top, coords, sa_params);
             SubsystemEnergy {
@@ -355,11 +355,7 @@ fn compute_frame_energy(
         || {
             rayon::join(
                 || {
-                    let r_mm = compute_mm_energy_with_nb(
-                        receptor_top,
-                        &r_coords,
-                        &nb_sets.receptor_excluded,
-                    );
+                    let r_mm = models.receptor.energy(receptor_top, &r_coords);
                     let r_polar = compute_polar_energy(receptor_top, &r_coords, solvation_method);
                     let r_sa = compute_sa_energy(receptor_top, &r_coords, sa_params);
                     SubsystemEnergy {
@@ -369,8 +365,7 @@ fn compute_frame_energy(
                     }
                 },
                 || {
-                    let l_mm =
-                        compute_mm_energy_with_nb(ligand_top, &l_coords, &nb_sets.ligand_excluded);
+                    let l_mm = models.ligand.energy(ligand_top, &l_coords);
                     let l_polar = compute_polar_energy(ligand_top, &l_coords, solvation_method);
                     let l_sa = compute_sa_energy(ligand_top, &l_coords, sa_params);
                     SubsystemEnergy {
@@ -410,7 +405,7 @@ fn process_frame(
     solvation_method: &SolvationMethod,
     sa_params: &SaParams,
     frame_index: usize,
-    nb_sets: &PrebuiltNbSets,
+    models: &PrebuiltModels,
 ) -> FrameEnergy {
     let energy = compute_frame_energy(
         complex_top,
@@ -421,7 +416,7 @@ fn process_frame(
         coords,
         solvation_method,
         sa_params,
-        nb_sets,
+        models,
     );
     log::debug!(
         "Frame {}: ΔG = {:.2} (ΔMM={:.2}, ΔPolar={:.2}, ΔSA={:.2})",
@@ -469,12 +464,12 @@ pub fn compute_binding_energy(
         config.ligand_residues.len(),
     );
 
-    // Pre-build topology-invariant exclusion and 1-4 pair sets once,
+    // Pre-build topology-invariant MM models (exclusions, 1-4 scaling) once,
     // rather than rebuilding them for every frame and subsystem.
-    let nb_sets = PrebuiltNbSets {
-        complex_excluded: build_exclusion_set(&effective_complex_top),
-        receptor_excluded: build_exclusion_set(&receptor_top),
-        ligand_excluded: build_exclusion_set(&ligand_top),
+    let models = PrebuiltModels {
+        complex: MmModel::new(&effective_complex_top),
+        receptor: MmModel::new(&receptor_top),
+        ligand: MmModel::new(&ligand_top),
     };
 
     let stride = config.stride.max(1);
@@ -496,7 +491,7 @@ pub fn compute_binding_energy(
                          ligand_sel: &rst_core::topology::AtomSelection,
                          solvation_method: &SolvationMethod,
                          sa_params: &SaParams,
-                         nb_sets: &PrebuiltNbSets|
+                         models: &PrebuiltModels|
      -> Vec<FrameEnergy> {
         let n_threads = rayon::current_num_threads();
         if batch.len() >= n_threads {
@@ -515,7 +510,7 @@ pub fn compute_binding_energy(
                         solvation_method,
                         sa_params,
                         start_idx + idx,
-                        nb_sets,
+                        models,
                     )
                 })
                 .collect()
@@ -534,7 +529,7 @@ pub fn compute_binding_energy(
                     solvation_method,
                     sa_params,
                     start_idx + idx,
-                    nb_sets,
+                    models,
                 ));
             }
             results
@@ -569,7 +564,7 @@ pub fn compute_binding_energy(
                             &ligand_sel,
                             &config.solvation_method,
                             &config.sa_params,
-                            &nb_sets,
+                            &models,
                         );
                         global_frame_idx += batch.len();
                         frames.extend(batch_results);
@@ -590,7 +585,7 @@ pub fn compute_binding_energy(
                     &ligand_sel,
                     &config.solvation_method,
                     &config.sa_params,
-                    &nb_sets,
+                    &models,
                 );
                 frames.extend(batch_results);
             }
@@ -624,7 +619,7 @@ pub fn compute_binding_energy(
                             &ligand_sel,
                             &config.solvation_method,
                             &config.sa_params,
-                            &nb_sets,
+                            &models,
                         );
                         global_frame_idx += batch.len();
                         frames.extend(batch_results);
@@ -645,7 +640,7 @@ pub fn compute_binding_energy(
                     &ligand_sel,
                     &config.solvation_method,
                     &config.sa_params,
-                    &nb_sets,
+                    &models,
                 );
                 frames.extend(batch_results);
             }
@@ -727,10 +722,10 @@ pub fn compute_binding_energy_single_frame(
     let receptor_top = effective_complex_top.subset(&receptor_sel.atom_indices)?;
     let ligand_top = effective_complex_top.subset(&ligand_sel.atom_indices)?;
 
-    let nb_sets = PrebuiltNbSets {
-        complex_excluded: build_exclusion_set(&effective_complex_top),
-        receptor_excluded: build_exclusion_set(&receptor_top),
-        ligand_excluded: build_exclusion_set(&ligand_top),
+    let models = PrebuiltModels {
+        complex: MmModel::new(&effective_complex_top),
+        receptor: MmModel::new(&receptor_top),
+        ligand: MmModel::new(&ligand_top),
     };
 
     Ok(compute_frame_energy(
@@ -742,7 +737,7 @@ pub fn compute_binding_energy_single_frame(
         &complex_coords,
         &config.solvation_method,
         &config.sa_params,
-        &nb_sets,
+        &models,
     ))
 }
 

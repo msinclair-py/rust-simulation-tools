@@ -5,16 +5,21 @@
 //! van der Waals and direct-space electrostatics, PME reciprocal-space
 //! electrostatics, 1-4 interactions, and positional restraints.
 //!
+//! The MM terms themselves come from [`rst_mm`]; this module layers PME and
+//! the neighbour list on top for periodic systems. In vacuum the energy is
+//! exactly [`MmModel::energy_forces`]: all pairs, no cutoff.
+//!
 //! The [`ForceContext`] struct holds all precomputed data (neighbor lists,
-//! PME grids, non-bonded parameters) and provides a single
+//! PME grids, the MM model) and provides a single
 //! [`compute_forces`](ForceContext::compute_forces) entry point that zeros
 //! the force array and accumulates all contributions.
 
 use rst_core::topology::Topology;
 
-use crate::bonded::compute_bonded_forces;
+use rst_mm::{bonded::bonded_energy, nonbonded::pairs_14, MmEnergy, MmModel};
+
 use crate::neighbor_list::NeighborList;
-use crate::nonbonded::{compute_nonbonded_forces, NonbondedParams};
+use crate::nonbonded::compute_direct_space_forces;
 use crate::pme::PmeCalculator;
 use crate::restraints::PositionalRestraints;
 
@@ -69,6 +74,22 @@ impl EnergyComponents {
     }
 }
 
+/// The MM terms; `elec` is the full (unsplit) Coulomb sum.
+impl From<MmEnergy> for EnergyComponents {
+    fn from(e: MmEnergy) -> Self {
+        Self {
+            bond: e.bond,
+            angle: e.angle,
+            dihedral: e.dihedral,
+            vdw: e.vdw,
+            elec_direct: e.elec,
+            vdw_14: e.vdw_14,
+            elec_14: e.elec_14,
+            ..Self::default()
+        }
+    }
+}
+
 impl std::fmt::Display for EnergyComponents {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -97,19 +118,23 @@ impl std::fmt::Display for EnergyComponents {
 /// Complete force evaluation context holding precomputed data.
 ///
 /// Encapsulates everything needed to evaluate the full AMBER force field
-/// in a single call: non-bonded parameters, neighbor list, PME calculator,
-/// and optional positional restraints.
+/// in a single call: the MM model, and for periodic systems the neighbor
+/// list and PME calculator, plus optional positional restraints.
 pub struct ForceContext {
-    /// Precomputed non-bonded parameters (exclusion bitmaps, 1-4 pairs, scaling).
-    pub nb_params: NonbondedParams,
-    /// Cell-list based neighbor list (only used for PBC simulations).
-    pub neighbor_list: NeighborList,
-    /// PME calculator (only used for PBC simulations).
-    pub pme: Option<PmeCalculator>,
+    /// Exclusions, 1-4 scaling and Coulomb-scaled charges.
+    pub mm: MmModel,
+    /// Neighbour list and PME for periodic systems; `None` in vacuum.
+    pub periodic: Option<Periodic>,
     /// Optional positional restraints.
     pub restraints: Option<PositionalRestraints>,
-    /// Whether this system uses periodic boundary conditions.
-    pub use_pbc: bool,
+}
+
+/// The long-range machinery of a periodic system.
+pub struct Periodic {
+    /// Cell-list neighbour list for the direct-space sum.
+    pub neighbor_list: NeighborList,
+    /// Reciprocal-space electrostatics.
+    pub pme: PmeCalculator,
 }
 
 impl ForceContext {
@@ -120,8 +145,8 @@ impl ForceContext {
     /// * `topology` - AMBER topology with force field parameters.
     /// * `positions` - Initial atomic positions in Angstroms.
     /// * `box_dims` - Orthorhombic box dimensions.  Pass `None` for vacuum
-    ///   (no PBC, no PME, all-pairs Coulomb).
-    /// * `cutoff` - Non-bonded cutoff in Angstroms.
+    ///   (no PBC, no PME, all-pairs Coulomb with no cutoff).
+    /// * `cutoff` - Direct-space cutoff in Angstroms (periodic only).
     /// * `restraints` - Optional positional restraints.
     pub fn new(
         topology: &Topology,
@@ -130,49 +155,34 @@ impl ForceContext {
         cutoff: f64,
         restraints: Option<PositionalRestraints>,
     ) -> Self {
-        let nb_params = NonbondedParams::from_topology(topology);
-
-        let (neighbor_list, pme, use_pbc) = if let Some(dims) = box_dims {
-            let mut nlist = NeighborList::new(cutoff, NEIGHBOR_LIST_SKIN);
-            nlist.build(positions, &dims);
-            let pme = PmeCalculator::new(dims, cutoff, topology.n_atoms(), &nb_params.charges);
-            (nlist, Some(pme), true)
-        } else {
-            // Vacuum: create a placeholder neighbor list that won't be used.
-            let nlist = NeighborList::new(cutoff, NEIGHBOR_LIST_SKIN);
-            (nlist, None, false)
-        };
-
+        let mm = MmModel::new(topology);
+        let periodic = box_dims.map(|dims| {
+            let mut neighbor_list = NeighborList::new(cutoff, NEIGHBOR_LIST_SKIN);
+            neighbor_list.build(positions, &dims);
+            let pme = PmeCalculator::new(dims, cutoff, topology.n_atoms(), mm.scaled_charges());
+            Periodic { neighbor_list, pme }
+        });
         Self {
-            nb_params,
-            neighbor_list,
-            pme,
+            mm,
+            periodic,
             restraints,
-            use_pbc,
         }
     }
 
     /// Evaluate all forces and return energy components.
     ///
-    /// The `forces` array is zeroed first, then all contributions are
-    /// accumulated in the following order:
+    /// The `forces` array is zeroed first, then every contribution is
+    /// accumulated:
     ///
-    /// 1. Bonded forces (bonds, angles, dihedrals).
-    /// 2. Neighbor list update (if displacement criterion is exceeded).
-    /// 3. Direct-space non-bonded forces (LJ + Coulomb with Ewald splitting).
-    /// 4. PME reciprocal-space forces (PBC only).
-    /// 5. Positional restraint forces (if configured).
+    /// * Vacuum: the full MM energy from [`MmModel::energy_forces`].
+    /// * Periodic: bonded terms and 1-4 pairs from [`rst_mm`], then the
+    ///   direct-space LJ + Ewald sum over the neighbour list (updated if
+    ///   atoms moved past the skin) and PME reciprocal space.
+    /// * Positional restraints, if configured.
     ///
-    /// # Arguments
+    /// # Panics
     ///
-    /// * `topology` - AMBER topology.
-    /// * `positions` - Current atomic positions.
-    /// * `box_dims` - Current box dimensions (may be `None` for vacuum).
-    /// * `forces` - Output force array; will be zeroed and filled.
-    ///
-    /// # Returns
-    ///
-    /// The decomposed [`EnergyComponents`] for this evaluation.
+    /// Panics if the context is periodic and `box_dims` is `None`.
     pub fn compute_forces(
         &mut self,
         topology: &Topology,
@@ -180,104 +190,44 @@ impl ForceContext {
         box_dims: &Option<[f64; 3]>,
         forces: &mut [[f64; 3]],
     ) -> EnergyComponents {
-        let mut components = EnergyComponents::default();
+        forces.fill([0.0; 3]);
 
-        // 1. Zero the forces array.
-        for f in forces.iter_mut() {
-            *f = [0.0; 3];
-        }
-
-        // 2. Compute bonded forces.
-        //    The bonded module returns a single total energy; we store it in
-        //    the `bond` field.  A future refinement could return a decomposed
-        //    struct, but for now the combined value is sufficient.
-        let bonded_energy = compute_bonded_forces(topology, positions, forces);
-        components.bond = bonded_energy;
-
-        // 3-4. Non-bonded forces (PBC or vacuum).
-        if self.use_pbc {
-            if let Some(dims) = box_dims {
-                // Update neighbor list if atoms have moved too far.
-                self.neighbor_list.update_if_needed(positions, dims);
-
-                // Determine the Ewald splitting parameter from the PME
-                // calculator.  If PME is not available (shouldn't happen when
-                // use_pbc is true), fall back to 0 (plain Coulomb).
-                let ewald_alpha = self.pme.as_ref().map_or(0.0, |p| p.alpha());
-
-                // Direct-space non-bonded.
-                let (vdw, elec_direct, vdw_14, elec_14) = compute_nonbonded_forces(
+        let mut components = match &mut self.periodic {
+            None => self.mm.energy_forces(topology, positions, forces).into(),
+            Some(Periodic { neighbor_list, pme }) => {
+                let dims = box_dims
+                    .as_ref()
+                    .expect("periodic system needs box dimensions");
+                let bonded = bonded_energy(topology, positions, Some(forces));
+                let (vdw_14, elec_14) =
+                    pairs_14(topology, &self.mm, positions, Some(dims), Some(forces));
+                neighbor_list.update_if_needed(positions, dims);
+                let (vdw, elec_direct) = compute_direct_space_forces(
                     topology,
+                    &self.mm,
                     positions,
                     forces,
-                    &self.neighbor_list,
-                    &self.nb_params,
+                    neighbor_list,
                     dims,
-                    ewald_alpha,
+                    pme.alpha(),
                 );
-                components.vdw = vdw;
-                components.elec_direct = elec_direct;
-                components.vdw_14 = vdw_14;
-                components.elec_14 = elec_14;
-
-                // PME reciprocal-space.
-                if let Some(ref mut pme) = self.pme {
-                    components.elec_recip = pme.compute_reciprocal_forces(
-                        positions,
-                        &self.nb_params.charges,
-                        dims,
-                        forces,
-                    );
+                let elec_recip = pme.compute_reciprocal_forces(
+                    positions,
+                    self.mm.scaled_charges(),
+                    dims,
+                    forces,
+                );
+                EnergyComponents {
+                    vdw,
+                    elec_direct,
+                    elec_recip,
+                    vdw_14,
+                    elec_14,
+                    ..bonded.into()
                 }
             }
-        } else {
-            // Vacuum: compute all N*(N-1)/2 pairs with plain Coulomb
-            // (ewald_alpha = 0 gives erfc(0) = 1, i.e. full Coulomb).
-            // We still need a neighbor list with a very large cutoff, or
-            // we build one encompassing all pairs.  For simplicity, we build
-            // a neighbor list with a cutoff large enough to include all pairs
-            // for small systems, or we just reuse the existing one.
+        };
 
-            // For vacuum, build an all-pairs neighbor list by using a huge
-            // cutoff.  This is appropriate for gas-phase minimizations which
-            // typically have few atoms.
-            if self.neighbor_list.pairs.is_empty() && positions.len() > 1 {
-                // Estimate max distance and build list.
-                let mut max_dist2 = 0.0_f64;
-                for i in 0..positions.len() {
-                    for j in (i + 1)..positions.len() {
-                        let dx = positions[i][0] - positions[j][0];
-                        let dy = positions[i][1] - positions[j][1];
-                        let dz = positions[i][2] - positions[j][2];
-                        max_dist2 = max_dist2.max(dx * dx + dy * dy + dz * dz);
-                    }
-                }
-                let big_cutoff = max_dist2.sqrt() + 10.0;
-                self.neighbor_list = NeighborList::new(big_cutoff, 0.0);
-                // Use a large dummy box for the cell-list algorithm.
-                let big_box = [big_cutoff * 3.0; 3];
-                self.neighbor_list.build(positions, &big_box);
-            }
-
-            // Use a large dummy box for minimum-image (no wrapping effect).
-            let dummy_box = [1.0e10, 1.0e10, 1.0e10];
-            let (vdw, elec_direct, vdw_14, elec_14) = compute_nonbonded_forces(
-                topology,
-                positions,
-                forces,
-                &self.neighbor_list,
-                &self.nb_params,
-                &dummy_box,
-                0.0, // no Ewald splitting in vacuum
-            );
-            components.vdw = vdw;
-            components.elec_direct = elec_direct;
-            components.vdw_14 = vdw_14;
-            components.elec_14 = elec_14;
-            // No reciprocal space in vacuum.
-        }
-
-        // 5. Positional restraints.
         if let Some(ref restraints) = self.restraints {
             components.restraint = restraints.compute_forces(positions, forces);
         }
@@ -289,6 +239,100 @@ impl ForceContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rst_core::topology::{
+        Atom, Bond, BondType, Dihedral, DihedralType, LjTable, TopologyBuilder,
+    };
+
+    /// Two charged 4-atom chains, each with a bond chain and a torsion that
+    /// carries a 1-4 pair, the second straddling the periodic boundary.
+    fn periodic_system() -> (Topology, Vec<[f64; 3]>, [f64; 3]) {
+        let mut t = TopologyBuilder::new("periodic test");
+        t.set_lj_table(LjTable::new(1, vec![0], vec![1.0e5], vec![1.0e2]));
+        t.add_residue("RES");
+        for (n, charge) in [0.4, -0.3, 0.2, -0.5, 0.3, -0.2, 0.35, -0.25]
+            .into_iter()
+            .enumerate()
+        {
+            t.add_atom(Atom {
+                name: format!("A{n}"),
+                amber_type: "CT".into(),
+                lj_type: 0,
+                charge,
+                atomic_number: 6,
+                mass: 12.0,
+                radius: 1.7,
+                screen: 0.72,
+            });
+        }
+        let bt = t.add_bond_type(BondType { k: 300.0, r0: 1.5 });
+        let dt = t.add_dihedral_type(DihedralType {
+            k: 1.4,
+            periodicity: 3.0,
+            phase: 0.3,
+            scee: 1.2,
+            scnb: 2.0,
+        });
+        for off in [0, 4] {
+            for i in off..off + 3 {
+                t.add_bond(Bond {
+                    i,
+                    j: i + 1,
+                    ty: bt,
+                });
+            }
+            t.add_dihedral(Dihedral {
+                i: off,
+                j: off + 1,
+                k: off + 2,
+                l: off + 3,
+                ty: dt,
+                improper: false,
+                calc_14: true,
+            });
+        }
+        let coords = vec![
+            [3.0, 10.0, 10.0],
+            [4.4, 10.3, 9.9],
+            [5.0, 11.6, 10.2],
+            [6.5, 11.7, 10.9],
+            [23.1, 14.0, 12.0],
+            [24.5, 14.2, 12.6],
+            [0.6, 15.4, 12.3],
+            [2.0, 15.6, 13.1],
+        ];
+        (t.build().unwrap(), coords, [25.0; 3])
+    }
+
+    #[test]
+    fn periodic_forces_are_minus_gradient_of_total_energy() {
+        let (top, coords, dims) = periodic_system();
+        let box_dims = Some(dims);
+        let mut ctx = ForceContext::new(&top, &coords, box_dims, 9.0, None);
+        let mut forces = vec![[0.0; 3]; coords.len()];
+        let e = ctx.compute_forces(&top, &coords, &box_dims, &mut forces);
+        assert!(e.elec_recip != 0.0 && e.elec_14 != 0.0 && e.vdw != 0.0);
+
+        let h = 1e-5;
+        let mut scratch = vec![[0.0; 3]; coords.len()];
+        for atom in 0..coords.len() {
+            for dim in 0..3 {
+                let mut energy = |shift: f64| {
+                    let mut x = coords.clone();
+                    x[atom][dim] += shift;
+                    ctx.compute_forces(&top, &x, &box_dims, &mut scratch)
+                        .total()
+                };
+                let numeric = -(energy(h) - energy(-h)) / (2.0 * h);
+                // PME interpolation and erfc_approx make the forces
+                // consistent with the energy only to ~1e-3 kcal/(mol·Å).
+                assert!(
+                    (numeric - forces[atom][dim]).abs() < 1e-2 * numeric.abs().max(1.0),
+                    "atom {atom} dim {dim}: analytic {}, numeric {numeric}",
+                    forces[atom][dim]
+                );
+            }
+        }
+    }
 
     const TOL: f64 = 1e-8;
 

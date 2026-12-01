@@ -65,11 +65,11 @@ wheels = [
 
 [[package]]
 name = "rust-simulation-tools"
-version = "0.2.2"
+version = "0.2.5"
 source = { editable = "." }
 dependencies = [
     { name = "numpy" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "numpy", specifier = ">=1.26" }]
+requires-dist = [{ name = "numpy", specifier = ">=2.0" }]

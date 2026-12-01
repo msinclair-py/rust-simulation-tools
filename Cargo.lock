@@ -703,6 +703,7 @@ dependencies = [
  "rst-core",
  "rst-ipsae",
  "rst-minimize",
+ "rst-mm",
  "rst-mmpbsa",
  "rst-tleap",
  "rustc-hash 2.1.1",
@@ -733,9 +734,18 @@ dependencies = [
  "log",
  "rayon",
  "rst-core",
+ "rst-mm",
  "rustfft",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "rst-mm"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "rst-core",
 ]
 
 [[package]]
@@ -746,6 +756,7 @@ dependencies = [
  "log",
  "rayon",
  "rst-core",
+ "rst-mm",
  "thiserror",
 ]
 
