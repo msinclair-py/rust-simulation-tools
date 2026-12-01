@@ -6,9 +6,15 @@
 //! 2. Compute the solute bounding box.
 //! 3. Determine target box dimensions: `bbox_size + 2 * buffer`.
 //! 4. Tile pre-equilibrated water box replicas to fill the volume.
-//! 5. Remove water molecules that clash with the solute (cell-list accelerated).
+//! 5. Remove water molecules that clash with the solute (cell-list
+//!    accelerated): as in tleap, a water is rejected when any of its atoms is
+//!    closer to a solute atom than `closeness` times the sum of their van der
+//!    Waals radii.
 //! 6. Remove water molecules whose oxygen falls outside the target box.
-//! 7. Add surviving waters as WAT residues and set periodic box dimensions.
+//! 7. Remove water molecules that clash with a periodic image of another
+//!    (the box is not a whole number of template periods, so the cut faces
+//!    do not match up across the boundary).
+//! 8. Add surviving waters as WAT residues and set periodic box dimensions.
 
 use std::collections::HashMap;
 
@@ -24,7 +30,8 @@ use crate::system::{Atom, System};
 pub struct SolvateConfig {
     /// Buffer distance in Angstroms on each side of the solute.
     pub buffer: f64,
-    /// Minimum distance between solute and solvent atoms (Angstroms).
+    /// Scale factor on the sum of solute and solvent van der Waals radii
+    /// below which a water is rejected (tleap's `closeness`, default 1.0).
     pub closeness: f64,
 }
 
@@ -35,6 +42,67 @@ impl Default for SolvateConfig {
             closeness: 1.0,
         }
     }
+}
+
+/// Closest allowed oxygen-oxygen distance between a water and a periodic
+/// image of another (Å). Liquid water's first O-O peak is about 2.8 Å.
+const MIN_PERIODIC_OO: f64 = 2.5;
+
+/// Drop waters whose oxygen is within `min_oo` of the periodic image of an
+/// oxygen already kept. Only contacts across a box face count: waters inside
+/// the box come from a pre-equilibrated template and never clash.
+/// `box_dims` is centred at the origin.
+fn drop_periodic_clashes(
+    waters: Vec<[[f64; 3]; 4]>,
+    box_dims: [f64; 3],
+    min_oo: f64,
+) -> Vec<[[f64; 3]; 4]> {
+    let n_cells = box_dims.map(|b| ((b / min_oo).floor() as i64).max(1));
+    let cell_of = |o: &[f64; 3]| -> [i64; 3] {
+        let mut c = [0i64; 3];
+        for d in 0..3 {
+            let frac = (o[d] + box_dims[d] / 2.0) / box_dims[d];
+            c[d] = ((frac * n_cells[d] as f64).floor() as i64).rem_euclid(n_cells[d]);
+        }
+        c
+    };
+    let mut cells: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+    let mut kept: Vec<[[f64; 3]; 4]> = Vec::with_capacity(waters.len());
+    for water in waters {
+        let o = water[0];
+        let c = cell_of(&o);
+        let mut neighbours = std::collections::HashSet::new();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let d = [dx, dy, dz];
+                    neighbours.insert([0, 1, 2].map(|k| (c[k] + d[k]).rem_euclid(n_cells[k])));
+                }
+            }
+        }
+        let clashes = neighbours
+            .iter()
+            .filter_map(|k| cells.get(k))
+            .flatten()
+            .any(|&j| {
+                let other = kept[j][0];
+                let mut wrapped = false;
+                let mut r2 = 0.0;
+                for d in 0..3 {
+                    let delta = o[d] - other[d];
+                    let shift = (delta / box_dims[d]).round();
+                    wrapped |= shift != 0.0;
+                    let m = delta - shift * box_dims[d];
+                    r2 += m * m;
+                }
+                wrapped && r2 < min_oo * min_oo
+            });
+        if !clashes {
+            cells.entry(c).or_default().push(kept.len());
+            kept.push(water);
+        }
+    }
+    kept
 }
 
 // ---------------------------------------------------------------------------
@@ -59,9 +127,9 @@ const WATER_MASSES: [f64; 4] = [16.0, 1.008, 1.008, 0.0];
 /// OPC water atomic numbers.
 const WATER_ATOMIC_NUMBERS: [i32; 4] = [8, 1, 1, 0];
 
-/// Internal bonds within a single water molecule (0-based relative indices).
-/// O-H1, O-H2, O-EPW.
-const WATER_BONDS: [(usize, usize); 3] = [(0, 1), (0, 2), (0, 3)];
+/// OPC water bonds, as in the OPC template: O-H1, O-H2, O-EPW and the
+/// H1-H2 bond that SHAKE/SETTLE use to keep the rigid water rigid.
+const WATER_BONDS: [(usize, usize); 4] = [(0, 1), (0, 2), (0, 3), (1, 2)];
 
 // ---------------------------------------------------------------------------
 // Cell list for spatial hashing
@@ -102,19 +170,20 @@ impl CellList {
         self.cells.entry(key).or_default().push(idx);
     }
 
-    /// Check whether any point in `query_positions` is within `cutoff` of any
-    /// indexed atom whose position is looked up in `all_positions`.
+    /// Whether any query atom is closer to an indexed atom than `closeness`
+    /// times the sum of their radii. The cell size must be at least the
+    /// largest such cutoff.
     ///
     /// Returns `true` at the first collision found (short-circuits).
-    fn any_within_cutoff(
+    fn any_overlap(
         &self,
         query_positions: &[[f64; 3]],
+        query_radii: &[f64],
         all_positions: &[[f64; 3]],
-        cutoff: f64,
+        all_radii: &[f64],
+        closeness: f64,
     ) -> bool {
-        let cutoff_sq = cutoff * cutoff;
-
-        for qpos in query_positions {
+        for (qpos, &qr) in query_positions.iter().zip(query_radii) {
             let (cx, cy, cz) = self.cell_key(qpos);
 
             // Check the 3x3x3 neighborhood (27 cells).
@@ -129,7 +198,8 @@ impl CellList {
                                 let dy = qpos[1] - sp[1];
                                 let dz = qpos[2] - sp[2];
                                 let dist_sq = dx * dx + dy * dy + dz * dz;
-                                if dist_sq < cutoff_sq {
+                                let cutoff = closeness * (qr + all_radii[idx]);
+                                if dist_sq < cutoff * cutoff {
                                     return true;
                                 }
                             }
@@ -215,6 +285,7 @@ pub fn solvate_box(
     system: &mut System,
     water_template: &ResidueTemplate,
     config: &SolvateConfig,
+    vdw_radius: &dyn Fn(&str) -> Option<f64>,
 ) -> Result<(), String> {
     // -----------------------------------------------------------------------
     // Validate inputs
@@ -280,11 +351,24 @@ pub fn solvate_box(
     // -----------------------------------------------------------------------
     // Step 6: Build cell list for the solute
     // -----------------------------------------------------------------------
-    let cell_size = if config.closeness > 0.0 {
-        config.closeness
-    } else {
-        1.0
+    let radius_of = |atom_type: &str| {
+        vdw_radius(atom_type).ok_or_else(|| {
+            format!("No van der Waals radius for atom type '{atom_type}' (needed to solvate)")
+        })
     };
+    let solute_radii = system
+        .atoms
+        .iter()
+        .map(|a| radius_of(&a.atom_type))
+        .collect::<Result<Vec<f64>, String>>()?;
+    let mut water_radii = [0.0; 4];
+    for (r, t) in water_radii.iter_mut().zip(WATER_TYPES) {
+        *r = radius_of(t)?;
+    }
+    let max_cutoff = config.closeness
+        * (solute_radii.iter().copied().fold(0.0, f64::max)
+            + water_radii.iter().copied().fold(0.0, f64::max));
+    let cell_size = max_cutoff.max(1.0);
 
     // Collect solute positions into a contiguous array for cache efficiency.
     let solute_positions: Vec<[f64; 3]> = system.atoms.iter().map(|a| a.position).collect();
@@ -341,8 +425,13 @@ pub fn solvate_box(
                     }
 
                     // --- Collision check: any water atom within closeness of solute ---
-                    if cell_list.any_within_cutoff(&positions, &solute_positions, config.closeness)
-                    {
+                    if cell_list.any_overlap(
+                        &positions,
+                        &water_radii,
+                        &solute_positions,
+                        &solute_radii,
+                        config.closeness,
+                    ) {
                         continue;
                     }
 
@@ -351,6 +440,9 @@ pub fn solvate_box(
             }
         }
     }
+
+    let mut surviving_waters =
+        drop_periodic_clashes(surviving_waters, [box_x, box_y, box_z], MIN_PERIODIC_OO);
 
     // -----------------------------------------------------------------------
     // Step 8: Sort surviving waters for cache-friendly insertion

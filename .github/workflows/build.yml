@@ -78,6 +78,44 @@ jobs:
       - name: Run Rust tests
         run: cargo test --workspace --exclude rst-bindings
 
+  ambertools-oracle:
+    name: AmberTools oracle (sander energies)
+    runs-on: ubuntu-latest
+    # AmberTools judges our prmtop output: see docs/adr/0003.
+    defaults:
+      run:
+        shell: bash -el {0}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install AmberTools
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: ambertools
+          create-args: ambertools=26.0
+          condarc: |
+            channels:
+              - conda-forge
+          cache-environment: true
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-oracle-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Compare our prmtops with tleap's under sander
+        env:
+          RST_REQUIRE_AMBERTOOLS: "1"
+        run: cargo test -p rst-tleap --test ambertools_oracle -- --nocapture
+
   lint:
     name: Lint and format checks
     runs-on: ubuntu-latest
@@ -173,7 +211,7 @@ jobs:
     name: Release to PyPI
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, rust-tests, build-wheels, build-sdist]
+    needs: [test, rust-tests, ambertools-oracle, build-wheels, build-sdist]
     permissions:
       id-token: write
 

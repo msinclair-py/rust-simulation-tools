@@ -223,7 +223,8 @@ impl SystemBuilder {
     /// # Arguments
     /// * `system` - System to solvate (modified in place).
     /// * `buffer` - Buffer distance in Angstroms on each side of the solute.
-    /// * `closeness` - Minimum distance between solute and solvent atoms (Angstroms).
+    /// * `closeness` - Scale factor on the sum of solute and solvent van der
+    ///   Waals radii below which a water is rejected (tleap's default is 1.0).
     pub fn solvate_box(
         &self,
         system: &mut System,
@@ -238,7 +239,10 @@ impl SystemBuilder {
             .ok_or("No water box template found. Did you call load_water_opc()?")?;
 
         let config = SolvateConfig { buffer, closeness };
-        solvate_box(system, water_template, &config)
+        let params = &self.ff.params;
+        solvate_box(system, water_template, &config, &|t| {
+            params.lj(t).map(|lj| lj.radius)
+        })
     }
 
     /// Add ions to a solvated system by replacing water molecules.
@@ -467,6 +471,12 @@ impl SystemBuilder {
                     );
                 }
             }
+        }
+
+        // A CRYST1 record makes the system periodic.
+        if let Some(cell) = &pdb.unit_cell {
+            system.box_dimensions = Some([cell.a, cell.b, cell.c]);
+            system.box_angles = Some([cell.alpha, cell.beta, cell.gamma]);
         }
 
         Ok(system)

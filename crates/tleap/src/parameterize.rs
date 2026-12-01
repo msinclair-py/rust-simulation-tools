@@ -29,8 +29,11 @@ const DEFAULT_SCEE: f64 = 1.2;
 /// Default 1-4 van der Waals scaling factor for ff19SB.
 const DEFAULT_SCNB: f64 = 2.0;
 
-/// Residue names recognized as solvent (water models).
-const SOLVENT_RESIDUES: &[&str] = &["WAT", "HOH", "TIP", "TP3", "TP4", "TP5", "OPC", "SPC"];
+/// Whether an atom belongs to a (rigid) water residue. Angles and torsions
+/// never leave a water molecule, so checking one atom is enough.
+fn in_rigid_water(system: &System, atom: usize) -> bool {
+    system.residues[system.atoms[atom].residue_idx].is_water()
+}
 
 /// Residue names recognized as monatomic ions.
 const ION_RESIDUES: &[&str] = &[
@@ -119,11 +122,15 @@ pub fn generate_prmtop_data(
     // Step 1: Build adjacency list from bonds.
     let adj = build_adjacency_list(n_atoms, &system.bonds);
 
-    // Step 2: Enumerate angles.
-    let angles = enumerate_angles(n_atoms, &adj);
+    // Step 2: Enumerate angles. Water is rigid (tleap's default, with
+    // FlexibleWater off): its geometry is held by bonds alone, including the
+    // H-H bond SETTLE uses, so it gets no angle or torsion terms.
+    let mut angles = enumerate_angles(n_atoms, &adj);
+    angles.retain(|&(i, _, _)| !in_rigid_water(system, i));
 
     // Step 3: Enumerate proper dihedrals.
-    let dihedrals = enumerate_dihedrals(n_atoms, &adj);
+    let mut dihedrals = enumerate_dihedrals(n_atoms, &adj);
+    dihedrals.retain(|&(i, _, _, _)| !in_rigid_water(system, i));
 
     // Step 4: Enumerate improper dihedrals.
     let impropers = enumerate_impropers(system, &adj, ff_params);
@@ -1094,7 +1101,7 @@ fn find_last_solute_residue(system: &System) -> usize {
     let mut last_solute: usize = 0; // default: no solute residues
 
     for (idx, res) in system.residues.iter().enumerate() {
-        if !is_solvent_or_ion(&res.name) {
+        if !is_solvent_or_ion(res) {
             last_solute = idx + 1; // 1-based
         }
     }
@@ -1114,7 +1121,7 @@ fn find_first_solvent_molecule(system: &System, molecules: &[crate::system::Mole
         .residues
         .iter()
         .enumerate()
-        .filter(|(_, r)| is_solvent_or_ion(&r.name))
+        .filter(|(_, r)| is_solvent_or_ion(r))
         .map(|(idx, _)| idx)
         .collect();
 
@@ -1137,8 +1144,8 @@ fn find_first_solvent_molecule(system: &System, molecules: &[crate::system::Mole
 }
 
 /// Check whether a residue name corresponds to solvent or an ion.
-fn is_solvent_or_ion(name: &str) -> bool {
-    SOLVENT_RESIDUES.contains(&name) || ION_RESIDUES.contains(&name)
+fn is_solvent_or_ion(res: &crate::system::Residue) -> bool {
+    res.is_water() || ION_RESIDUES.contains(&res.name.as_str())
 }
 
 // ===========================================================================
