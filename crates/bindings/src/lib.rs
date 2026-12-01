@@ -3167,6 +3167,9 @@ fn parameterize_ligand_py(
     let result = rst_antechamber::parameterize_file(std::path::Path::new(input_path), &config)
         .map_err(|e| match e {
             rst_antechamber::LigandFileError::Read(msg) => PyIOError::new_err(msg),
+            rst_antechamber::LigandFileError::UnsupportedFormat(ext) => PyValueError::new_err(
+                format!("Unsupported input format '{ext}'. Use .sdf, .mol, or .mol2"),
+            ),
             other => PyValueError::new_err(other.to_string()),
         })?;
 
