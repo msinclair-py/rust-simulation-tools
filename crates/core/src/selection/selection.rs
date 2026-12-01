@@ -1,6 +1,6 @@
 //! Object-oriented Selection API providing MDAnalysis-style access to atom properties.
 
-use crate::amber::prmtop::AmberTopology;
+use crate::topology::Topology;
 use std::collections::HashSet;
 
 /// A selection of atoms with direct access to their properties.
@@ -47,12 +47,12 @@ impl Selection {
     /// Create a new Selection from atom indices and a topology.
     ///
     /// # Arguments
-    /// * `topology` - The AmberTopology containing atom properties
+    /// * `topology` - The Topology containing atom properties
     /// * `indices` - Atom indices to include in the selection (0-based)
     ///
     /// # Returns
     /// A Selection containing copies of the relevant atom properties
-    pub fn from_indices(topology: &AmberTopology, indices: Vec<usize>) -> Self {
+    pub fn from_indices(topology: &Topology, indices: Vec<usize>) -> Self {
         let n_atoms = indices.len();
 
         // Pre-compute residue indices for the entire topology
@@ -71,18 +71,18 @@ impl Selection {
         let mut unique_residue_data = Vec::new();
 
         for &idx in &indices {
-            atom_names.push(topology.atom_names[idx].clone());
+            atom_names.push(topology.atom_names()[idx].clone());
 
             let res_idx = atom_residue_indices[idx];
             residue_indices.push(res_idx);
-            residue_names.push(topology.residue_labels[res_idx].clone());
+            residue_names.push(topology.residue_labels()[res_idx].clone());
 
-            masses.push(topology.masses[idx]);
-            charges.push(topology.charges[idx]);
-            radii.push(topology.radii[idx]);
+            masses.push(topology.masses()[idx]);
+            charges.push(topology.charges()[idx]);
+            radii.push(topology.radii()[idx]);
 
             if seen_residues.insert(res_idx) {
-                unique_residue_data.push((res_idx, topology.residue_labels[res_idx].clone()));
+                unique_residue_data.push((res_idx, topology.residue_labels()[res_idx].clone()));
             }
         }
 
@@ -108,14 +108,14 @@ impl Selection {
     /// Create a new Selection from atom indices, topology, and coordinates.
     ///
     /// # Arguments
-    /// * `topology` - The AmberTopology containing atom properties
+    /// * `topology` - The Topology containing atom properties
     /// * `indices` - Atom indices to include in the selection (0-based)
     /// * `coordinates` - Full coordinate array for all atoms in the topology
     ///
     /// # Returns
     /// A Selection containing copies of the relevant atom properties and positions
     pub fn from_indices_with_coordinates(
-        topology: &AmberTopology,
+        topology: &Topology,
         indices: Vec<usize>,
         coordinates: &[[f64; 3]],
     ) -> Self {
@@ -377,55 +377,9 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
-    fn make_test_topology() -> AmberTopology {
-        // Mini topology: 6 atoms, 2 residues (ALA with 3 atoms, WAT with 3 atoms)
-        AmberTopology {
-            n_atoms: 6,
-            n_residues: 2,
-            n_types: 2,
-            atom_names: vec![
-                "N".to_string(),
-                "CA".to_string(),
-                "C".to_string(),
-                "O".to_string(),
-                "H1".to_string(),
-                "H2".to_string(),
-            ],
-            atom_type_indices: vec![0, 1, 0, 1, 0, 0],
-            charges: vec![0.1, -0.2, 0.3, -0.4, 0.5, 0.5],
-            charges_amber: vec![1.82, -3.64, 5.47, -7.29, 9.11, 9.11],
-            residue_labels: vec!["ALA".to_string(), "WAT".to_string()],
-            residue_pointers: vec![0, 3],
-            lj_sigma: Arc::new(vec![0.3, 0.25]),
-            lj_epsilon: Arc::new(vec![0.5, 0.3]),
-            atom_sigmas: vec![0.3, 0.25, 0.3, 0.25, 0.3, 0.3],
-            atom_epsilons: vec![0.5, 0.3, 0.5, 0.3, 0.5, 0.5],
-            bonds: vec![],
-            bond_types: vec![],
-            masses: vec![14.0, 12.0, 12.0, 16.0, 1.008, 1.008],
-            radii: vec![1.5, 1.7, 1.7, 1.5, 1.2, 1.2],
-            screen: vec![0.0; 6],
-            bond_force_constants: Arc::new(vec![]),
-            bond_equil_values: Arc::new(vec![]),
-            angle_force_constants: Arc::new(vec![]),
-            angle_equil_values: Arc::new(vec![]),
-            dihedral_force_constants: Arc::new(vec![]),
-            dihedral_periodicities: Arc::new(vec![]),
-            dihedral_phases: Arc::new(vec![]),
-            angles: vec![],
-            dihedrals: vec![],
-            num_excluded_atoms: vec![0; 6],
-            excluded_atoms_list: vec![],
-            scee_scale_factor: 1.2,
-            scnb_scale_factor: 2.0,
-            lj_acoef: Arc::new(vec![]),
-            lj_bcoef: Arc::new(vec![]),
-            nb_parm_index: Arc::new(vec![]),
-            cmap_grids: Default::default(),
-            cmaps: Vec::new(),
-        }
+    fn make_test_topology() -> Topology {
+        crate::selection::test_topology()
     }
 
     #[test]

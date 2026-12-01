@@ -12,16 +12,16 @@
 //! * LJ parameters use the A/B coefficient form:
 //!   `E_lj = A_ij / r^12 - B_ij / r^6`
 //!
-//! * Charges are stored in AMBER internal units (`q_e * 18.2223`).
-//!   The Coulomb energy in kcal/mol is simply
-//!   `E_elec = q_i_amber * q_j_amber / r`
-//!   because `18.2223^2 = 332.0637` (the Coulomb constant in AMBER units).
+//! * [`NonbondedParams::charges`] are the topology's charges scaled by
+//!   `sqrt(COULOMB_KCAL_ANGSTROM)`, so the Coulomb energy in kcal/mol is
+//!   simply `E_elec = q_i * q_j / r`.
 //!
-//! * 1-4 interactions are scaled by `1/SCEE` (electrostatics) and
-//!   `1/SCNB` (LJ), with defaults 1.2 and 2.0 respectively.
+//! * Each 1-4 pair is scaled by its own `1/SCEE` (electrostatics) and
+//!   `1/SCNB` (LJ), taken from the dihedral term that carries it.
 
 use crate::neighbor_list::NeighborList;
-use rst_core::amber::prmtop::AmberTopology;
+use rst_core::topology::{Pair14, Topology};
+use rst_core::units::COULOMB_KCAL_ANGSTROM;
 
 // ---------------------------------------------------------------------------
 // PairBitmap -- identical to the one in mmpbsa/mm_energy.rs
@@ -72,95 +72,29 @@ impl PairBitmap {
 // ---------------------------------------------------------------------------
 
 /// Precomputed non-bonded parameters for fast lookup during force evaluation.
-///
-/// Encapsulates the exclusion list (1-2 and 1-3 pairs), the 1-4 pair bitmap,
-/// and the scaling factors read from the topology.
 pub struct NonbondedParams {
-    /// Exclusion bitmap (1-2 and 1-3 pairs, from topology).
+    /// Excluded pairs: everything within three bonds, so 1-4 pairs too.
     pub excluded: PairBitmap,
-    /// 1-4 pair bitmap (from dihedral topology).
-    pub pairs_14: PairBitmap,
-    /// SCEE scale factor for 1-4 electrostatic interactions.
-    pub scee_14: f64,
-    /// SCNB scale factor for 1-4 LJ interactions.
-    pub scnb_14: f64,
+    /// Scaled 1-4 pairs, each with its own SCEE/SCNB.
+    pub pairs_14: Vec<Pair14>,
+    /// Charges scaled so that `q_i * q_j / r` is in kcal/mol.
+    pub charges: Vec<f64>,
 }
 
 impl NonbondedParams {
-    /// Build non-bonded parameters from an AMBER topology.
-    ///
-    /// Extracts the exclusion list, identifies 1-4 pairs from the dihedral
-    /// table, and reads SCEE / SCNB scaling factors.
-    pub fn from_topology(topology: &AmberTopology) -> Self {
-        let excluded = build_exclusion_bitmap(topology);
-        let pairs_14 = build_14_bitmap(topology);
+    /// Build non-bonded parameters from a topology.
+    pub fn from_topology(topology: &Topology) -> Self {
+        let mut excluded = PairBitmap::new(topology.n_atoms().max(2));
+        for (i, j) in topology.excluded_pairs() {
+            excluded.set(i, j);
+        }
+        let scale = COULOMB_KCAL_ANGSTROM.sqrt();
         Self {
             excluded,
-            pairs_14,
-            scee_14: topology.scee_scale_factor,
-            scnb_14: topology.scnb_scale_factor,
+            pairs_14: topology.pairs_14().to_vec(),
+            charges: topology.charges().iter().map(|q| q * scale).collect(),
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Exclusion / 1-4 bitmap builders
-// ---------------------------------------------------------------------------
-
-/// Build exclusion bitmap from AMBER topology exclusion lists.
-fn build_exclusion_bitmap(topology: &AmberTopology) -> PairBitmap {
-    let mut bitmap = PairBitmap::new(topology.n_atoms.max(2));
-    let mut offset = 0usize;
-    for i in 0..topology.n_atoms {
-        let count = if i < topology.num_excluded_atoms.len() {
-            topology.num_excluded_atoms[i]
-        } else {
-            0
-        };
-        for k in 0..count {
-            if offset + k < topology.excluded_atoms_list.len() {
-                let j = topology.excluded_atoms_list[offset + k];
-                // AMBER uses usize::MAX (converted from 0) as placeholder
-                if j < topology.n_atoms {
-                    let (lo, hi) = if i < j { (i, j) } else { (j, i) };
-                    bitmap.set(lo, hi);
-                }
-            }
-        }
-        offset += count;
-    }
-    bitmap
-}
-
-/// Build 1-4 pair bitmap from AMBER dihedral table.
-///
-/// Only dihedrals without the `ignore_14` flag contribute pairs.
-fn build_14_bitmap(topology: &AmberTopology) -> PairBitmap {
-    let mut bitmap = PairBitmap::new(topology.n_atoms.max(2));
-    for &(i, _j, _k, l, _type_idx, ignore_14) in &topology.dihedrals {
-        if !ignore_14 {
-            let (lo, hi) = if i < l { (i, l) } else { (l, i) };
-            bitmap.set(lo, hi);
-        }
-    }
-    bitmap
-}
-
-// ---------------------------------------------------------------------------
-// LJ parameter lookup
-// ---------------------------------------------------------------------------
-
-/// Look up LJ A and B coefficients for atom pair (i, j).
-#[inline]
-fn lj_ab(topology: &AmberTopology, i: usize, j: usize) -> (f64, f64) {
-    let ti = topology.atom_type_indices[i];
-    let tj = topology.atom_type_indices[j];
-    let idx = topology.nb_parm_index[topology.n_types * ti + tj];
-    if idx < 1 {
-        return (0.0, 0.0);
-    }
-    let idx = (idx - 1) as usize;
-    (topology.lj_acoef[idx], topology.lj_bcoef[idx])
 }
 
 // ---------------------------------------------------------------------------
@@ -229,7 +163,7 @@ fn erfc_approx(x: f64) -> f64 {
 /// * `box_dims`      - Orthorhombic box dimensions in Angstroms.
 /// * `ewald_alpha`   - Ewald splitting parameter (1/Angstrom).
 pub fn compute_nonbonded_forces(
-    topology: &AmberTopology,
+    topology: &Topology,
     positions: &[[f64; 3]],
     forces: &mut [[f64; 3]],
     neighbor_list: &NeighborList,
@@ -255,45 +189,8 @@ pub fn compute_nonbonded_forces(
     for &(i, j) in &neighbor_list.pairs {
         let (dx, dy, dz, r2) = min_image_dr(&positions[i], &positions[j], box_dims);
 
-        // Skip excluded pairs (1-2 and 1-3 bonds).
+        // Excluded pairs (1-2, 1-3, 1-4); 1-4 pairs are handled below.
         if nb_params.excluded.contains(i, j) {
-            // But check if this is also a 1-4 pair.  In AMBER, 1-4 pairs
-            // appear in the exclusion list as well, so we need to handle
-            // them here.
-            if nb_params.pairs_14.contains(i, j) && r2 < cutoff_sq && r2 > 1.0e-10 {
-                let r = r2.sqrt();
-                let inv_r = 1.0 / r;
-                let r6 = r2 * r2 * r2;
-                let r12 = r6 * r6;
-                let inv_r6 = 1.0 / r6;
-                let inv_r12 = 1.0 / r12;
-
-                // Scaled LJ 1-4
-                let (a, b) = lj_ab(topology, i, j);
-                let e_lj = (a * inv_r12 - b * inv_r6) / nb_params.scnb_14;
-                vdw_14_energy += e_lj;
-
-                // Force magnitude from LJ: F/r = (12*A/r^14 - 6*B/r^8) / scnb
-                let f_lj =
-                    (12.0 * a * inv_r12 - 6.0 * b * inv_r6) * inv_r * inv_r / nb_params.scnb_14;
-
-                // Scaled Coulomb 1-4 (full Coulomb, no Ewald splitting for 1-4).
-                let qi = topology.charges_amber[i];
-                let qj = topology.charges_amber[j];
-                let e_elec = qi * qj * inv_r / nb_params.scee_14;
-                elec_14_energy += e_elec;
-
-                // Force magnitude from Coulomb: F/r = q_i*q_j / (r^3 * scee)
-                let f_elec = qi * qj * inv_r * inv_r * inv_r / nb_params.scee_14;
-
-                let f_total = f_lj + f_elec;
-                forces[i][0] += f_total * dx;
-                forces[i][1] += f_total * dy;
-                forces[i][2] += f_total * dz;
-                forces[j][0] -= f_total * dx;
-                forces[j][1] -= f_total * dy;
-                forces[j][2] -= f_total * dz;
-            }
             continue;
         }
 
@@ -310,7 +207,7 @@ pub fn compute_nonbonded_forces(
         let inv_r12 = 1.0 / r12;
 
         // ----- LJ -----
-        let (a, b) = lj_ab(topology, i, j);
+        let (a, b) = topology.lj_ab(i, j);
         let e_lj = a * inv_r12 - b * inv_r6;
         vdw_energy += e_lj;
 
@@ -320,8 +217,8 @@ pub fn compute_nonbonded_forces(
         let f_lj_over_r = (12.0 * a * inv_r12 - 6.0 * b * inv_r6) * inv_r * inv_r;
 
         // ----- Direct-space Ewald electrostatics -----
-        let qi = topology.charges_amber[i];
-        let qj = topology.charges_amber[j];
+        let qi = nb_params.charges[i];
+        let qj = nb_params.charges[j];
         let alpha_r = ewald_alpha * r;
         let erfc_val = erfc_approx(alpha_r);
         let exp_val = (-alpha_sq * r2).exp();
@@ -348,30 +245,12 @@ pub fn compute_nonbonded_forces(
     }
 
     // ------------------------------------------------------------------
-    // Handle 1-4 pairs that were NOT in the neighbor list (because the
-    // atoms were beyond cutoff + skin).  This is rare but necessary for
-    // correctness -- 1-4 interactions are evaluated regardless of cutoff.
+    // Scaled 1-4 pairs: full Coulomb (no Ewald splitting) and LJ, each
+    // divided by the pair's own SCEE / SCNB, regardless of cutoff.
     // ------------------------------------------------------------------
-    for &(i, _j, _k, l, _type_idx, ignore_14) in &topology.dihedrals {
-        if ignore_14 {
-            continue;
-        }
-        let (lo, hi) = if i < l { (i, l) } else { (l, i) };
-
-        // If this pair was already handled in the neighbor-list loop
-        // above (i.e. it appeared in the exclusion bitmap AND was in
-        // the neighbor list AND within cutoff), skip it.
-        // We detect "already handled" by checking whether the pair was
-        // in the neighbor list; if not, we evaluate it here.
-        // A simple approach: check if the pair's minimum-image distance
-        // is beyond the list radius.  If it is within, the neighbor list
-        // should contain it and we handled it above.
+    for p in &nb_params.pairs_14 {
+        let (lo, hi) = (p.i, p.j);
         let (dx, dy, dz, r2) = min_image_dr(&positions[lo], &positions[hi], box_dims);
-        let r_list = neighbor_list.cutoff + neighbor_list.skin;
-        if r2 <= r_list * r_list {
-            // Was in the neighbor list -- already processed.
-            continue;
-        }
         if r2 < 1.0e-10 {
             continue;
         }
@@ -383,18 +262,18 @@ pub fn compute_nonbonded_forces(
         let inv_r6 = 1.0 / r6;
         let inv_r12 = 1.0 / r12;
 
-        let (a, b) = lj_ab(topology, lo, hi);
-        let e_lj = (a * inv_r12 - b * inv_r6) / nb_params.scnb_14;
+        let (a, b) = topology.lj_ab(lo, hi);
+        let e_lj = (a * inv_r12 - b * inv_r6) / p.scnb;
         vdw_14_energy += e_lj;
 
-        let f_lj = (12.0 * a * inv_r12 - 6.0 * b * inv_r6) * inv_r * inv_r / nb_params.scnb_14;
+        let f_lj = (12.0 * a * inv_r12 - 6.0 * b * inv_r6) * inv_r * inv_r / p.scnb;
 
-        let qi = topology.charges_amber[lo];
-        let qj = topology.charges_amber[hi];
-        let e_elec = qi * qj * inv_r / nb_params.scee_14;
+        let qi = nb_params.charges[lo];
+        let qj = nb_params.charges[hi];
+        let e_elec = qi * qj * inv_r / p.scee;
         elec_14_energy += e_elec;
 
-        let f_elec = qi * qj * inv_r * inv_r * inv_r / nb_params.scee_14;
+        let f_elec = qi * qj * inv_r * inv_r * inv_r / p.scee;
 
         let f_total = f_lj + f_elec;
         forces[lo][0] += f_total * dx;
@@ -411,48 +290,57 @@ pub fn compute_nonbonded_forces(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use rst_core::topology::{
+        Atom, Bond, BondType, Dihedral, DihedralType, LjTable, TopologyBuilder,
+    };
 
-    /// Helper to create a minimal topology for testing.
-    fn minimal_topology(n_atoms: usize) -> AmberTopology {
-        AmberTopology {
-            n_atoms,
-            n_residues: 1,
-            n_types: 1,
-            atom_names: vec!["C".to_string(); n_atoms],
-            atom_type_indices: vec![0; n_atoms],
-            charges: vec![0.0; n_atoms],
-            charges_amber: vec![0.0; n_atoms],
-            residue_labels: vec!["RES".to_string()],
-            residue_pointers: vec![0],
-            lj_sigma: Arc::new(vec![0.0]),
-            lj_epsilon: Arc::new(vec![0.0]),
-            atom_sigmas: vec![0.0; n_atoms],
-            atom_epsilons: vec![0.0; n_atoms],
-            bonds: vec![],
-            bond_types: vec![],
-            masses: vec![12.0; n_atoms],
-            radii: vec![1.7; n_atoms],
-            screen: vec![0.72; n_atoms],
-            bond_force_constants: Arc::new(vec![]),
-            bond_equil_values: Arc::new(vec![]),
-            angle_force_constants: Arc::new(vec![]),
-            angle_equil_values: Arc::new(vec![]),
-            dihedral_force_constants: Arc::new(vec![]),
-            dihedral_periodicities: Arc::new(vec![]),
-            dihedral_phases: Arc::new(vec![]),
-            angles: vec![],
-            dihedrals: vec![],
-            num_excluded_atoms: vec![0; n_atoms],
-            excluded_atoms_list: vec![],
-            scee_scale_factor: 1.2,
-            scnb_scale_factor: 2.0,
-            lj_acoef: Arc::new(vec![0.0]),
-            lj_bcoef: Arc::new(vec![0.0]),
-            nb_parm_index: Arc::new(vec![1]),
-            cmap_grids: Default::default(),
-            cmaps: Vec::new(),
+    /// One residue of atoms with the given charges (e), a single LJ type
+    /// with coefficients `(A, B)`, bonds, and torsions that each carry a
+    /// 1-4 pair scaled by `(scee, scnb)`.
+    fn topology(
+        charges: &[f64],
+        (a, b): (f64, f64),
+        bonds: &[(usize, usize)],
+        torsions_14: &[([usize; 4], f64, f64)],
+    ) -> Topology {
+        let mut t = TopologyBuilder::new("nonbonded test");
+        t.set_lj_table(LjTable::new(1, vec![0], vec![a], vec![b]));
+        t.add_residue("RES");
+        for &charge in charges {
+            t.add_atom(Atom {
+                name: "C".into(),
+                amber_type: "CT".into(),
+                lj_type: 0,
+                charge,
+                atomic_number: 6,
+                mass: 12.0,
+                radius: 1.7,
+                screen: 0.72,
+            });
         }
+        let bt = t.add_bond_type(BondType { k: 300.0, r0: 1.5 });
+        for &(i, j) in bonds {
+            t.add_bond(Bond { i, j, ty: bt });
+        }
+        for &([i, j, k, l], scee, scnb) in torsions_14 {
+            let ty = t.add_dihedral_type(DihedralType {
+                k: 1.0,
+                periodicity: 2.0,
+                phase: std::f64::consts::PI,
+                scee,
+                scnb,
+            });
+            t.add_dihedral(Dihedral {
+                i,
+                j,
+                k,
+                l,
+                ty,
+                improper: false,
+                calc_14: true,
+            });
+        }
+        t.build().unwrap()
     }
 
     #[test]
@@ -466,25 +354,20 @@ mod tests {
 
     #[test]
     fn nonbonded_params_from_empty_topology() {
-        let top = minimal_topology(4);
+        let top = topology(&[0.0; 4], (0.0, 0.0), &[], &[]);
         let params = NonbondedParams::from_topology(&top);
-        // No exclusions and no 1-4 pairs in an empty topology.
+        // No exclusions and no 1-4 pairs in an unbonded topology.
         assert!(!params.excluded.contains(0, 1));
-        assert!(!params.pairs_14.contains(0, 1));
-        assert!((params.scee_14 - 1.2).abs() < f64::EPSILON);
-        assert!((params.scnb_14 - 2.0).abs() < f64::EPSILON);
+        assert!(params.pairs_14.is_empty());
     }
 
     #[test]
     fn lj_force_repulsive_at_short_range() {
         // Two neutral atoms with LJ parameters close together.
         // At short range, the repulsive A/r^12 term dominates, pushing apart.
-        let mut top = minimal_topology(2);
-        // A = 1.0e6, B = 1.0e3 (arbitrary but gives a nice potential)
-        top.lj_acoef = Arc::new(vec![1.0e6]);
-        top.lj_bcoef = Arc::new(vec![1.0e3]);
-        top.nb_parm_index = Arc::new(vec![1]); // index 1 -> acoef/bcoef[0]
-        top.charges_amber = vec![0.0, 0.0]; // no electrostatics
+        // A = 1.0e6, B = 1.0e3 (arbitrary but gives a nice potential);
+        // no electrostatics.
+        let top = topology(&[0.0, 0.0], (1.0e6, 1.0e3), &[], &[]);
 
         let positions = [[10.0, 15.0, 15.0], [12.0, 15.0, 15.0]]; // 2 A apart
         let box_dims = [30.0, 30.0, 30.0];
@@ -545,13 +428,7 @@ mod tests {
     #[test]
     fn coulomb_force_between_like_charges() {
         // Two atoms with positive AMBER charges, no LJ.
-        let mut top = minimal_topology(2);
-        top.lj_acoef = Arc::new(vec![0.0]);
-        top.lj_bcoef = Arc::new(vec![0.0]);
-        top.nb_parm_index = Arc::new(vec![1]);
-        // charge = +1e => amber charge = 18.2223
-        top.charges_amber = vec![18.2223, 18.2223];
-        top.charges = vec![1.0, 1.0];
+        let top = topology(&[1.0, 1.0], (0.0, 0.0), &[], &[]);
 
         let positions = [[10.0, 15.0, 15.0], [15.0, 15.0, 15.0]]; // 5 A apart
         let box_dims = [30.0, 30.0, 30.0];
@@ -593,14 +470,8 @@ mod tests {
 
     #[test]
     fn excluded_pair_skipped() {
-        let mut top = minimal_topology(2);
-        top.lj_acoef = Arc::new(vec![1.0e6]);
-        top.lj_bcoef = Arc::new(vec![1.0e3]);
-        top.nb_parm_index = Arc::new(vec![1]);
-        top.charges_amber = vec![18.2223, 18.2223];
-        // Mark pair (0,1) as excluded (1-2 bond).
-        top.num_excluded_atoms = vec![1, 0];
-        top.excluded_atoms_list = vec![1]; // 0-based, atom 0 excludes atom 1
+        // Pair (0,1) is excluded by its 1-2 bond.
+        let top = topology(&[1.0, 1.0], (1.0e6, 1.0e3), &[(0, 1)], &[]);
 
         let positions = [[10.0, 15.0, 15.0], [12.0, 15.0, 15.0]];
         let box_dims = [30.0, 30.0, 30.0];
@@ -633,28 +504,14 @@ mod tests {
     #[test]
     fn one_four_pair_scaled() {
         // Set up a 4-atom chain with a dihedral that defines a 1-4 pair.
-        let mut top = minimal_topology(4);
-        top.lj_acoef = Arc::new(vec![1.0e5]);
-        top.lj_bcoef = Arc::new(vec![1.0e2]);
-        top.nb_parm_index = Arc::new(vec![1]);
-        top.charges_amber = vec![18.2223, 0.0, 0.0, 18.2223];
-        top.charges = vec![1.0, 0.0, 0.0, 1.0];
-
-        // Bonds: 0-1, 1-2, 2-3
-        top.bonds = vec![(0, 1), (1, 2), (2, 3)];
-        top.bond_types = vec![0, 0, 0];
-
-        // Dihedral: 0-1-2-3, not ignore_14
-        top.dihedrals = vec![(0, 1, 2, 3, 0, false)];
-        top.dihedral_force_constants = Arc::new(vec![1.0]);
-        top.dihedral_periodicities = Arc::new(vec![2.0]);
-        top.dihedral_phases = Arc::new(vec![std::f64::consts::PI]);
-
-        // Exclusion list: pairs (0,1), (0,2), (0,3), (1,2), (1,3), (2,3) all excluded.
-        // In AMBER, 1-4 pairs are in the exclusion list; the dihedral table
-        // is used to identify them for scaled interactions.
-        top.num_excluded_atoms = vec![3, 2, 1, 0];
-        top.excluded_atoms_list = vec![1, 2, 3, 2, 3, 3];
+        // Bonds 0-1, 1-2, 2-3 exclude every pair, the 1-4 pair (0,3)
+        // included; dihedral 0-1-2-3 carries it, scaled by 1.2 / 2.0.
+        let top = topology(
+            &[1.0, 0.0, 0.0, 1.0],
+            (1.0e5, 1.0e2),
+            &[(0, 1), (1, 2), (2, 3)],
+            &[([0, 1, 2, 3], 1.2, 2.0)],
+        );
 
         let positions = [
             [10.0, 15.0, 15.0], // atom 0
@@ -714,14 +571,55 @@ mod tests {
     }
 
     #[test]
+    fn each_14_pair_uses_its_own_scaling() {
+        // Chain 0-1-2-3-4: pair (0,3) is AMBER-scaled (1.2 / 2.0), pair
+        // (1,4) GLYCAM-scaled (1.0 / 1.0).
+        let top = topology(
+            &[1.0, 1.0, 0.0, 1.0, 1.0],
+            (1.0e5, 1.0e2),
+            &[(0, 1), (1, 2), (2, 3), (3, 4)],
+            &[([0, 1, 2, 3], 1.2, 2.0), ([1, 2, 3, 4], 1.0, 1.0)],
+        );
+        let positions = [
+            [10.0, 15.0, 15.0],
+            [11.5, 15.0, 15.0],
+            [13.0, 15.0, 15.0],
+            [14.5, 15.0, 15.0],
+            [16.0, 15.0, 15.0],
+        ];
+        let box_dims = [30.0, 30.0, 30.0];
+        let mut nlist = NeighborList::new(14.0, 0.0);
+        nlist.build(&positions, &box_dims);
+        let params = NonbondedParams::from_topology(&top);
+        let mut forces = [[0.0f64; 3]; 5];
+        let (_, _, vdw_14, elec_14) = compute_nonbonded_forces(
+            &top,
+            &positions,
+            &mut forces,
+            &nlist,
+            &params,
+            &box_dims,
+            0.0,
+        );
+        // Both pairs are 4.5 Å apart with unit charges.
+        let r: f64 = 4.5;
+        let lj = 1.0e5 / r.powi(12) - 1.0e2 / r.powi(6);
+        let coul = 18.2223 * 18.2223 / r;
+        assert!(
+            (vdw_14 - (lj / 2.0 + lj / 1.0)).abs() < 1e-9,
+            "vdw_14 = {vdw_14}"
+        );
+        assert!(
+            (elec_14 - (coul / 1.2 + coul / 1.0)).abs() < 1e-6,
+            "elec_14 = {elec_14}"
+        );
+    }
+
+    #[test]
     fn ewald_splitting_reduces_energy() {
         // With alpha > 0, erfc(alpha*r) < 1, so direct-space energy should
         // be smaller than the full Coulomb energy.
-        let mut top = minimal_topology(2);
-        top.lj_acoef = Arc::new(vec![0.0]);
-        top.lj_bcoef = Arc::new(vec![0.0]);
-        top.nb_parm_index = Arc::new(vec![1]);
-        top.charges_amber = vec![18.2223, 18.2223];
+        let top = topology(&[1.0, 1.0], (0.0, 0.0), &[], &[]);
 
         let positions = [[10.0, 15.0, 15.0], [15.0, 15.0, 15.0]];
         let box_dims = [30.0, 30.0, 30.0];
@@ -766,11 +664,7 @@ mod tests {
     #[test]
     fn newton_third_law_multi_atom() {
         // Total force on the system should be zero.
-        let mut top = minimal_topology(3);
-        top.lj_acoef = Arc::new(vec![1.0e5]);
-        top.lj_bcoef = Arc::new(vec![1.0e2]);
-        top.nb_parm_index = Arc::new(vec![1]);
-        top.charges_amber = vec![18.2223, -9.111, 4.556];
+        let top = topology(&[1.0, -0.5, 0.25], (1.0e5, 1.0e2), &[], &[]);
 
         let positions = [[10.0, 15.0, 15.0], [13.0, 17.0, 14.0], [11.0, 12.0, 18.0]];
         let box_dims = [30.0, 30.0, 30.0];
@@ -842,11 +736,7 @@ mod tests {
     #[test]
     fn zero_alpha_gives_full_coulomb() {
         // With alpha = 0, erfc(0) = 1, so we should get full Coulomb.
-        let mut top = minimal_topology(2);
-        top.lj_acoef = Arc::new(vec![0.0]);
-        top.lj_bcoef = Arc::new(vec![0.0]);
-        top.nb_parm_index = Arc::new(vec![1]);
-        top.charges_amber = vec![18.2223, -18.2223]; // +1e and -1e
+        let top = topology(&[1.0, -1.0], (0.0, 0.0), &[], &[]);
 
         let positions = [[10.0, 15.0, 15.0], [14.0, 15.0, 15.0]]; // 4 A apart
         let box_dims = [30.0, 30.0, 30.0];

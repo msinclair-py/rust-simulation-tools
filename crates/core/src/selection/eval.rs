@@ -1,25 +1,25 @@
-//! Evaluator for selection expressions against an AmberTopology.
+//! Evaluator for selection expressions against an Topology.
 
-use crate::amber::prmtop::AmberTopology;
 use crate::selection::ast::*;
 use crate::selection::error::SelectionError;
 use crate::selection::keywords;
+use crate::topology::Topology;
 
 /// Context for evaluating selection expressions.
 pub struct SelectionContext<'a> {
-    pub topology: &'a AmberTopology,
+    pub topology: &'a Topology,
     pub coordinates: Option<&'a [[f64; 3]]>,
 }
 
 impl<'a> SelectionContext<'a> {
-    pub fn new(topology: &'a AmberTopology) -> Self {
+    pub fn new(topology: &'a Topology) -> Self {
         Self {
             topology,
             coordinates: None,
         }
     }
 
-    pub fn with_coordinates(topology: &'a AmberTopology, coordinates: &'a [[f64; 3]]) -> Self {
+    pub fn with_coordinates(topology: &'a Topology, coordinates: &'a [[f64; 3]]) -> Self {
         Self {
             topology,
             coordinates: Some(coordinates),
@@ -39,7 +39,7 @@ impl<'a> SelectionContext<'a> {
     }
 
     fn eval_mask(&self, expr: &Expr) -> Result<Vec<bool>, SelectionError> {
-        let n = self.topology.n_atoms;
+        let n = self.topology.n_atoms();
         match expr {
             Expr::And(lhs, rhs) => {
                 let a = self.eval_mask(lhs)?;
@@ -60,11 +60,11 @@ impl<'a> SelectionContext<'a> {
                 let residue_indices = self.topology.atom_residue_indices();
                 for i in 0..n {
                     let value = match field {
-                        StringField::Name => self.topology.atom_names[i].trim(),
+                        StringField::Name => self.topology.atom_names()[i].trim(),
                         StringField::Resname => {
-                            self.topology.residue_labels[residue_indices[i]].trim()
+                            self.topology.residue_labels()[residue_indices[i]].trim()
                         }
-                        StringField::Type => self.topology.atom_names[i].trim(), // no separate type field
+                        StringField::Type => self.topology.atom_names()[i].trim(), // no separate type field
                     };
                     mask[i] = pattern.matches(value);
                 }
@@ -74,11 +74,11 @@ impl<'a> SelectionContext<'a> {
                 let mut mask = vec![false; n];
                 for i in 0..n {
                     let lhs = match field {
-                        NumericField::Mass => self.topology.masses[i],
-                        NumericField::Charge => self.topology.charges[i],
-                        NumericField::Radius => self.topology.radii[i],
-                        NumericField::Sigma => self.topology.atom_sigmas[i],
-                        NumericField::Epsilon => self.topology.atom_epsilons[i],
+                        NumericField::Mass => self.topology.masses()[i],
+                        NumericField::Charge => self.topology.charges()[i],
+                        NumericField::Radius => self.topology.radii()[i],
+                        NumericField::Sigma => self.topology.lj_sigma_epsilon(i).0,
+                        NumericField::Epsilon => self.topology.lj_sigma_epsilon(i).1,
                     };
                     mask[i] = op.compare(lhs, *value);
                 }
@@ -119,7 +119,7 @@ impl<'a> SelectionContext<'a> {
     }
 
     fn eval_convenience(&self, kw: ConvenienceKeyword) -> Result<Vec<bool>, SelectionError> {
-        let n = self.topology.n_atoms;
+        let n = self.topology.n_atoms();
         let residue_indices = self.topology.atom_residue_indices();
         match kw {
             ConvenienceKeyword::All => Ok(vec![true; n]),
@@ -127,7 +127,7 @@ impl<'a> SelectionContext<'a> {
             ConvenienceKeyword::Protein => {
                 let mut mask = vec![false; n];
                 for i in 0..n {
-                    let resname = &self.topology.residue_labels[residue_indices[i]];
+                    let resname = &self.topology.residue_labels()[residue_indices[i]];
                     mask[i] = keywords::is_protein_residue(resname);
                 }
                 Ok(mask)
@@ -135,7 +135,7 @@ impl<'a> SelectionContext<'a> {
             ConvenienceKeyword::Water => {
                 let mut mask = vec![false; n];
                 for i in 0..n {
-                    let resname = &self.topology.residue_labels[residue_indices[i]];
+                    let resname = &self.topology.residue_labels()[residue_indices[i]];
                     mask[i] = keywords::is_water_residue(resname);
                 }
                 Ok(mask)
@@ -143,8 +143,8 @@ impl<'a> SelectionContext<'a> {
             ConvenienceKeyword::Backbone => {
                 let mut mask = vec![false; n];
                 for i in 0..n {
-                    let resname = &self.topology.residue_labels[residue_indices[i]];
-                    let atomname = &self.topology.atom_names[i];
+                    let resname = &self.topology.residue_labels()[residue_indices[i]];
+                    let atomname = &self.topology.atom_names()[i];
                     mask[i] = keywords::is_protein_residue(resname)
                         && keywords::is_backbone_atom(atomname);
                 }
@@ -163,7 +163,7 @@ impl<'a> SelectionContext<'a> {
             ConvenienceKeyword::Hydrogen => {
                 let mut mask = vec![false; n];
                 for i in 0..n {
-                    mask[i] = self.topology.masses[i] < 1.1;
+                    mask[i] = self.topology.masses()[i] < 1.1;
                 }
                 Ok(mask)
             }
@@ -260,55 +260,9 @@ fn within_cell_list(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::amber::prmtop::AmberTopology;
 
-    fn make_test_topology() -> AmberTopology {
-        // Mini topology: 6 atoms, 2 residues (ALA with 3 atoms, WAT with 3 atoms)
-        AmberTopology {
-            n_atoms: 6,
-            n_residues: 2,
-            n_types: 2,
-            atom_names: vec![
-                "N".to_string(),
-                "CA".to_string(),
-                "C".to_string(),
-                "O".to_string(),
-                "H1".to_string(),
-                "H2".to_string(),
-            ],
-            atom_type_indices: vec![0, 1, 0, 1, 0, 0],
-            charges: vec![0.1, -0.2, 0.3, -0.4, 0.5, 0.5],
-            charges_amber: vec![1.82, -3.64, 5.47, -7.29, 9.11, 9.11],
-            residue_labels: vec!["ALA".to_string(), "WAT".to_string()],
-            residue_pointers: vec![0, 3],
-            lj_sigma: std::sync::Arc::new(vec![0.3, 0.25]),
-            lj_epsilon: std::sync::Arc::new(vec![0.5, 0.3]),
-            atom_sigmas: vec![0.3, 0.25, 0.3, 0.25, 0.3, 0.3],
-            atom_epsilons: vec![0.5, 0.3, 0.5, 0.3, 0.5, 0.5],
-            bonds: vec![],
-            bond_types: vec![],
-            masses: vec![14.0, 12.0, 12.0, 16.0, 1.008, 1.008],
-            radii: vec![1.5, 1.7, 1.7, 1.5, 1.2, 1.2],
-            screen: vec![0.0; 6],
-            bond_force_constants: std::sync::Arc::new(vec![]),
-            bond_equil_values: std::sync::Arc::new(vec![]),
-            angle_force_constants: std::sync::Arc::new(vec![]),
-            angle_equil_values: std::sync::Arc::new(vec![]),
-            dihedral_force_constants: std::sync::Arc::new(vec![]),
-            dihedral_periodicities: std::sync::Arc::new(vec![]),
-            dihedral_phases: std::sync::Arc::new(vec![]),
-            angles: vec![],
-            dihedrals: vec![],
-            num_excluded_atoms: vec![0; 6],
-            excluded_atoms_list: vec![],
-            scee_scale_factor: 1.2,
-            scnb_scale_factor: 2.0,
-            lj_acoef: std::sync::Arc::new(vec![]),
-            lj_bcoef: std::sync::Arc::new(vec![]),
-            nb_parm_index: std::sync::Arc::new(vec![]),
-            cmap_grids: Default::default(),
-            cmaps: Vec::new(),
-        }
+    fn make_test_topology() -> Topology {
+        crate::selection::test_topology()
     }
 
     #[test]
@@ -548,5 +502,15 @@ mod tests {
         let resindex_result = ctx.eval_str("resindex 0:2").unwrap();
         let resid_result = ctx.eval_str("resid 1:3").unwrap();
         assert_eq!(resindex_result, resid_result);
+    }
+
+    #[test]
+    fn test_select_lj_in_angstrom_and_kcal() {
+        let top = make_test_topology();
+        let ctx = SelectionContext::new(&top);
+        // Type 0: Rmin/2 1.9 Å → σ = 3.8 / 2^(1/6) ≈ 3.39 Å, ε 0.12 kcal/mol.
+        // Type 1: Rmin/2 1.5 Å → σ ≈ 2.67 Å, ε 0.07 kcal/mol.
+        assert_eq!(ctx.eval_str("sigma > 3.0").unwrap(), vec![0, 2, 4, 5]);
+        assert_eq!(ctx.eval_str("epsilon < 0.1").unwrap(), vec![1, 3]);
     }
 }

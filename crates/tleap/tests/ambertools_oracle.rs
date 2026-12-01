@@ -107,7 +107,7 @@ fn parse_energies(text: &str) -> Energies {
 /// Atom names and residue labels, in order.
 fn identity(prmtop: &Path) -> (Vec<String>, Vec<String>) {
     let top = parse_prmtop(prmtop).unwrap();
-    (top.atom_names, top.residue_labels)
+    (top.atom_names().to_vec(), top.residue_labels().to_vec())
 }
 
 /// Parameterize the fixture's `pdb` with ff19SB (+ OPC when `water`), write prmtop and
@@ -124,8 +124,8 @@ fn assert_matches_reference(name: &str, pdb: &str, water: bool) {
         builder.load_water_opc().unwrap();
     }
     let system = builder.load_pdb(&fx.join(pdb)).unwrap();
-    let data = builder.parameterize(&system, name).unwrap();
-    write_prmtop(&data, &dir.join("ours.prmtop")).unwrap();
+    let topology = builder.parameterize(&system, name).unwrap();
+    write_prmtop(&topology, &dir.join("ours.prmtop")).unwrap();
     write_inpcrd(
         &builder.generate_inpcrd(&system, name),
         &dir.join("ours.inpcrd"),

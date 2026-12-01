@@ -13,8 +13,8 @@ use crate::pb_solver::{
     compute_elec_energy, interpolated_boundary, solve_lpbe_multigrid, BoundaryCondition,
     PbSolveResult,
 };
-use crate::subsystem::{extract_coords, extract_subtopology};
-use rst_core::amber::prmtop::AmberTopology;
+use crate::subsystem::extract_coords;
+use rst_core::topology::Topology;
 
 /// Parameters for PB solvation energy calculation.
 #[derive(Debug, Clone)]
@@ -329,11 +329,7 @@ fn pb_solve_with_focusing(
 ///
 /// Performs paired solves (solvated + reference) and returns
 /// ΔG_PB = E_solvated - E_reference (reaction field energy).
-pub fn compute_pb_energy(
-    topology: &AmberTopology,
-    coords: &[[f64; 3]],
-    params: &PbParams,
-) -> PbEnergy {
+pub fn compute_pb_energy(topology: &Topology, coords: &[[f64; 3]], params: &PbParams) -> PbEnergy {
     let charges = topology_charges(topology);
     let radii = topology_radii(topology);
 
@@ -440,17 +436,17 @@ pub fn compute_pb_energy(
 /// Strip a solvated topology down to specified solute residues and return
 /// the extracted sub-topology with matching coordinates.
 fn strip_to_solute(
-    topology: &AmberTopology,
+    topology: &Topology,
     coords: &[[f64; 3]],
     solute_residues: &[usize],
-) -> Result<(AmberTopology, Vec<[f64; 3]>), String> {
+) -> Result<(Topology, Vec<[f64; 3]>), String> {
     let selection = topology.build_selection(solute_residues)?;
-    let sub_top = extract_subtopology(topology, &selection.atom_indices);
+    let sub_top = topology.subset(&selection.atom_indices)?;
     let sub_coords = extract_coords(coords, &selection.atom_indices);
     log::info!(
         "PB: stripped solvated topology from {} to {} atoms ({} solute residues)",
-        topology.n_atoms,
-        sub_top.n_atoms,
+        topology.n_atoms(),
+        sub_top.n_atoms(),
         solute_residues.len(),
     );
     Ok((sub_top, sub_coords))
@@ -467,7 +463,7 @@ fn strip_to_solute(
 /// If `solute_residues` is `None`, the full topology is used as-is (assumes
 /// it is already stripped or you want all atoms included).
 pub fn compute_pb_energy_solvated(
-    topology: &AmberTopology,
+    topology: &Topology,
     coords: &[[f64; 3]],
     params: &PbParams,
     solute_residues: Option<&[usize]>,
@@ -484,47 +480,9 @@ pub fn compute_pb_energy_solvated(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
-    fn single_ion_topology(charge: f64, radius: f64) -> AmberTopology {
-        AmberTopology {
-            n_atoms: 1,
-            n_residues: 1,
-            n_types: 1,
-            atom_names: vec!["Na".to_string()],
-            atom_type_indices: vec![0],
-            charges: vec![charge],
-            charges_amber: vec![charge * 18.2223],
-            residue_labels: vec!["Na".to_string()],
-            residue_pointers: vec![0],
-            lj_sigma: Arc::new(vec![]),
-            lj_epsilon: Arc::new(vec![]),
-            atom_sigmas: vec![],
-            atom_epsilons: vec![],
-            bonds: vec![],
-            bond_types: vec![],
-            masses: vec![23.0],
-            radii: vec![radius],
-            screen: vec![0.8],
-            bond_force_constants: Arc::new(vec![]),
-            bond_equil_values: Arc::new(vec![]),
-            angle_force_constants: Arc::new(vec![]),
-            angle_equil_values: Arc::new(vec![]),
-            dihedral_force_constants: Arc::new(vec![]),
-            dihedral_periodicities: Arc::new(vec![]),
-            dihedral_phases: Arc::new(vec![]),
-            angles: vec![],
-            dihedrals: vec![],
-            num_excluded_atoms: vec![0],
-            excluded_atoms_list: vec![],
-            scee_scale_factor: 1.2,
-            scnb_scale_factor: 2.0,
-            lj_acoef: Arc::new(vec![]),
-            lj_bcoef: Arc::new(vec![]),
-            nb_parm_index: Arc::new(vec![]),
-            cmap_grids: Default::default(),
-            cmaps: Vec::new(),
-        }
+    fn single_ion_topology(charge: f64, radius: f64) -> Topology {
+        crate::single_atom_topology("Na", charge, radius, 0.8, 23.0)
     }
 
     #[test]

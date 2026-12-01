@@ -21,6 +21,7 @@ pub mod pdb_writer;
 pub mod sasa;
 pub mod sdf;
 pub mod selection;
+pub mod topology;
 pub mod trajectory;
 pub mod units;
 pub mod util;

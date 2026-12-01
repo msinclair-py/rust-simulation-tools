@@ -20,3 +20,29 @@ pub mod pb_grid;
 pub mod pb_solver;
 pub mod sa_energy;
 pub mod subsystem;
+
+/// A one-atom, one-residue topology without LJ, for solvation tests.
+#[cfg(test)]
+pub(crate) fn single_atom_topology(
+    name: &str,
+    charge: f64,
+    radius: f64,
+    screen: f64,
+    mass: f64,
+) -> rst_core::topology::Topology {
+    use rst_core::topology::{Atom, LjTable, TopologyBuilder};
+    let mut b = TopologyBuilder::new("single atom");
+    b.set_lj_table(LjTable::from_rmin_half_epsilon(&[(0.0, 0.0)]));
+    b.add_residue(name);
+    b.add_atom(Atom {
+        name: name.into(),
+        amber_type: name.into(),
+        lj_type: 0,
+        charge,
+        atomic_number: 0,
+        mass,
+        radius,
+        screen,
+    });
+    b.build().unwrap()
+}

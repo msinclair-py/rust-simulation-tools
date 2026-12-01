@@ -5,7 +5,7 @@
 //! ionic strength (kappa²) map assignment.
 
 use rayon::prelude::*;
-use rst_core::amber::prmtop::AmberTopology;
+use rst_core::topology::Topology;
 use std::collections::VecDeque;
 
 /// A regular 3D grid for finite-difference PB calculations.
@@ -1010,13 +1010,13 @@ pub fn assign_kappa(
 /// Extract charges (in elementary charge units) from an AMBER topology.
 ///
 /// AMBER stores charges as q * 18.2223; we divide to get elementary charges.
-pub fn topology_charges(topology: &AmberTopology) -> Vec<f64> {
-    topology.charges.clone()
+pub fn topology_charges(topology: &Topology) -> Vec<f64> {
+    topology.charges().to_vec()
 }
 
 /// Extract atomic radii from an AMBER topology.
-pub fn topology_radii(topology: &AmberTopology) -> Vec<f64> {
-    topology.radii.clone()
+pub fn topology_radii(topology: &Topology) -> Vec<f64> {
+    topology.radii().to_vec()
 }
 
 #[cfg(test)]

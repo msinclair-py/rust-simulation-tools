@@ -8,14 +8,12 @@
 
 use crate::gb_energy::{compute_gb_energy, GbParams};
 use crate::mdcrd::MdcrdReader;
-use crate::mm_energy::{
-    build_14_pairs, build_exclusion_set, compute_mm_energy_with_nb, PairBitmap,
-};
+use crate::mm_energy::{build_exclusion_set, compute_mm_energy_with_nb, PairBitmap};
 use crate::pb_energy::{compute_pb_energy, PbParams};
 use crate::sa_energy::{compute_sa_energy, SaParams};
-use crate::subsystem::{extract_coords, extract_subtopology};
+use crate::subsystem::extract_coords;
 use rayon::prelude::*;
-use rst_core::amber::prmtop::AmberTopology;
+use rst_core::topology::{Bond, Topology};
 use rst_core::trajectory::dcd::DcdReader;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -122,11 +120,8 @@ pub struct BindingConfig {
 /// Pre-built non-bonded pair sets for complex, receptor, and ligand topologies.
 struct PrebuiltNbSets {
     complex_excluded: PairBitmap,
-    complex_14: PairBitmap,
     receptor_excluded: PairBitmap,
-    receptor_14: PairBitmap,
     ligand_excluded: PairBitmap,
-    ligand_14: PairBitmap,
 }
 
 /// Build the effective complex subsystem from receptor + ligand residues.
@@ -140,15 +135,15 @@ struct PrebuiltNbSets {
 /// `complex_atom_indices` is `None` when no extraction is needed (all atoms
 /// are part of the complex), or `Some(indices)` for slicing frame coordinates.
 fn build_complex_subsystem(
-    topology: &AmberTopology,
+    topology: &Topology,
     receptor_residues: &[usize],
     ligand_residues: &[usize],
 ) -> Result<
     (
-        AmberTopology,
+        Topology,
         Option<Vec<usize>>,
-        rst_core::amber::prmtop::AtomSelection,
-        rst_core::amber::prmtop::AtomSelection,
+        rst_core::topology::AtomSelection,
+        rst_core::topology::AtomSelection,
     ),
     String,
 > {
@@ -166,7 +161,7 @@ fn build_complex_subsystem(
     let complex_sel = topology.build_selection(&complex_residues)?;
 
     // Fast path: complex covers all atoms — no extraction needed.
-    if complex_sel.atom_indices.len() == topology.n_atoms {
+    if complex_sel.atom_indices.len() == topology.n_atoms() {
         let receptor_sel = topology.build_selection(receptor_residues)?;
         let ligand_sel = topology.build_selection(ligand_residues)?;
         return Ok((topology.clone(), None, receptor_sel, ligand_sel));
@@ -175,11 +170,11 @@ fn build_complex_subsystem(
     // Solvated path: extract a complex sub-topology.
     log::info!(
         "Solvated topology detected ({} total atoms). Extracting complex sub-topology ({} atoms from {} residues).",
-        topology.n_atoms,
+        topology.n_atoms(),
         complex_sel.atom_indices.len(),
         complex_residues.len(),
     );
-    let complex_top = extract_subtopology(topology, &complex_sel.atom_indices);
+    let complex_top = topology.subset(&complex_sel.atom_indices)?;
 
     // Re-map receptor/ligand residue indices from original to complex-local.
     // The complex sub-topology has residues numbered 0..N corresponding to
@@ -231,7 +226,7 @@ fn slice_frame_to_complex(
 ///    (making each chain/molecule contiguous).
 /// 2. Translates all components to be near the first (largest) component
 ///    using minimum image convention on geometric centers.
-fn reimage_complex(coords: &mut [[f64; 3]], bonds: &[(usize, usize)], box_dims: [f64; 3]) {
+fn reimage_complex(coords: &mut [[f64; 3]], bonds: &[Bond], box_dims: [f64; 3]) {
     let n = coords.len();
     if n == 0 {
         return;
@@ -239,7 +234,7 @@ fn reimage_complex(coords: &mut [[f64; 3]], bonds: &[(usize, usize)], box_dims: 
 
     // Build adjacency list from bonds
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for &(a, b) in bonds {
+    for &Bond { i: a, j: b, .. } in bonds {
         if a < n && b < n {
             adj[a].push(b);
             adj[b].push(a);
@@ -323,7 +318,7 @@ fn geometric_center(coords: &[[f64; 3]], indices: &[usize]) -> [f64; 3] {
 }
 
 /// Compute polar solvation energy for a subsystem using the selected method.
-fn compute_polar_energy(top: &AmberTopology, coords: &[[f64; 3]], method: &SolvationMethod) -> f64 {
+fn compute_polar_energy(top: &Topology, coords: &[[f64; 3]], method: &SolvationMethod) -> f64 {
     match method {
         SolvationMethod::GB(gb_params) => compute_gb_energy(top, coords, gb_params).total,
         SolvationMethod::PB(pb_params) => compute_pb_energy(top, coords, pb_params).total,
@@ -331,9 +326,9 @@ fn compute_polar_energy(top: &AmberTopology, coords: &[[f64; 3]], method: &Solva
 }
 
 fn compute_frame_energy(
-    complex_top: &AmberTopology,
-    receptor_top: &AmberTopology,
-    ligand_top: &AmberTopology,
+    complex_top: &Topology,
+    receptor_top: &Topology,
+    ligand_top: &Topology,
     receptor_atoms: &[usize],
     ligand_atoms: &[usize],
     coords: &[[f64; 3]],
@@ -348,12 +343,7 @@ fn compute_frame_energy(
     // Compute all three subsystems in parallel using nested rayon::join
     let (complex_e, (receptor_e, ligand_e)) = rayon::join(
         || {
-            let c_mm = compute_mm_energy_with_nb(
-                complex_top,
-                coords,
-                &nb_sets.complex_excluded,
-                &nb_sets.complex_14,
-            );
+            let c_mm = compute_mm_energy_with_nb(complex_top, coords, &nb_sets.complex_excluded);
             let c_polar = compute_polar_energy(complex_top, coords, solvation_method);
             let c_sa = compute_sa_energy(complex_top, coords, sa_params);
             SubsystemEnergy {
@@ -369,7 +359,6 @@ fn compute_frame_energy(
                         receptor_top,
                         &r_coords,
                         &nb_sets.receptor_excluded,
-                        &nb_sets.receptor_14,
                     );
                     let r_polar = compute_polar_energy(receptor_top, &r_coords, solvation_method);
                     let r_sa = compute_sa_energy(receptor_top, &r_coords, sa_params);
@@ -380,12 +369,8 @@ fn compute_frame_energy(
                     }
                 },
                 || {
-                    let l_mm = compute_mm_energy_with_nb(
-                        ligand_top,
-                        &l_coords,
-                        &nb_sets.ligand_excluded,
-                        &nb_sets.ligand_14,
-                    );
+                    let l_mm =
+                        compute_mm_energy_with_nb(ligand_top, &l_coords, &nb_sets.ligand_excluded);
                     let l_polar = compute_polar_energy(ligand_top, &l_coords, solvation_method);
                     let l_sa = compute_sa_energy(ligand_top, &l_coords, sa_params);
                     SubsystemEnergy {
@@ -416,11 +401,11 @@ fn compute_frame_energy(
 
 /// Process a single frame and log the result.
 fn process_frame(
-    complex_top: &AmberTopology,
-    receptor_top: &AmberTopology,
-    ligand_top: &AmberTopology,
-    receptor_sel: &rst_core::amber::prmtop::AtomSelection,
-    ligand_sel: &rst_core::amber::prmtop::AtomSelection,
+    complex_top: &Topology,
+    receptor_top: &Topology,
+    ligand_top: &Topology,
+    receptor_sel: &rst_core::topology::AtomSelection,
+    ligand_sel: &rst_core::topology::AtomSelection,
     coords: &[[f64; 3]],
     solvation_method: &SolvationMethod,
     sa_params: &SaParams,
@@ -459,7 +444,7 @@ fn process_frame(
 /// # Returns
 /// `BindingResult` with per-frame energies and summary statistics.
 pub fn compute_binding_energy(
-    complex_top: &AmberTopology,
+    complex_top: &Topology,
     trajectory_path: &Path,
     config: &BindingConfig,
 ) -> Result<BindingResult, String> {
@@ -472,15 +457,15 @@ pub fn compute_binding_energy(
         )?;
 
     // Build sub-topologies relative to the (possibly extracted) complex topology.
-    let receptor_top = extract_subtopology(&effective_complex_top, &receptor_sel.atom_indices);
-    let ligand_top = extract_subtopology(&effective_complex_top, &ligand_sel.atom_indices);
+    let receptor_top = effective_complex_top.subset(&receptor_sel.atom_indices)?;
+    let ligand_top = effective_complex_top.subset(&ligand_sel.atom_indices)?;
 
     log::info!(
         "Complex: {} atoms, Receptor: {} atoms ({} residues), Ligand: {} atoms ({} residues)",
-        effective_complex_top.n_atoms,
-        receptor_top.n_atoms,
+        effective_complex_top.n_atoms(),
+        receptor_top.n_atoms(),
         config.receptor_residues.len(),
-        ligand_top.n_atoms,
+        ligand_top.n_atoms(),
         config.ligand_residues.len(),
     );
 
@@ -488,11 +473,8 @@ pub fn compute_binding_energy(
     // rather than rebuilding them for every frame and subsystem.
     let nb_sets = PrebuiltNbSets {
         complex_excluded: build_exclusion_set(&effective_complex_top),
-        complex_14: build_14_pairs(&effective_complex_top),
         receptor_excluded: build_exclusion_set(&receptor_top),
-        receptor_14: build_14_pairs(&receptor_top),
         ligand_excluded: build_exclusion_set(&ligand_top),
-        ligand_14: build_14_pairs(&ligand_top),
     };
 
     let stride = config.stride.max(1);
@@ -507,11 +489,11 @@ pub fn compute_binding_energy(
     // Helper closure to process a batch of frames in parallel
     let process_batch = |batch: &[Vec<[f64; 3]>],
                          start_idx: usize,
-                         effective_complex_top: &AmberTopology,
-                         receptor_top: &AmberTopology,
-                         ligand_top: &AmberTopology,
-                         receptor_sel: &rst_core::amber::prmtop::AtomSelection,
-                         ligand_sel: &rst_core::amber::prmtop::AtomSelection,
+                         effective_complex_top: &Topology,
+                         receptor_top: &Topology,
+                         ligand_top: &Topology,
+                         receptor_sel: &rst_core::topology::AtomSelection,
+                         ligand_sel: &rst_core::topology::AtomSelection,
                          solvation_method: &SolvationMethod,
                          sa_params: &SaParams,
                          nb_sets: &PrebuiltNbSets|
@@ -561,7 +543,7 @@ pub fn compute_binding_energy(
 
     match &config.trajectory_format {
         TrajectoryFormat::Mdcrd { has_box } => {
-            let mut reader = MdcrdReader::open(trajectory_path, complex_top.n_atoms, *has_box)?;
+            let mut reader = MdcrdReader::open(trajectory_path, complex_top.n_atoms(), *has_box)?;
             let mut frame_idx: usize = 0;
             let mut batch: Vec<Vec<[f64; 3]>> = Vec::with_capacity(BATCH_SIZE);
             while let Some((coords, box_dims)) = reader.read_frame()? {
@@ -571,7 +553,7 @@ pub fn compute_binding_energy(
                 if frame_idx >= start_frame && (frame_idx - start_frame).is_multiple_of(stride) {
                     let mut coords = slice_frame_to_complex(&coords, &complex_atom_indices);
                     if let Some(box_dims) = box_dims {
-                        reimage_complex(&mut coords, &effective_complex_top.bonds, box_dims);
+                        reimage_complex(&mut coords, effective_complex_top.bonds(), box_dims);
                     }
                     last_frame_coords = coords.clone();
                     batch.push(coords);
@@ -626,7 +608,7 @@ pub fn compute_binding_energy(
                     // box_info is [a, b, c, alpha, beta, gamma]; lengths in Å
                     if let Some(box_info) = box_info {
                         let box_dims = [box_info[0], box_info[1], box_info[2]];
-                        reimage_complex(&mut coords, &effective_complex_top.bonds, box_dims);
+                        reimage_complex(&mut coords, effective_complex_top.bonds(), box_dims);
                     }
                     last_frame_coords = coords.clone();
                     batch.push(coords);
@@ -729,7 +711,7 @@ pub fn compute_binding_energy(
 ///
 /// Useful when coordinates are already in memory (e.g., from DCD or inpcrd).
 pub fn compute_binding_energy_single_frame(
-    complex_top: &AmberTopology,
+    complex_top: &Topology,
     coords: &[[f64; 3]],
     config: &BindingConfig,
 ) -> Result<FrameEnergy, String> {
@@ -742,16 +724,13 @@ pub fn compute_binding_energy_single_frame(
 
     let complex_coords = slice_frame_to_complex(coords, &complex_atom_indices);
 
-    let receptor_top = extract_subtopology(&effective_complex_top, &receptor_sel.atom_indices);
-    let ligand_top = extract_subtopology(&effective_complex_top, &ligand_sel.atom_indices);
+    let receptor_top = effective_complex_top.subset(&receptor_sel.atom_indices)?;
+    let ligand_top = effective_complex_top.subset(&ligand_sel.atom_indices)?;
 
     let nb_sets = PrebuiltNbSets {
         complex_excluded: build_exclusion_set(&effective_complex_top),
-        complex_14: build_14_pairs(&effective_complex_top),
         receptor_excluded: build_exclusion_set(&receptor_top),
-        receptor_14: build_14_pairs(&receptor_top),
         ligand_excluded: build_exclusion_set(&ligand_top),
-        ligand_14: build_14_pairs(&ligand_top),
     };
 
     Ok(compute_frame_energy(
@@ -786,7 +765,7 @@ mod tests {
 
         // Read first frame
         let mut reader =
-            MdcrdReader::open(mdcrd_path, top.n_atoms, false).expect("Failed to open mdcrd");
+            MdcrdReader::open(mdcrd_path, top.n_atoms(), false).expect("Failed to open mdcrd");
         let (coords, _box_dims) = reader
             .read_frame()
             .expect("Failed to read frame")
@@ -795,7 +774,7 @@ mod tests {
         // Ras = residues 0..165, Raf = residues 166..end (approximate split)
         // For testing, just use a small split
         let receptor_residues: Vec<usize> = (0..166).collect();
-        let ligand_residues: Vec<usize> = (166..top.n_residues).collect();
+        let ligand_residues: Vec<usize> = (166..top.n_residues()).collect();
 
         let config = BindingConfig {
             receptor_residues,

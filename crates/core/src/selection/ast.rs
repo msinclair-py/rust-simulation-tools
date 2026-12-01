@@ -85,7 +85,9 @@ pub enum NumericField {
     Mass,
     Charge,
     Radius,
+    /// LJ σ in Å.
     Sigma,
+    /// LJ ε in kcal/mol.
     Epsilon,
 }
 
