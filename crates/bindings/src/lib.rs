@@ -2605,7 +2605,7 @@ impl PySystemBuilder {
     /// # Arguments
     /// * `system` - System to solvate (modified in place).
     /// * `buffer` - Buffer distance in Angstroms on each side (default 12.0).
-    /// * `closeness` - Minimum solute-solvent distance in Angstroms (default 1.0).
+    /// * `closeness` - Scale factor on the sum of solute and solvent van der Waals radii below which a water is rejected (tleap's default, 1.0).
     #[pyo3(signature = (system, buffer=12.0, closeness=1.0))]
     fn solvate_box(&self, system: &mut PySystem, buffer: f64, closeness: f64) -> PyResult<()> {
         self.inner

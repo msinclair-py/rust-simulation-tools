@@ -23,3 +23,7 @@ _Avoid_: patch, overlay file
 **CMAP**:
 A residue-specific correction to the backbone energy, tabulated on a grid of the φ and ψ torsion angles. A Parameter set holds the grids; a Topology holds one CMAP term per non-terminal residue that has a grid. ff19SB relies on CMAP in place of the backbone torsions it zeroes.
 _Avoid_: correction map, cross-term (alone)
+
+**tleap reference**:
+A prmtop made by AmberTools tleap from the same structure we parameterize, committed as a test fixture alongside the script that regenerates it. The trusted answer our Topology output is compared against, for as long as AmberTools is the oracle.
+_Avoid_: golden file, expected prmtop

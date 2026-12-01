@@ -142,6 +142,18 @@ impl LoadedForceField {
         // Solvent box templates
         let solvents = parse_lib(data::SOLVENTS_LIB)?;
         self.residue_lib.merge(&solvents);
+        // As leaprc.water.opc does (`WAT = OPC`, `HOH = OPC`), so water read
+        // from a PDB gets the OPC template, including its virtual site.
+        let opc = self
+            .residue_lib
+            .get("OPC")
+            .cloned()
+            .ok_or("solvents.lib has no OPC template")?;
+        for alias in ["WAT", "HOH"] {
+            self.residue_lib
+                .templates
+                .insert(alias.to_string(), opc.clone());
+        }
 
         // Ion residue templates
         let atomic_ions = parse_lib(data::ATOMIC_IONS_LIB)?;

@@ -391,6 +391,12 @@ pub fn add_ions(
         ion_atomic_number,
     );
 
+    // Keep water last, as tleap does and AMBER's SOLVENT_POINTERS expect:
+    // the new ions go after the solute and any earlier ions, before water.
+    let (water, rest): (Vec<usize>, Vec<usize>) =
+        (0..system.residues.len()).partition(|&r| system.residues[r].name == "WAT");
+    system.reorder_residues(&[rest, water].concat());
+
     let n_placed = replacements.len();
     log::info!(
         "add_ions: placed {n_placed} {ion_name} ions, \
@@ -496,10 +502,14 @@ fn apply_replacements(
             screen: 0.0,
         };
 
+        // Give each ion a residue number after every existing one, so PDB
+        // readers (tleap) don't merge consecutive same-named ions. (Ions
+        // replace waters, so the residue count alone can repeat a number.)
+        let seq_num = system.residues.iter().map(|r| r.seq_num).max().unwrap_or(0) + 1;
         system.add_residue(
             ion_name,
             ' ', // chain_id: ions typically have no chain
-            0,   // seq_num: will be renumbered later if needed
+            seq_num,
             vec![ion_atom],
             vec![], // monatomic ion has no internal bonds
         );

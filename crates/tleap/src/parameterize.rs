@@ -32,6 +32,16 @@ const DEFAULT_SCNB: f64 = 2.0;
 /// Residue names recognized as solvent (water models).
 const SOLVENT_RESIDUES: &[&str] = &["WAT", "HOH", "TIP", "TP3", "TP4", "TP5", "OPC", "SPC"];
 
+/// Whether an atom belongs to a (rigid) water residue. Angles and torsions
+/// never leave a water molecule, so checking one atom is enough.
+fn in_rigid_water(system: &System, atom: usize) -> bool {
+    SOLVENT_RESIDUES.contains(
+        &system.residues[system.atoms[atom].residue_idx]
+            .name
+            .as_str(),
+    )
+}
+
 /// Residue names recognized as monatomic ions.
 const ION_RESIDUES: &[&str] = &[
     "Na+", "Cl-", "K+", "Mg+", "Ca+", "Zn+", "Li+", "Rb+", "Cs+", "F-", "Br-", "I-", "NA", "CL",
@@ -119,11 +129,15 @@ pub fn generate_prmtop_data(
     // Step 1: Build adjacency list from bonds.
     let adj = build_adjacency_list(n_atoms, &system.bonds);
 
-    // Step 2: Enumerate angles.
-    let angles = enumerate_angles(n_atoms, &adj);
+    // Step 2: Enumerate angles. Water is rigid (tleap's default, with
+    // FlexibleWater off): its geometry is held by bonds alone, including the
+    // H-H bond SETTLE uses, so it gets no angle or torsion terms.
+    let mut angles = enumerate_angles(n_atoms, &adj);
+    angles.retain(|&(i, _, _)| !in_rigid_water(system, i));
 
     // Step 3: Enumerate proper dihedrals.
-    let dihedrals = enumerate_dihedrals(n_atoms, &adj);
+    let mut dihedrals = enumerate_dihedrals(n_atoms, &adj);
+    dihedrals.retain(|&(i, _, _, _)| !in_rigid_water(system, i));
 
     // Step 4: Enumerate improper dihedrals.
     let impropers = enumerate_impropers(system, &adj, ff_params);
