@@ -818,6 +818,8 @@ impl PySelection {
 // AMBER PRMTOP
 // ============================================================================
 
+/// A Topology. Python keeps the historical class name `AmberTopology`
+/// so existing scripts keep working (ADR-0001: bindings only translate).
 #[pyclass(name = "AmberTopology")]
 struct PyTopology {
     inner: Topology,

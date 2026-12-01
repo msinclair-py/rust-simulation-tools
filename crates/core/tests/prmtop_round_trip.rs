@@ -253,3 +253,23 @@ fn tleap_reference_prmtops_survive_parse_write_parse() {
         assert_same(&top, &back);
     }
 }
+
+#[test]
+fn improper_on_atom_0_is_refused_when_swapping_would_flip_its_energy() {
+    let build = |phase: f64| {
+        let mut b = TopologyBuilder::new("improper");
+        b.set_lj_table(LjTable::from_rmin_half_epsilon(&[(1.9, 0.1)]));
+        b.add_residue("R");
+        for a in 0..4 {
+            b.add_atom(atom(&format!("C{a}"), 6, 0, 0.0));
+        }
+        let ty = b.add_dihedral_type(DihedralType {
+            phase,
+            ..dtype(1.0, 2.0, 1.2, 2.0)
+        });
+        b.add_dihedral(dih(1, 2, 3, 0, ty, true, false));
+        b.build().unwrap()
+    };
+    assert!(write_prmtop_string(&build(std::f64::consts::PI)).is_ok());
+    assert!(write_prmtop_string(&build(std::f64::consts::FRAC_PI_2)).is_err());
+}

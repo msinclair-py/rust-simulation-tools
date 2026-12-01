@@ -95,8 +95,9 @@ pub struct Dihedral {
     pub ty: usize,
     /// An improper torsion (central atom `k`).
     pub improper: bool,
-    /// This term carries the scaled 1-4 nonbonded pair `(i, l)`. Exactly one
-    /// term per 1-4 pair should set it.
+    /// This term carries the scaled 1-4 nonbonded pair `(i, l)`. One term
+    /// per 1-4 pair should set it; if several do, the first one's scaling
+    /// is used and the pair is still computed once.
     pub calc_14: bool,
 }
 
@@ -501,7 +502,10 @@ impl Topology {
     /// parameter types, and the residues the atoms belong to; drops the box.
     ///
     /// `atoms` must be distinct; a new residue starts wherever consecutive
-    /// atoms come from different residues.
+    /// atoms come from different residues. Exclusions are re-derived from
+    /// the bonds that survive, so two kept atoms joined only through a
+    /// dropped atom are no longer excluded: subset whole molecules or
+    /// residues to keep the original physics.
     pub fn subset(&self, atoms: &[usize]) -> Result<Topology, String> {
         if let Some(&bad) = atoms.iter().find(|&&a| a >= self.n_atoms()) {
             return Err(format!("subset atom {bad} out of range"));

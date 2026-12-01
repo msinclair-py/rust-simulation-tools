@@ -399,3 +399,14 @@ impl Sections {
         Ok(values)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::AMBER_CHARGE_FACTOR;
+    use crate::units::COULOMB_KCAL_ANGSTROM;
+
+    #[test]
+    fn coulomb_constant_is_the_square_of_the_prmtop_charge_factor() {
+        assert!((AMBER_CHARGE_FACTOR * AMBER_CHARGE_FACTOR - COULOMB_KCAL_ANGSTROM).abs() < 1e-9);
+    }
+}

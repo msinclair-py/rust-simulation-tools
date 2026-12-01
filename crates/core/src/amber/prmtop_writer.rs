@@ -60,7 +60,7 @@ impl Encoded {
             list.extend([c(a.i), c(a.j), c(a.k), a.ty as i32 + 1]);
         }
         for d in top.dihedrals() {
-            let [i, j, k, l] = sign_encodable(d)?;
+            let [i, j, k, l] = sign_encodable(d, top.dihedral_types()[d.ty].phase)?;
             let ak = if d.calc_14 { c(k) } else { -c(k) };
             let al = if d.improper { -c(l) } else { c(l) };
             let list = if has_h(&[i, j, k, l]) {
@@ -77,18 +77,22 @@ impl Encoded {
 /// The dihedral's atoms in an order where no atom that must carry a sign
 /// flag (k when there is no 1-4 pair, l for an improper) is atom 0, which
 /// has no sign. A proper torsion may be reversed; an improper may swap its
-/// outer atoms i and l (cos(nφ) with phase 0/π is even in φ), as tleap does.
-fn sign_encodable(d: &Dihedral) -> Result<[usize; 4], String> {
+/// outer atoms i and l, as tleap does, but only when its phase is 0 or π:
+/// the swap negates φ, and cos(nφ - phase) is even in φ only then.
+fn sign_encodable(d: &Dihedral, phase: f64) -> Result<[usize; 4], String> {
     let needs_sign = |k: usize, l: usize| (!d.calc_14 && k == 0) || (d.improper && l == 0);
     let forward = [d.i, d.j, d.k, d.l];
+    if !needs_sign(forward[2], forward[3]) {
+        return Ok(forward);
+    }
+    let even_in_phi = (phase.sin()).abs() < 1e-6;
     let other = if d.improper {
-        [d.l, d.j, d.k, d.i]
+        even_in_phi.then_some([d.l, d.j, d.k, d.i])
     } else {
-        [d.l, d.k, d.j, d.i]
+        Some([d.l, d.k, d.j, d.i])
     };
-    [forward, other]
-        .into_iter()
-        .find(|q| !needs_sign(q[2], q[3]))
+    other
+        .filter(|q| !needs_sign(q[2], q[3]))
         .ok_or_else(|| format!("dihedral {d:?} cannot be written: atom 0 needs a sign flag"))
 }
 
