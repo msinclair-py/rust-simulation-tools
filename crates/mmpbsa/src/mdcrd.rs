@@ -129,13 +129,14 @@ mod tests {
         )
         .expect("Failed to parse prmtop");
 
-        let mut reader = MdcrdReader::open(path, top.n_atoms, false).expect("Failed to open mdcrd");
+        let mut reader =
+            MdcrdReader::open(path, top.n_atoms(), false).expect("Failed to open mdcrd");
 
         // Read first frame
         let frame = reader.read_frame().expect("Failed to read frame");
         assert!(frame.is_some(), "Should have at least one frame");
         let (coords, box_dims) = frame.unwrap();
-        assert_eq!(coords.len(), top.n_atoms);
+        assert_eq!(coords.len(), top.n_atoms());
         assert!(box_dims.is_none(), "Test file has no box");
 
         // First atom coords should match the file header

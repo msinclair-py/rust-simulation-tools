@@ -13,7 +13,7 @@
 //! multiple force contributions (bonded, nonbonded, restraints) can be summed
 //! without intermediate zeroing.
 
-use rst_core::amber::prmtop::AmberTopology;
+use rst_core::topology::Topology;
 
 // ============================================================================
 // Vector helpers (inlined for hot-path performance)
@@ -84,16 +84,16 @@ fn sub_from(a: &mut [f64; 3], b: &[f64; 3]) {
 /// Force on atom j is the negative of force on atom i (Newton's third law).
 #[inline]
 fn compute_bond_forces(
-    topology: &AmberTopology,
+    topology: &Topology,
     positions: &[[f64; 3]],
     forces: &mut [[f64; 3]],
 ) -> f64 {
     let mut energy = 0.0;
 
-    for (bond_idx, &(ai, aj)) in topology.bonds.iter().enumerate() {
-        let type_idx = topology.bond_types[bond_idx];
-        let k = topology.bond_force_constants[type_idx];
-        let r_eq = topology.bond_equil_values[type_idx];
+    for b in topology.bonds() {
+        let (ai, aj) = (b.i, b.j);
+        let t = topology.bond_types()[b.ty];
+        let (k, r_eq) = (t.k, t.r0);
 
         let rij = vec_sub(&positions[ai], &positions[aj]);
         let r = norm_sq(&rij).sqrt();
@@ -141,15 +141,16 @@ fn compute_bond_forces(
 /// and similarly for pos_k by symmetry.
 #[inline]
 fn compute_angle_forces(
-    topology: &AmberTopology,
+    topology: &Topology,
     positions: &[[f64; 3]],
     forces: &mut [[f64; 3]],
 ) -> f64 {
     let mut energy = 0.0;
 
-    for &(ai, aj, ak, type_idx) in &topology.angles {
-        let ka = topology.angle_force_constants[type_idx];
-        let theta_eq = topology.angle_equil_values[type_idx];
+    for a in topology.angles() {
+        let (ai, aj, ak) = (a.i, a.j, a.k);
+        let t = topology.angle_types()[a.ty];
+        let (ka, theta_eq) = (t.k, t.theta0);
 
         // Vectors from central atom j to end atoms i and k
         let rji = vec_sub(&positions[ai], &positions[aj]);
@@ -242,16 +243,16 @@ fn compute_angle_forces(
 /// two plane normals m and n.
 #[inline]
 fn compute_dihedral_forces(
-    topology: &AmberTopology,
+    topology: &Topology,
     positions: &[[f64; 3]],
     forces: &mut [[f64; 3]],
 ) -> f64 {
     let mut energy = 0.0;
 
-    for &(ai, aj, ak, al, type_idx, _ignore_14) in &topology.dihedrals {
-        let pk = topology.dihedral_force_constants[type_idx];
-        let pn = topology.dihedral_periodicities[type_idx];
-        let gamma = topology.dihedral_phases[type_idx];
+    for d in topology.dihedrals() {
+        let (ai, aj, ak, al) = (d.i, d.j, d.k, d.l);
+        let t = topology.dihedral_types()[d.ty];
+        let (pk, pn, gamma) = (t.k, t.periodicity, t.phase);
 
         // Bond vectors
         let b1 = vec_sub(&positions[aj], &positions[ai]);
@@ -384,7 +385,7 @@ fn compute_dihedral_forces(
 /// Panics if `positions` or `forces` have fewer elements than the number of
 /// atoms referenced by the topology bond/angle/dihedral lists.
 pub fn compute_bonded_forces(
-    topology: &AmberTopology,
+    topology: &Topology,
     positions: &[[f64; 3]],
     forces: &mut [[f64; 3]],
 ) -> f64 {
@@ -402,59 +403,80 @@ pub fn compute_bonded_forces(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use rst_core::topology::{
+        Angle, AngleType, Atom, Bond, BondType, Dihedral, DihedralType, LjTable, TopologyBuilder,
+    };
 
-    /// Build a minimal empty topology suitable for populating in tests.
-    fn minimal_topology() -> AmberTopology {
-        AmberTopology {
-            n_atoms: 0,
-            n_residues: 0,
-            n_types: 0,
-            atom_names: vec![],
-            atom_type_indices: vec![],
-            charges: vec![],
-            charges_amber: vec![],
-            residue_labels: vec![],
-            residue_pointers: vec![],
-            lj_sigma: Arc::new(vec![]),
-            lj_epsilon: Arc::new(vec![]),
-            atom_sigmas: vec![],
-            atom_epsilons: vec![],
-            bonds: vec![],
-            bond_types: vec![],
-            masses: vec![],
-            radii: vec![],
-            screen: vec![],
-            bond_force_constants: Arc::new(vec![]),
-            bond_equil_values: Arc::new(vec![]),
-            angle_force_constants: Arc::new(vec![]),
-            angle_equil_values: Arc::new(vec![]),
-            dihedral_force_constants: Arc::new(vec![]),
-            dihedral_periodicities: Arc::new(vec![]),
-            dihedral_phases: Arc::new(vec![]),
-            angles: vec![],
-            dihedrals: vec![],
-            num_excluded_atoms: vec![],
-            excluded_atoms_list: vec![],
-            scee_scale_factor: 1.2,
-            scnb_scale_factor: 2.0,
-            lj_acoef: Arc::new(vec![]),
-            lj_bcoef: Arc::new(vec![]),
-            nb_parm_index: Arc::new(vec![]),
-            cmap_grids: Default::default(),
-            cmaps: Vec::new(),
+    /// (i, j, k_bond, r0)
+    type BondSpec = (usize, usize, f64, f64);
+    /// (i, j, k, k_theta, theta0)
+    type AngleSpec = (usize, usize, usize, f64, f64);
+    /// (i, j, k, l, pk, periodicity, phase)
+    type DihedralSpec = (usize, usize, usize, usize, f64, f64, f64);
+
+    /// A topology of `n_atoms` atoms with the given terms, each with its own
+    /// parameter type.
+    fn topology(
+        n_atoms: usize,
+        bonds: &[BondSpec],
+        angles: &[AngleSpec],
+        dihedrals: &[DihedralSpec],
+    ) -> Topology {
+        let mut b = TopologyBuilder::new("bonded test");
+        b.set_lj_table(LjTable::from_rmin_half_epsilon(&[(0.0, 0.0)]));
+        if n_atoms > 0 {
+            b.add_residue("RES");
         }
+        for a in 0..n_atoms {
+            b.add_atom(Atom {
+                name: format!("A{a}"),
+                amber_type: "CT".into(),
+                lj_type: 0,
+                charge: 0.0,
+                atomic_number: 6,
+                mass: 12.0,
+                radius: 0.0,
+                screen: 0.0,
+            });
+        }
+        for &(i, j, k, r0) in bonds {
+            let ty = b.add_bond_type(BondType { k, r0 });
+            b.add_bond(Bond { i, j, ty });
+        }
+        for &(i, j, k, ka, theta0) in angles {
+            let ty = b.add_angle_type(AngleType { k: ka, theta0 });
+            b.add_angle(Angle { i, j, k, ty });
+        }
+        for &(i, j, k, l, pk, periodicity, phase) in dihedrals {
+            let ty = b.add_dihedral_type(DihedralType {
+                k: pk,
+                periodicity,
+                phase,
+                scee: 1.2,
+                scnb: 2.0,
+            });
+            b.add_dihedral(Dihedral {
+                i,
+                j,
+                k,
+                l,
+                ty,
+                improper: false,
+                calc_14: false,
+            });
+        }
+        b.build().unwrap()
     }
 
     /// Numerically differentiate energy with respect to a single coordinate
     /// using central differences. Returns the negative gradient (i.e. force).
     #[allow(clippy::type_complexity)]
     fn numerical_force(
-        topology: &AmberTopology,
+        topology: &Topology,
         positions: &[[f64; 3]],
         atom: usize,
         dim: usize,
-        energy_fn: fn(&AmberTopology, &[[f64; 3]], &mut [[f64; 3]]) -> f64,
+        energy_fn: fn(&Topology, &[[f64; 3]], &mut [[f64; 3]]) -> f64,
     ) -> f64 {
         let h = 1e-6;
         let n = positions.len();
@@ -479,12 +501,7 @@ mod tests {
 
     #[test]
     fn bond_energy_stretched() {
-        let mut top = minimal_topology();
-        top.n_atoms = 2;
-        top.bonds = vec![(0, 1)];
-        top.bond_types = vec![0];
-        top.bond_force_constants = Arc::new(vec![300.0]);
-        top.bond_equil_values = Arc::new(vec![1.5]);
+        let top = topology(2, &[(0, 1, 300.0, 1.5)], &[], &[]);
 
         let positions = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
         let mut forces = [[0.0; 3]; 2];
@@ -509,12 +526,7 @@ mod tests {
 
     #[test]
     fn bond_energy_at_equilibrium() {
-        let mut top = minimal_topology();
-        top.n_atoms = 2;
-        top.bonds = vec![(0, 1)];
-        top.bond_types = vec![0];
-        top.bond_force_constants = Arc::new(vec![300.0]);
-        top.bond_equil_values = Arc::new(vec![1.5]);
+        let top = topology(2, &[(0, 1, 300.0, 1.5)], &[], &[]);
 
         let positions = [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]];
         let mut forces = [[0.0; 3]; 2];
@@ -530,12 +542,7 @@ mod tests {
 
     #[test]
     fn bond_force_numerical_gradient() {
-        let mut top = minimal_topology();
-        top.n_atoms = 2;
-        top.bonds = vec![(0, 1)];
-        top.bond_types = vec![0];
-        top.bond_force_constants = Arc::new(vec![317.0]);
-        top.bond_equil_values = Arc::new(vec![1.522]);
+        let top = topology(2, &[(0, 1, 317.0, 1.522)], &[], &[]);
 
         // Off-axis bond
         let positions = [[0.3, 0.7, -0.2], [1.1, -0.4, 0.9]];
@@ -561,11 +568,7 @@ mod tests {
 
     #[test]
     fn angle_energy_right_angle() {
-        let mut top = minimal_topology();
-        top.n_atoms = 3;
-        top.angles = vec![(0, 1, 2, 0)];
-        top.angle_force_constants = Arc::new(vec![50.0]);
-        top.angle_equil_values = Arc::new(vec![std::f64::consts::PI]); // eq = 180 degrees
+        let top = topology(3, &[], &[(0, 1, 2, 50.0, std::f64::consts::PI)], &[]);
 
         // 90-degree angle
         let positions = [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
@@ -581,11 +584,7 @@ mod tests {
 
     #[test]
     fn angle_force_numerical_gradient() {
-        let mut top = minimal_topology();
-        top.n_atoms = 3;
-        top.angles = vec![(0, 1, 2, 0)];
-        top.angle_force_constants = Arc::new(vec![80.0]);
-        top.angle_equil_values = Arc::new(vec![1.9]); // ~109 degrees
+        let top = topology(3, &[], &[(0, 1, 2, 80.0, 1.9)], &[]);
 
         let positions = [[1.0, 0.2, 0.1], [0.0, 0.0, 0.0], [-0.3, 0.8, 0.5]];
         let mut forces = [[0.0; 3]; 3];
@@ -606,12 +605,7 @@ mod tests {
 
     #[test]
     fn angle_force_zero_at_equilibrium() {
-        let mut top = minimal_topology();
-        top.n_atoms = 3;
-        top.angles = vec![(0, 1, 2, 0)];
-        top.angle_force_constants = Arc::new(vec![80.0]);
-        // Equilibrium at 90 degrees
-        top.angle_equil_values = Arc::new(vec![std::f64::consts::FRAC_PI_2]);
+        let top = topology(3, &[], &[(0, 1, 2, 80.0, std::f64::consts::FRAC_PI_2)], &[]);
 
         // Exact 90-degree angle
         let positions = [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
@@ -636,12 +630,7 @@ mod tests {
 
     #[test]
     fn dihedral_force_numerical_gradient() {
-        let mut top = minimal_topology();
-        top.n_atoms = 4;
-        top.dihedrals = vec![(0, 1, 2, 3, 0, false)];
-        top.dihedral_force_constants = Arc::new(vec![2.5]);
-        top.dihedral_periodicities = Arc::new(vec![2.0]);
-        top.dihedral_phases = Arc::new(vec![std::f64::consts::PI]);
+        let top = topology(4, &[], &[], &[(0, 1, 2, 3, 2.5, 2.0, std::f64::consts::PI)]);
 
         // Non-trivial geometry with b1.b2 != 0 and b3.b2 != 0
         let positions = [
@@ -668,12 +657,7 @@ mod tests {
 
     #[test]
     fn dihedral_energy_trans() {
-        let mut top = minimal_topology();
-        top.n_atoms = 4;
-        top.dihedrals = vec![(0, 1, 2, 3, 0, false)];
-        top.dihedral_force_constants = Arc::new(vec![1.0]);
-        top.dihedral_periodicities = Arc::new(vec![1.0]);
-        top.dihedral_phases = Arc::new(vec![0.0]);
+        let top = topology(4, &[], &[], &[(0, 1, 2, 3, 1.0, 1.0, 0.0)]);
 
         // Trans configuration: phi = PI
         // E = 1.0 * (1 + cos(1*PI - 0)) = 1 + (-1) = 0
@@ -701,12 +685,7 @@ mod tests {
         ];
 
         // Test term 1 alone (n=2)
-        let mut top1 = minimal_topology();
-        top1.n_atoms = 4;
-        top1.dihedrals = vec![(0, 1, 2, 3, 0, true)];
-        top1.dihedral_force_constants = Arc::new(vec![1.0]);
-        top1.dihedral_periodicities = Arc::new(vec![2.0]);
-        top1.dihedral_phases = Arc::new(vec![std::f64::consts::PI]);
+        let top1 = topology(4, &[], &[], &[(0, 1, 2, 3, 1.0, 2.0, std::f64::consts::PI)]);
 
         let mut f1 = [[0.0; 3]; 4];
         compute_dihedral_forces(&top1, &positions, &mut f1);
@@ -723,12 +702,7 @@ mod tests {
         }
 
         // Test term 2 alone (n=3)
-        let mut top2 = minimal_topology();
-        top2.n_atoms = 4;
-        top2.dihedrals = vec![(0, 1, 2, 3, 0, false)];
-        top2.dihedral_force_constants = Arc::new(vec![0.5]);
-        top2.dihedral_periodicities = Arc::new(vec![3.0]);
-        top2.dihedral_phases = Arc::new(vec![0.0]);
+        let top2 = topology(4, &[], &[], &[(0, 1, 2, 3, 0.5, 3.0, 0.0)]);
 
         let mut f2 = [[0.0; 3]; 4];
         compute_dihedral_forces(&top2, &positions, &mut f2);
@@ -745,12 +719,15 @@ mod tests {
         }
 
         // Test both terms combined
-        let mut top = minimal_topology();
-        top.n_atoms = 4;
-        top.dihedrals = vec![(0, 1, 2, 3, 0, true), (0, 1, 2, 3, 1, false)];
-        top.dihedral_force_constants = Arc::new(vec![1.0, 0.5]);
-        top.dihedral_periodicities = Arc::new(vec![2.0, 3.0]);
-        top.dihedral_phases = Arc::new(vec![std::f64::consts::PI, 0.0]);
+        let top = topology(
+            4,
+            &[],
+            &[],
+            &[
+                (0, 1, 2, 3, 1.0, 2.0, std::f64::consts::PI),
+                (0, 1, 2, 3, 0.5, 3.0, 0.0),
+            ],
+        );
 
         let mut forces = [[0.0; 3]; 4];
         compute_dihedral_forces(&top, &positions, &mut forces);
@@ -775,12 +752,7 @@ mod tests {
 
     #[test]
     fn compute_bonded_forces_accumulates() {
-        let mut top = minimal_topology();
-        top.n_atoms = 2;
-        top.bonds = vec![(0, 1)];
-        top.bond_types = vec![0];
-        top.bond_force_constants = Arc::new(vec![300.0]);
-        top.bond_equil_values = Arc::new(vec![1.5]);
+        let top = topology(2, &[(0, 1, 300.0, 1.5)], &[], &[]);
 
         let positions = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
 
@@ -802,19 +774,12 @@ mod tests {
     #[test]
     fn bonded_force_translational_invariance() {
         // Total bonded force on the system should be zero (no net translation)
-        let mut top = minimal_topology();
-        top.n_atoms = 4;
-        top.bonds = vec![(0, 1), (1, 2), (2, 3)];
-        top.bond_types = vec![0, 0, 0];
-        top.bond_force_constants = Arc::new(vec![300.0]);
-        top.bond_equil_values = Arc::new(vec![1.5]);
-        top.angles = vec![(0, 1, 2, 0), (1, 2, 3, 0)];
-        top.angle_force_constants = Arc::new(vec![80.0]);
-        top.angle_equil_values = Arc::new(vec![1.91]); // ~109.5 degrees
-        top.dihedrals = vec![(0, 1, 2, 3, 0, false)];
-        top.dihedral_force_constants = Arc::new(vec![2.0]);
-        top.dihedral_periodicities = Arc::new(vec![3.0]);
-        top.dihedral_phases = Arc::new(vec![0.0]);
+        let top = topology(
+            4,
+            &[(0, 1, 300.0, 1.5), (1, 2, 300.0, 1.5), (2, 3, 300.0, 1.5)],
+            &[(0, 1, 2, 80.0, 1.91), (1, 2, 3, 80.0, 1.91)],
+            &[(0, 1, 2, 3, 2.0, 3.0, 0.0)],
+        );
 
         let positions = [
             [0.0, 0.0, 0.0],
@@ -842,7 +807,7 @@ mod tests {
 
     #[test]
     fn empty_topology_returns_zero() {
-        let top = minimal_topology();
+        let top = topology(0, &[], &[], &[]);
         let positions: &[[f64; 3]] = &[];
         let mut forces: Vec<[f64; 3]> = vec![];
         let energy = compute_bonded_forces(&top, positions, &mut forces);

@@ -25,7 +25,7 @@
 use std::path::Path;
 
 use rst_core::amber::inpcrd_writer::{write_inpcrd, InpcrdData};
-use rst_core::amber::prmtop_writer::{write_prmtop, PrmtopData};
+use rst_core::amber::prmtop_writer::write_prmtop;
 use rst_core::element;
 use rst_core::forcefield::atom_types::element_from_type;
 use rst_core::forcefield::loader::LoadedForceField;
@@ -34,9 +34,10 @@ use rst_core::mmcif::{parse_mmcif_file, CifStructure};
 use rst_core::mol2::{parse_mol2_file, Mol2Molecule};
 use rst_core::pdb::{parse_pdb_file, PdbStructure};
 use rst_core::pdb_writer::{write_pdb, PdbCryst1, PdbWriteAtom, PdbWriteData};
+use rst_core::topology::Topology;
 
 use crate::ions::{add_ions, IonConfig, IonCount};
-use crate::parameterize::{generate_inpcrd_data, generate_prmtop_data};
+use crate::parameterize::{build_topology, generate_inpcrd_data};
 use crate::solvate::{solvate_box, SolvateConfig};
 use crate::system::{Atom, System};
 
@@ -336,13 +337,13 @@ impl SystemBuilder {
             .and_then(|n| n.to_str())
             .unwrap_or("system");
 
-        let prmtop_data = self.parameterize(system, title)?;
+        let topology = self.parameterize(system, title)?;
         let inpcrd_data = generate_inpcrd_data(system, title);
 
         let prmtop_path = base_path.with_extension("prmtop");
         let inpcrd_path = base_path.with_extension("inpcrd");
 
-        write_prmtop(&prmtop_data, &prmtop_path)?;
+        write_prmtop(&topology, &prmtop_path)?;
         write_inpcrd(&inpcrd_data, &inpcrd_path)?;
 
         log::info!(
@@ -361,8 +362,8 @@ impl SystemBuilder {
             .file_stem()
             .and_then(|n| n.to_str())
             .unwrap_or("system");
-        let prmtop_data = self.parameterize(system, title)?;
-        write_prmtop(&prmtop_data, path)
+        let topology = self.parameterize(system, title)?;
+        write_prmtop(&topology, path)
     }
 
     /// Write only the inpcrd file.
@@ -381,11 +382,10 @@ impl SystemBuilder {
         write_pdb(&pdb_data, path)
     }
 
-    /// Run the parameterization pipeline and return the raw prmtop data.
-    ///
-    /// This is useful when you want to inspect the topology before writing.
-    pub fn parameterize(&self, system: &System, title: &str) -> Result<PrmtopData, String> {
-        generate_prmtop_data(system, &self.ff.params, title)
+    /// Run the parameterization pipeline and return the system's Topology,
+    /// ready to minimize, analyse or write.
+    pub fn parameterize(&self, system: &System, title: &str) -> Result<Topology, String> {
+        build_topology(system, &self.ff.params, title)
     }
 
     /// Generate inpcrd data without writing to disk.

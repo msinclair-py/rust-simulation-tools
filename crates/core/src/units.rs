@@ -20,3 +20,6 @@ pub fn scale_coords(coords: &[[f64; 3]], factor: f64) -> Vec<[f64; 3]> {
         .map(|c| [c[0] * factor, c[1] * factor, c[2] * factor])
         .collect()
 }
+
+/// AMBER's Coulomb constant, kcal·Å/(mol·e²): 18.2223².
+pub const COULOMB_KCAL_ANGSTROM: f64 = 332.05221729;

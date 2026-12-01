@@ -13,13 +13,14 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use rst_core::amber::inpcrd::parse_inpcrd;
-use rst_core::amber::prmtop::{parse_prmtop, AmberTopology};
+use rst_core::amber::prmtop::parse_prmtop;
 use rst_core::fingerprint::{compute_fingerprints_from_residues, PartnerData, ResidueData};
 use rst_core::kabsch::kabsch_align;
 use rst_core::sasa::{get_vdw_radius, SASAEngine};
 use rst_core::selection::Selection;
+use rst_core::topology::{AtomSelection, Topology};
 use rst_core::trajectory::dcd::{read_dcd_header, DcdReader};
-use rst_core::units::{scale_coords, ANGSTROM_TO_NM, NM_TO_ANGSTROM};
+use rst_core::units::{scale_coords, ANGSTROM_TO_NM, KCAL_TO_KJ, NM_TO_ANGSTROM};
 use rst_core::wrapping::unwrap_system;
 
 use rst_ipsae::{ChainType, ScoringParams};
@@ -39,7 +40,6 @@ use rst_mmpbsa::mdcrd::MdcrdReader;
 use rst_mmpbsa::mm_energy;
 use rst_mmpbsa::pb_energy::{self, PbParams};
 use rst_mmpbsa::sa_energy::{self, SaParams};
-use rst_mmpbsa::subsystem;
 
 // ============================================================================
 // Helper: convert ndarray3 to Vec<Vec<[f64;3]>>
@@ -468,7 +468,7 @@ fn calculate_total_sasa(
 #[pyo3(name = "compute_sasa_from_topology", signature = (topology, coordinates, probe_radius=1.4, n_sphere_points=960))]
 fn compute_sasa_from_topology_py<'py>(
     py: Python<'py>,
-    topology: &PyAmberTopology,
+    topology: &PyTopology,
     coordinates: PyReadonlyArray2<'py, f64>,
     probe_radius: f64,
     n_sphere_points: usize,
@@ -478,7 +478,7 @@ fn compute_sasa_from_topology_py<'py>(
 
     let engine = SASAEngine::new(
         &coords_vec,
-        &topology.inner.radii,
+        topology.inner.radii(),
         &residue_indices,
         probe_radius,
         n_sphere_points,
@@ -505,7 +505,7 @@ fn compute_sasa_from_topology_py<'py>(
 #[pyo3(name = "compute_sasa_trajectory_from_topology", signature = (topology, trajectory, probe_radius=1.4, n_sphere_points=960))]
 fn compute_sasa_trajectory_from_topology_py<'py>(
     py: Python<'py>,
-    topology: &PyAmberTopology,
+    topology: &PyTopology,
     trajectory: PyReadonlyArray3<'py, f64>,
     probe_radius: f64,
     n_sphere_points: usize,
@@ -533,7 +533,7 @@ fn compute_sasa_trajectory_from_topology_py<'py>(
 
         let engine = SASAEngine::new(
             &coords,
-            &topology.inner.radii,
+            topology.inner.radii(),
             &residue_indices,
             probe_radius,
             n_sphere_points,
@@ -819,42 +819,44 @@ impl PySelection {
 // ============================================================================
 
 #[pyclass(name = "AmberTopology")]
-struct PyAmberTopology {
-    inner: AmberTopology,
+struct PyTopology {
+    inner: Topology,
 }
 
 #[pymethods]
-impl PyAmberTopology {
+impl PyTopology {
     #[getter]
     fn n_atoms(&self) -> usize {
-        self.inner.n_atoms
+        self.inner.n_atoms()
     }
 
     #[getter]
     fn n_residues(&self) -> usize {
-        self.inner.n_residues
+        self.inner.n_residues()
     }
 
     #[getter]
     fn atom_names<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        PyList::new_bound(py, &self.inner.atom_names)
+        PyList::new_bound(py, self.inner.atom_names())
     }
 
     #[getter]
     fn residue_labels<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        PyList::new_bound(py, &self.inner.residue_labels)
+        PyList::new_bound(py, self.inner.residue_labels())
     }
 
     fn charges<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec_bound(py, self.inner.charges.clone())
+        PyArray1::from_vec_bound(py, self.inner.charges().to_vec())
     }
 
+    /// Per-atom LJ σ in nm.
     fn sigmas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec_bound(py, self.inner.atom_sigmas.clone())
+        PyArray1::from_vec_bound(py, lj_nm_kj(&self.inner).0)
     }
 
+    /// Per-atom LJ ε in kJ/mol.
     fn epsilons<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec_bound(py, self.inner.atom_epsilons.clone())
+        PyArray1::from_vec_bound(py, lj_nm_kj(&self.inner).1)
     }
 
     fn atom_residue_indices<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
@@ -877,7 +879,7 @@ impl PyAmberTopology {
     fn residue_pointers<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
         let ptrs: Vec<i64> = self
             .inner
-            .residue_pointers
+            .residue_starts()
             .iter()
             .map(|&x| x as i64)
             .collect();
@@ -983,7 +985,7 @@ impl PyAmberTopology {
     }
 
     fn bonds(&self) -> Vec<(usize, usize)> {
-        self.inner.bonds.clone()
+        self.inner.bonds().iter().map(|b| (b.i, b.j)).collect()
     }
 
     fn get_bonds_for_residue(&self, residue_idx: usize) -> PyResult<Vec<(usize, usize)>> {
@@ -999,11 +1001,22 @@ impl PyAmberTopology {
     }
 }
 
+/// Per-atom LJ (σ in nm, ε in kJ/mol): the units the Python API and the
+/// fingerprint calculation promise (ADR-0002).
+fn lj_nm_kj(top: &Topology) -> (Vec<f64>, Vec<f64>) {
+    (0..top.n_atoms())
+        .map(|i| {
+            let (sigma, epsilon) = top.lj_sigma_epsilon(i);
+            (sigma * ANGSTROM_TO_NM, epsilon * KCAL_TO_KJ)
+        })
+        .unzip()
+}
+
 #[pyfunction]
 #[pyo3(name = "read_prmtop")]
-fn read_prmtop_py(path: &str) -> PyResult<PyAmberTopology> {
+fn read_prmtop_py(path: &str) -> PyResult<PyTopology> {
     let inner = parse_prmtop(path).map_err(PyIOError::new_err)?;
-    Ok(PyAmberTopology { inner })
+    Ok(PyTopology { inner })
 }
 
 // ============================================================================
@@ -1187,14 +1200,17 @@ enum PyFingerprintMode {
 
 #[pyclass(name = "FingerprintSession")]
 struct PyFingerprintSession {
-    topology: AmberTopology,
+    topology: Topology,
+    /// Per-atom LJ σ (nm) and ε (kJ/mol) for the fingerprint calculation.
+    fp_sigmas: Vec<f64>,
+    fp_epsilons: Vec<f64>,
     dcd_reader: Option<DcdReader>,
     target_residues: Vec<usize>,
     binder_residues: Vec<usize>,
     fingerprint_mode: PyFingerprintMode,
     return_residue_names: bool,
     // Cached selections
-    target_selection: Option<rst_core::amber::prmtop::AtomSelection>,
+    target_selection: Option<AtomSelection>,
     binder_atom_indices: Vec<usize>,
 }
 
@@ -1215,8 +1231,11 @@ impl PyFingerprintSession {
             None
         };
 
+        let (fp_sigmas, fp_epsilons) = lj_nm_kj(&topology);
         Ok(PyFingerprintSession {
             topology,
+            fp_sigmas,
+            fp_epsilons,
             dcd_reader,
             target_residues: Vec::new(),
             binder_residues: Vec::new(),
@@ -1310,9 +1329,9 @@ impl PyFingerprintSession {
                     let atom_indices = &selection.atom_indices[start..end];
                     let residue = ResidueData::from_global_indices(
                         &positions,
-                        &self.topology.charges,
-                        &self.topology.atom_sigmas,
-                        &self.topology.atom_epsilons,
+                        self.topology.charges(),
+                        &self.fp_sigmas,
+                        &self.fp_epsilons,
                         atom_indices,
                     );
                     residues.push(residue);
@@ -1333,9 +1352,9 @@ impl PyFingerprintSession {
                     let atom_indices = &binder_selection.atom_indices[start..end];
                     let residue = ResidueData::from_global_indices(
                         &positions,
-                        &self.topology.charges,
-                        &self.topology.atom_sigmas,
-                        &self.topology.atom_epsilons,
+                        self.topology.charges(),
+                        &self.fp_sigmas,
+                        &self.fp_epsilons,
                         atom_indices,
                     );
                     residues.push(residue);
@@ -1348,9 +1367,9 @@ impl PyFingerprintSession {
 
         let partner = PartnerData::new(
             &positions,
-            &self.topology.charges,
-            &self.topology.atom_sigmas,
-            &self.topology.atom_epsilons,
+            self.topology.charges(),
+            &self.fp_sigmas,
+            &self.fp_epsilons,
             &partner_indices,
         );
 
@@ -1366,7 +1385,7 @@ impl PyFingerprintSession {
             };
             let labels: Vec<&str> = indices
                 .iter()
-                .filter_map(|&i| self.topology.residue_labels.get(i).map(|s| s.as_str()))
+                .filter_map(|&i| self.topology.residue_labels().get(i).map(|s| s.as_str()))
                 .collect();
             let names = PyList::new_bound(py, &labels);
             Ok(Some((vdw_arr, elec_arr, names).into_py(py)))
@@ -1387,12 +1406,12 @@ impl PyFingerprintSession {
 
     #[getter]
     fn n_atoms(&self) -> usize {
-        self.topology.n_atoms
+        self.topology.n_atoms()
     }
 
     #[getter]
     fn n_residues(&self) -> usize {
-        self.topology.n_residues
+        self.topology.n_residues()
     }
 
     #[getter]
@@ -1424,7 +1443,7 @@ impl PyFingerprintSession {
         };
         let labels: Vec<&str> = indices
             .iter()
-            .filter_map(|&i| self.topology.residue_labels.get(i).map(|s| s.as_str()))
+            .filter_map(|&i| self.topology.residue_labels().get(i).map(|s| s.as_str()))
             .collect();
         PyList::new_bound(py, &labels)
     }
@@ -1460,7 +1479,7 @@ impl PyFingerprintSession {
         let labels: Vec<&str> = self
             .binder_residues
             .iter()
-            .filter_map(|&i| self.topology.residue_labels.get(i).map(|s| s.as_str()))
+            .filter_map(|&i| self.topology.residue_labels().get(i).map(|s| s.as_str()))
             .collect();
         PyList::new_bound(py, &labels)
     }
@@ -1471,7 +1490,7 @@ impl PyFingerprintSession {
         let labels: Vec<&str> = self
             .target_residues
             .iter()
-            .filter_map(|&i| self.topology.residue_labels.get(i).map(|s| s.as_str()))
+            .filter_map(|&i| self.topology.residue_labels().get(i).map(|s| s.as_str()))
             .collect();
         PyList::new_bound(py, &labels)
     }
@@ -2095,7 +2114,7 @@ impl PyMdcrdReader {
 #[pyfunction]
 #[pyo3(name = "compute_mm_energy")]
 fn compute_mm_energy_py(
-    topology: &PyAmberTopology,
+    topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
 ) -> PyResult<PyMmEnergy> {
     let coords_nm = array2_to_coords(&coords.as_array());
@@ -2107,7 +2126,7 @@ fn compute_mm_energy_py(
 #[pyfunction]
 #[pyo3(name = "compute_gb_energy", signature = (topology, coords, gb_params=None))]
 fn compute_gb_energy_py(
-    topology: &PyAmberTopology,
+    topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     gb_params: Option<&PyGbParams>,
 ) -> PyResult<PyGbEnergy> {
@@ -2121,7 +2140,7 @@ fn compute_gb_energy_py(
 #[pyfunction]
 #[pyo3(name = "compute_sa_energy", signature = (topology, coords, sa_params=None))]
 fn compute_sa_energy_py(
-    topology: &PyAmberTopology,
+    topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     sa_params: Option<&PySaParams>,
 ) -> PyResult<PySaEnergy> {
@@ -2160,7 +2179,7 @@ fn compute_binding_energy_py(
     start_frame: usize,
     end_frame: usize,
 ) -> PyResult<PyBindingResult> {
-    let topo = if let Ok(t) = topology.extract::<PyRef<PyAmberTopology>>() {
+    let topo = if let Ok(t) = topology.extract::<PyRef<PyTopology>>() {
         t.inner.clone()
     } else if let Ok(path) = topology.extract::<&str>() {
         parse_prmtop(path).map_err(PyIOError::new_err)?
@@ -2192,7 +2211,7 @@ fn compute_binding_energy_py(
 #[pyfunction]
 #[pyo3(name = "compute_binding_energy_single_frame", signature = (topology, coords, receptor_residues, ligand_residues, gb_params=None, pb_params=None, sa_params=None))]
 fn compute_binding_energy_single_frame_py(
-    topology: &PyAmberTopology,
+    topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     receptor_residues: Vec<usize>,
     ligand_residues: Vec<usize>,
@@ -2220,7 +2239,7 @@ fn compute_binding_energy_single_frame_py(
 #[pyfunction]
 #[pyo3(name = "decompose_binding_energy", signature = (topology, coords, receptor_residues, ligand_residues, gb_params=None, sa_params=None))]
 fn decompose_binding_energy_py(
-    topology: &PyAmberTopology,
+    topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     receptor_residues: Vec<usize>,
     ligand_residues: Vec<usize>,
@@ -2282,7 +2301,7 @@ impl PyPbEnergy {
 #[pyfunction]
 #[pyo3(name = "compute_pb_energy", signature = (topology, coords, pb_params=None, solute_residues=None))]
 fn compute_pb_energy_py(
-    topology: &PyAmberTopology,
+    topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     pb_params: Option<&PyPbParams>,
     solute_residues: Option<Vec<usize>>,
@@ -2302,9 +2321,12 @@ fn compute_pb_energy_py(
 
 #[pyfunction]
 #[pyo3(name = "extract_subtopology")]
-fn extract_subtopology_py(topology: &PyAmberTopology, atom_indices: Vec<usize>) -> PyAmberTopology {
-    let inner = subsystem::extract_subtopology(&topology.inner, &atom_indices);
-    PyAmberTopology { inner }
+fn extract_subtopology_py(topology: &PyTopology, atom_indices: Vec<usize>) -> PyResult<PyTopology> {
+    let inner = topology
+        .inner
+        .subset(&atom_indices)
+        .map_err(PyValueError::new_err)?;
+    Ok(PyTopology { inner })
 }
 
 // ============================================================================
@@ -3049,7 +3071,7 @@ fn minimize_py(
 #[pyfunction]
 #[pyo3(name = "minimize_topology", signature = (topology, inpcrd_path, config=None, output=None))]
 fn minimize_topology_py(
-    topology: &PyAmberTopology,
+    topology: &PyTopology,
     inpcrd_path: &str,
     config: Option<&PyMinimizeConfig>,
     output: Option<&str>,
@@ -3105,7 +3127,7 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_fingerprints_py, m)?)?;
 
     // AMBER
-    m.add_class::<PyAmberTopology>()?;
+    m.add_class::<PyTopology>()?;
     m.add_class::<PySelection>()?;
     m.add_function(wrap_pyfunction!(read_prmtop_py, m)?)?;
     m.add_function(wrap_pyfunction!(read_inpcrd_py, m)?)?;

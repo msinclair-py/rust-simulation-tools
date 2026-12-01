@@ -10,7 +10,7 @@
 //! [`compute_forces`](ForceContext::compute_forces) entry point that zeros
 //! the force array and accumulates all contributions.
 
-use rst_core::amber::prmtop::AmberTopology;
+use rst_core::topology::Topology;
 
 use crate::bonded::compute_bonded_forces;
 use crate::neighbor_list::NeighborList;
@@ -124,7 +124,7 @@ impl ForceContext {
     /// * `cutoff` - Non-bonded cutoff in Angstroms.
     /// * `restraints` - Optional positional restraints.
     pub fn new(
-        topology: &AmberTopology,
+        topology: &Topology,
         positions: &[[f64; 3]],
         box_dims: Option<[f64; 3]>,
         cutoff: f64,
@@ -135,7 +135,7 @@ impl ForceContext {
         let (neighbor_list, pme, use_pbc) = if let Some(dims) = box_dims {
             let mut nlist = NeighborList::new(cutoff, NEIGHBOR_LIST_SKIN);
             nlist.build(positions, &dims);
-            let pme = PmeCalculator::new(dims, cutoff, topology.n_atoms, &topology.charges_amber);
+            let pme = PmeCalculator::new(dims, cutoff, topology.n_atoms(), &nb_params.charges);
             (nlist, Some(pme), true)
         } else {
             // Vacuum: create a placeholder neighbor list that won't be used.
@@ -175,7 +175,7 @@ impl ForceContext {
     /// The decomposed [`EnergyComponents`] for this evaluation.
     pub fn compute_forces(
         &mut self,
-        topology: &AmberTopology,
+        topology: &Topology,
         positions: &[[f64; 3]],
         box_dims: &Option<[f64; 3]>,
         forces: &mut [[f64; 3]],
@@ -224,7 +224,7 @@ impl ForceContext {
                 if let Some(ref mut pme) = self.pme {
                     components.elec_recip = pme.compute_reciprocal_forces(
                         positions,
-                        &topology.charges_amber,
+                        &self.nb_params.charges,
                         dims,
                         forces,
                     );

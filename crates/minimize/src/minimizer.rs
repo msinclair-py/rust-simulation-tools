@@ -14,7 +14,7 @@
 
 use log::info;
 
-use rst_core::amber::prmtop::AmberTopology;
+use rst_core::topology::Topology;
 
 use crate::config::MinimizeConfig;
 use crate::force::{EnergyComponents, ForceContext};
@@ -107,7 +107,7 @@ fn forces_norm(f: &[[f64; 3]]) -> f64 {
 /// inconsistency is detected.
 #[allow(clippy::ptr_arg)]
 pub fn minimize(
-    topology: &AmberTopology,
+    topology: &Topology,
     positions: &mut Vec<[f64; 3]>,
     box_dims: &mut Option<[f64; 3]>,
     config: &MinimizeConfig,
@@ -116,10 +116,11 @@ pub fn minimize(
     if n_atoms == 0 {
         return Err("Cannot minimize a system with zero atoms".to_string());
     }
-    if n_atoms != topology.n_atoms {
+    if n_atoms != topology.n_atoms() {
         return Err(format!(
             "Position count ({}) does not match topology atom count ({})",
-            n_atoms, topology.n_atoms
+            n_atoms,
+            topology.n_atoms()
         ));
     }
 
@@ -128,7 +129,7 @@ pub fn minimize(
         if config.restraint_weight > 0.0 {
             Some(PositionalRestraints::from_mask(
                 mask,
-                &topology.atom_names,
+                topology.atom_names(),
                 positions,
                 config.restraint_weight,
             ))

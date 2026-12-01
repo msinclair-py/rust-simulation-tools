@@ -1,9 +1,10 @@
 //! AMBER prmtop (topology) file writer.
 //!
-//! Writes AMBER7-format topology files compatible with sander, cpptraj,
-//! and the parser in [`super::prmtop`]. The input is a [`PrmtopData`] struct
-//! containing all raw parameter arrays produced by the system builder's
-//! parameterization pipeline.
+//! Serialises a [`Topology`] as an AMBER7-format prmtop readable by sander,
+//! ParmEd, cpptraj and [`super::prmtop`]. All of the format's encoding lives
+//! here: 1-based indices, coordinate-array (×3) atom indices, the
+//! hydrogen/heavy split of bonded terms, sign flags on dihedral atoms, and
+//! charges scaled by [`AMBER_CHARGE_FACTOR`].
 //!
 //! # Format overview
 //!
@@ -16,614 +17,284 @@ use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::Path;
 
-use super::prmtop::{CmapTerm, AMBER_CHARGE_FACTOR};
-use crate::forcefield::CmapGrid;
-
-// ============================================================================
-// Data Structures
-// ============================================================================
-
-/// All data needed to write a prmtop file.
-///
-/// Index conventions follow what the caller provides:
-/// - `atom_type_indices`: 0-based (written as 1-based)
-/// - `residue_pointers`: 0-based atom indices (written as 1-based)
-/// - `excluded_atoms_list`: 0-based atom indices (written as 1-based, 0 as placeholder)
-/// - `charges`: elementary charge units (multiplied by 18.2223 on write)
-/// - Topology lists (`bonds_inc_hydrogen`, etc.): already in AMBER coordinate-index
-///   form (atom_i*3, atom_j*3, type_1based) and written verbatim.
-pub struct PrmtopData {
-    pub title: String,
-    /// 4-char atom names, one per atom.
-    pub atom_names: Vec<String>,
-    /// Partial charges in elementary charge units.
-    pub charges: Vec<f64>,
-    /// Atomic numbers, one per atom.
-    pub atomic_numbers: Vec<i32>,
-    /// Atomic masses in amu, one per atom.
-    pub masses: Vec<f64>,
-    /// 0-based atom type index per atom.
-    pub atom_type_indices: Vec<usize>,
-    /// Number of excluded atoms per atom.
-    pub num_excluded_atoms: Vec<usize>,
-    /// Flat excluded-atoms list (0-based indices; 0 used as placeholder for no exclusions).
-    pub excluded_atoms_list: Vec<usize>,
-    /// Residue names, one per residue.
-    pub residue_labels: Vec<String>,
-    /// 0-based index of first atom in each residue.
-    pub residue_pointers: Vec<usize>,
-    /// AMBER atom type names (up to 4 chars), one per atom.
-    pub amber_atom_types: Vec<String>,
-
-    /// Number of unique atom types.
-    pub n_types: usize,
-    /// Nonbonded parameter index array, ntypes*ntypes elements (1-based).
-    pub nb_parm_index: Vec<i32>,
-
-    // Bond parameters (indexed by bond type)
-    pub bond_force_constants: Vec<f64>,
-    pub bond_equil_values: Vec<f64>,
-
-    // Angle parameters (indexed by angle type)
-    pub angle_force_constants: Vec<f64>,
-    /// Angle equilibrium values in radians.
-    pub angle_equil_values: Vec<f64>,
-
-    // Dihedral parameters (indexed by dihedral type)
-    pub dihedral_force_constants: Vec<f64>,
-    pub dihedral_periodicities: Vec<f64>,
-    /// Dihedral phases in radians.
-    pub dihedral_phases: Vec<f64>,
-    /// 1-4 electrostatic scaling factors, one per dihedral type.
-    pub scee_scale_factors: Vec<f64>,
-    /// 1-4 van der Waals scaling factors, one per dihedral type.
-    pub scnb_scale_factors: Vec<f64>,
-
-    // Lennard-Jones parameters
-    pub lj_acoef: Vec<f64>,
-    pub lj_bcoef: Vec<f64>,
-
-    // Topology lists: already in AMBER format (coordinate indices, 1-based types).
-    pub bonds_inc_hydrogen: Vec<i32>,
-    pub bonds_without_hydrogen: Vec<i32>,
-    pub angles_inc_hydrogen: Vec<i32>,
-    pub angles_without_hydrogen: Vec<i32>,
-    pub dihedrals_inc_hydrogen: Vec<i32>,
-    pub dihedrals_without_hydrogen: Vec<i32>,
-
-    /// Periodic box information. `None` means no periodic box (IFBOX=0).
-    pub box_info: Option<BoxInfo>,
-
-    /// Born radii per atom (Angstroms).
-    pub radii: Vec<f64>,
-    /// GB screening parameters per atom.
-    pub screen: Vec<f64>,
-
-    /// CMAP grids used by `cmaps`, in the order they are written.
-    pub cmap_grids: Vec<CmapGrid>,
-    /// CMAP terms (0-based atoms and grid index).
-    pub cmaps: Vec<CmapTerm>,
-}
-
-/// Periodic box and solvent information for the SOLVENT_POINTERS,
-/// ATOMS_PER_MOLECULE, and BOX_DIMENSIONS sections.
-pub struct BoxInfo {
-    /// Box angle beta in degrees (typically 90.0 for orthorhombic).
-    pub beta: f64,
-    /// Box dimensions [x, y, z] in Angstroms.
-    pub dimensions: [f64; 3],
-    /// Last solute residue index (1-based, written to SOLVENT_POINTERS[0]).
-    pub last_solute_residue: usize,
-    /// Number of atoms in each molecule.
-    pub atoms_per_molecule: Vec<usize>,
-    /// First solvent molecule index (1-based, written to SOLVENT_POINTERS[2]).
-    pub first_solvent_molecule: usize,
-    /// Number of extra points (virtual sites).
-    pub num_extra_points: usize,
-}
-
-// ============================================================================
-// Public API
-// ============================================================================
+use super::prmtop::AMBER_CHARGE_FACTOR;
+use crate::topology::{Dihedral, Topology};
 
 /// Write a prmtop file to disk.
-///
-/// # Errors
-///
-/// Returns `Err(String)` if the data is internally inconsistent (e.g. array
-/// length mismatches) or if the file cannot be written.
-pub fn write_prmtop(data: &PrmtopData, path: &Path) -> Result<(), String> {
-    let content = write_prmtop_string(data)?;
+pub fn write_prmtop(top: &Topology, path: &Path) -> Result<(), String> {
+    let content = write_prmtop_string(top)?;
     fs::write(path, content).map_err(|e| format!("Failed to write prmtop file: {}", e))
 }
 
+/// The bonded-term arrays in prmtop encoding, split by hydrogen content.
+#[derive(Default)]
+struct Encoded {
+    bonds_h: Vec<i32>,
+    bonds: Vec<i32>,
+    angles_h: Vec<i32>,
+    angles: Vec<i32>,
+    dihedrals_h: Vec<i32>,
+    dihedrals: Vec<i32>,
+}
+
+impl Encoded {
+    fn new(top: &Topology) -> Result<Self, String> {
+        let z = top.atomic_numbers();
+        let has_h = |atoms: &[usize]| atoms.iter().any(|&a| z[a] == 1);
+        let c = |a: usize| (a * 3) as i32;
+        let mut e = Encoded::default();
+        for b in top.bonds() {
+            let list = if has_h(&[b.i, b.j]) {
+                &mut e.bonds_h
+            } else {
+                &mut e.bonds
+            };
+            list.extend([c(b.i), c(b.j), b.ty as i32 + 1]);
+        }
+        for a in top.angles() {
+            let list = if has_h(&[a.i, a.j, a.k]) {
+                &mut e.angles_h
+            } else {
+                &mut e.angles
+            };
+            list.extend([c(a.i), c(a.j), c(a.k), a.ty as i32 + 1]);
+        }
+        for d in top.dihedrals() {
+            let [i, j, k, l] = sign_encodable(d)?;
+            let ak = if d.calc_14 { c(k) } else { -c(k) };
+            let al = if d.improper { -c(l) } else { c(l) };
+            let list = if has_h(&[i, j, k, l]) {
+                &mut e.dihedrals_h
+            } else {
+                &mut e.dihedrals
+            };
+            list.extend([c(i), c(j), ak, al, d.ty as i32 + 1]);
+        }
+        Ok(e)
+    }
+}
+
+/// The dihedral's atoms in an order where no atom that must carry a sign
+/// flag (k when there is no 1-4 pair, l for an improper) is atom 0, which
+/// has no sign. A proper torsion may be reversed; an improper may swap its
+/// outer atoms i and l (cos(nφ) with phase 0/π is even in φ), as tleap does.
+fn sign_encodable(d: &Dihedral) -> Result<[usize; 4], String> {
+    let needs_sign = |k: usize, l: usize| (!d.calc_14 && k == 0) || (d.improper && l == 0);
+    let forward = [d.i, d.j, d.k, d.l];
+    let other = if d.improper {
+        [d.l, d.j, d.k, d.i]
+    } else {
+        [d.l, d.k, d.j, d.i]
+    };
+    [forward, other]
+        .into_iter()
+        .find(|q| !needs_sign(q[2], q[3]))
+        .ok_or_else(|| format!("dihedral {d:?} cannot be written: atom 0 needs a sign flag"))
+}
+
 /// Write a prmtop to a `String`.
-///
-/// This is useful for testing without touching the filesystem.
-///
-/// # Errors
-///
-/// Returns `Err(String)` if the data is internally inconsistent.
-pub fn write_prmtop_string(data: &PrmtopData) -> Result<String, String> {
-    validate(data)?;
-
-    let n_atoms = data.atom_names.len();
-
-    // Pre-allocate a generous buffer.
+pub fn write_prmtop_string(top: &Topology) -> Result<String, String> {
+    let enc = Encoded::new(top)?;
+    let n_atoms = top.n_atoms();
     let mut out = String::with_capacity(n_atoms * 120);
 
-    // ---- VERSION header ----
     out.push_str("%VERSION  VERSION_STAMP = V0001.000  DATE = 01/01/00  00:00:00\n");
 
-    // ---- TITLE ----
     write_flag_format(&mut out, "TITLE", "(20a4)");
-    write_title_line(&mut out, &data.title);
+    write_title_line(&mut out, top.title());
 
-    // ---- POINTERS ----
-    let pointers = build_pointers(data);
-    write_integer_section(&mut out, "POINTERS", &pointers);
+    write_integer_section(&mut out, "POINTERS", &build_pointers(top, &enc));
 
-    // ---- ATOM_NAME ----
-    let atom_name_refs: Vec<&str> = data.atom_names.iter().map(String::as_str).collect();
-    write_string_section(&mut out, "ATOM_NAME", &atom_name_refs, 4);
-
-    // ---- CHARGE (multiply by AMBER_CHARGE_FACTOR) ----
-    let amber_charges: Vec<f64> = data
-        .charges
+    write_string_section(&mut out, "ATOM_NAME", &strs(top.atom_names()), 4);
+    let charges: Vec<f64> = top
+        .charges()
         .iter()
         .map(|&q| q * AMBER_CHARGE_FACTOR)
         .collect();
-    write_float_section(&mut out, "CHARGE", &amber_charges);
+    write_float_section(&mut out, "CHARGE", &charges);
+    write_integer_section(&mut out, "ATOMIC_NUMBER", top.atomic_numbers());
+    write_float_section(&mut out, "MASS", top.masses());
+    write_integer_section(&mut out, "ATOM_TYPE_INDEX", &one_based(top.lj_types()));
 
-    // ---- ATOMIC_NUMBER ----
-    write_integer_section(&mut out, "ATOMIC_NUMBER", &data.atomic_numbers);
+    // Exclusions: each atom's higher partners, or a single 0 placeholder.
+    let mut num_excluded = Vec::with_capacity(n_atoms);
+    let mut excluded = Vec::new();
+    for i in 0..n_atoms {
+        let partners = top.excluded_partners(i);
+        if partners.is_empty() {
+            num_excluded.push(1);
+            excluded.push(0);
+        } else {
+            num_excluded.push(partners.len() as i32);
+            excluded.extend(one_based(partners));
+        }
+    }
+    write_integer_section(&mut out, "NUMBER_EXCLUDED_ATOMS", &num_excluded);
 
-    // ---- MASS ----
-    write_float_section(&mut out, "MASS", &data.masses);
-
-    // ---- ATOM_TYPE_INDEX (0-based -> 1-based) ----
-    let type_indices_1based: Vec<i32> = data
-        .atom_type_indices
-        .iter()
-        .map(|&i| (i + 1) as i32)
-        .collect();
-    write_integer_section(&mut out, "ATOM_TYPE_INDEX", &type_indices_1based);
-
-    // ---- NUMBER_EXCLUDED_ATOMS ----
-    let num_excl_i32: Vec<i32> = data.num_excluded_atoms.iter().map(|&n| n as i32).collect();
-    write_integer_section(&mut out, "NUMBER_EXCLUDED_ATOMS", &num_excl_i32);
-
-    // ---- NONBONDED_PARM_INDEX ----
-    write_integer_section(&mut out, "NONBONDED_PARM_INDEX", &data.nb_parm_index);
-
-    // ---- RESIDUE_LABEL ----
-    let res_label_refs: Vec<&str> = data.residue_labels.iter().map(String::as_str).collect();
-    write_string_section(&mut out, "RESIDUE_LABEL", &res_label_refs, 4);
-
-    // ---- RESIDUE_POINTER (0-based -> 1-based) ----
-    let res_ptr_1based: Vec<i32> = data
-        .residue_pointers
-        .iter()
-        .map(|&p| (p + 1) as i32)
-        .collect();
-    write_integer_section(&mut out, "RESIDUE_POINTER", &res_ptr_1based);
-
-    // ---- Bond parameters ----
-    write_float_section(&mut out, "BOND_FORCE_CONSTANT", &data.bond_force_constants);
-    write_float_section(&mut out, "BOND_EQUIL_VALUE", &data.bond_equil_values);
-
-    // ---- Angle parameters ----
-    write_float_section(
+    let lj = top.lj_table();
+    write_integer_section(
         &mut out,
-        "ANGLE_FORCE_CONSTANT",
-        &data.angle_force_constants,
+        "NONBONDED_PARM_INDEX",
+        &one_based(lj.pair_index()),
     );
-    write_float_section(&mut out, "ANGLE_EQUIL_VALUE", &data.angle_equil_values);
-
-    // ---- Dihedral parameters ----
-    write_float_section(
+    write_string_section(&mut out, "RESIDUE_LABEL", &strs(top.residue_labels()), 4);
+    write_integer_section(
         &mut out,
-        "DIHEDRAL_FORCE_CONSTANT",
-        &data.dihedral_force_constants,
+        "RESIDUE_POINTER",
+        &one_based(top.residue_starts()),
     );
+
+    let bt = top.bond_types();
+    write_float_section(&mut out, "BOND_FORCE_CONSTANT", &field(bt, |t| t.k));
+    write_float_section(&mut out, "BOND_EQUIL_VALUE", &field(bt, |t| t.r0));
+    let at = top.angle_types();
+    write_float_section(&mut out, "ANGLE_FORCE_CONSTANT", &field(at, |t| t.k));
+    write_float_section(&mut out, "ANGLE_EQUIL_VALUE", &field(at, |t| t.theta0));
+    let dt = top.dihedral_types();
+    write_float_section(&mut out, "DIHEDRAL_FORCE_CONSTANT", &field(dt, |t| t.k));
     write_float_section(
         &mut out,
         "DIHEDRAL_PERIODICITY",
-        &data.dihedral_periodicities,
+        &field(dt, |t| t.periodicity),
     );
-    write_float_section(&mut out, "DIHEDRAL_PHASE", &data.dihedral_phases);
-    write_float_section(&mut out, "SCEE_SCALE_FACTOR", &data.scee_scale_factors);
-    write_float_section(&mut out, "SCNB_SCALE_FACTOR", &data.scnb_scale_factors);
+    write_float_section(&mut out, "DIHEDRAL_PHASE", &field(dt, |t| t.phase));
+    write_float_section(&mut out, "SCEE_SCALE_FACTOR", &field(dt, |t| t.scee));
+    write_float_section(&mut out, "SCNB_SCALE_FACTOR", &field(dt, |t| t.scnb));
 
-    // ---- SOLTY (unused, but sander and ParmEd require NATYP entries) ----
-    write_float_section(&mut out, "SOLTY", &vec![0.0; data.n_types]);
+    // SOLTY is unused, but sander and ParmEd require NATYP entries.
+    write_float_section(&mut out, "SOLTY", &vec![0.0; lj.n_types()]);
+    write_float_section(&mut out, "LENNARD_JONES_ACOEF", lj.acoef());
+    write_float_section(&mut out, "LENNARD_JONES_BCOEF", lj.bcoef());
 
-    // ---- LJ coefficients ----
-    write_float_section(&mut out, "LENNARD_JONES_ACOEF", &data.lj_acoef);
-    write_float_section(&mut out, "LENNARD_JONES_BCOEF", &data.lj_bcoef);
+    write_integer_section(&mut out, "BONDS_INC_HYDROGEN", &enc.bonds_h);
+    write_integer_section(&mut out, "BONDS_WITHOUT_HYDROGEN", &enc.bonds);
+    write_integer_section(&mut out, "ANGLES_INC_HYDROGEN", &enc.angles_h);
+    write_integer_section(&mut out, "ANGLES_WITHOUT_HYDROGEN", &enc.angles);
+    write_integer_section(&mut out, "DIHEDRALS_INC_HYDROGEN", &enc.dihedrals_h);
+    write_integer_section(&mut out, "DIHEDRALS_WITHOUT_HYDROGEN", &enc.dihedrals);
+    write_integer_section(&mut out, "EXCLUDED_ATOMS_LIST", &excluded);
 
-    // ---- Topology lists ----
-    write_integer_section(&mut out, "BONDS_INC_HYDROGEN", &data.bonds_inc_hydrogen);
-    write_integer_section(
-        &mut out,
-        "BONDS_WITHOUT_HYDROGEN",
-        &data.bonds_without_hydrogen,
-    );
-    write_integer_section(&mut out, "ANGLES_INC_HYDROGEN", &data.angles_inc_hydrogen);
-    write_integer_section(
-        &mut out,
-        "ANGLES_WITHOUT_HYDROGEN",
-        &data.angles_without_hydrogen,
-    );
-    write_integer_section(
-        &mut out,
-        "DIHEDRALS_INC_HYDROGEN",
-        &data.dihedrals_inc_hydrogen,
-    );
-    write_integer_section(
-        &mut out,
-        "DIHEDRALS_WITHOUT_HYDROGEN",
-        &data.dihedrals_without_hydrogen,
-    );
-
-    // ---- EXCLUDED_ATOMS_LIST (0-based -> 1-based, usize::MAX -> 0 placeholder) ----
-    // Convention: 0-based atom index i becomes file value i+1. The sentinel
-    // usize::MAX means "no exclusion" and maps to 0 in the file (placeholder).
-    let excl_1based: Vec<i32> = data
-        .excluded_atoms_list
-        .iter()
-        .map(|&idx| {
-            if idx == usize::MAX {
-                0_i32
-            } else {
-                (idx + 1) as i32
-            }
-        })
-        .collect();
-    write_integer_section(&mut out, "EXCLUDED_ATOMS_LIST", &excl_1based);
-
-    // ---- H-bond placeholders (empty) ----
     write_float_section(&mut out, "HBOND_ACOEF", &[]);
     write_float_section(&mut out, "HBOND_BCOEF", &[]);
     write_float_section(&mut out, "HBCUT", &[]);
 
-    // ---- AMBER_ATOM_TYPE ----
-    let atom_type_refs: Vec<&str> = data.amber_atom_types.iter().map(String::as_str).collect();
-    write_string_section(&mut out, "AMBER_ATOM_TYPE", &atom_type_refs, 4);
-
-    // ---- TREE_CHAIN_CLASSIFICATION (all "BLA ") ----
-    let bla_entries: Vec<&str> = vec!["BLA"; n_atoms];
-    write_string_section(&mut out, "TREE_CHAIN_CLASSIFICATION", &bla_entries, 4);
-
-    // ---- JOIN_ARRAY (all zeros) ----
+    write_string_section(&mut out, "AMBER_ATOM_TYPE", &strs(top.amber_types()), 4);
+    write_string_section(
+        &mut out,
+        "TREE_CHAIN_CLASSIFICATION",
+        &vec!["BLA"; n_atoms],
+        4,
+    );
     let zeros: Vec<i32> = vec![0; n_atoms];
     write_integer_section(&mut out, "JOIN_ARRAY", &zeros);
-
-    // ---- IROTAT (all zeros) ----
     write_integer_section(&mut out, "IROTAT", &zeros);
 
-    // ---- Box sections (if periodic) ----
-    if let Some(ref box_info) = data.box_info {
-        let solvent_pointers: Vec<i32> = vec![
-            box_info.last_solute_residue as i32,
-            box_info.atoms_per_molecule.len() as i32,
-            box_info.first_solvent_molecule as i32,
+    if let Some(b) = top.box_info() {
+        let solvent_pointers = [
+            b.last_solute_residue as i32,
+            b.atoms_per_molecule.len() as i32,
+            b.first_solvent_molecule as i32,
         ];
         write_integer_section(&mut out, "SOLVENT_POINTERS", &solvent_pointers);
-
-        let atoms_per_mol: Vec<i32> = box_info
-            .atoms_per_molecule
-            .iter()
-            .map(|&n| n as i32)
-            .collect();
-        write_integer_section(&mut out, "ATOMS_PER_MOLECULE", &atoms_per_mol);
-
-        let box_dims: Vec<f64> = vec![
-            box_info.beta,
-            box_info.dimensions[0],
-            box_info.dimensions[1],
-            box_info.dimensions[2],
-        ];
-        write_float_section(&mut out, "BOX_DIMENSIONS", &box_dims);
+        let apm: Vec<i32> = b.atoms_per_molecule.iter().map(|&n| n as i32).collect();
+        write_integer_section(&mut out, "ATOMS_PER_MOLECULE", &apm);
+        let dims = [b.beta, b.dimensions[0], b.dimensions[1], b.dimensions[2]];
+        write_float_section(&mut out, "BOX_DIMENSIONS", &dims);
     }
 
-    // ---- RADIUS_SET ----
     write_flag_format(&mut out, "RADIUS_SET", "(1a80)");
-    let radius_set = "modified Bondi radii (mbondi3)";
-    let _ = writeln!(out, "{:<80}", radius_set);
-
-    // ---- RADII ----
-    write_float_section(&mut out, "RADII", &data.radii);
-
-    // ---- SCREEN ----
-    write_float_section(&mut out, "SCREEN", &data.screen);
-
-    // ---- IPOL (no polarizability) ----
+    let _ = writeln!(out, "{:<80}", "modified Bondi radii (mbondi3)");
+    write_float_section(&mut out, "RADII", top.radii());
+    write_float_section(&mut out, "SCREEN", top.screen());
     write_integer_section(&mut out, "IPOL", &[0]);
 
-    if !data.cmaps.is_empty() {
-        write_cmap_sections(&mut out, data);
+    if !top.cmaps().is_empty() {
+        write_cmap_sections(&mut out, top);
     }
-
-    // Compute the maximum residue size for POINTERS[28] (NMXRS).
-    // This was already done in build_pointers, but we verify the output is
-    // consistent by construction.
-
     Ok(out)
 }
 
-// ============================================================================
-// Validation
-// ============================================================================
-
-/// Basic consistency checks before writing.
-fn validate(data: &PrmtopData) -> Result<(), String> {
-    let n_atoms = data.atom_names.len();
-
-    for t in &data.cmaps {
-        if t.grid >= data.cmap_grids.len() || t.atoms.iter().any(|&a| a >= n_atoms) {
-            return Err(format!("CMAP term {t:?} is out of range"));
-        }
-    }
-    for g in &data.cmap_grids {
-        if g.values.len() != g.resolution * g.resolution {
-            return Err(format!("CMAP grid '{}' has the wrong size", g.title));
-        }
-    }
-
-    if data.charges.len() != n_atoms {
-        return Err(format!(
-            "charges length ({}) != atom_names length ({})",
-            data.charges.len(),
-            n_atoms
-        ));
-    }
-    if data.atomic_numbers.len() != n_atoms {
-        return Err(format!(
-            "atomic_numbers length ({}) != atom count ({})",
-            data.atomic_numbers.len(),
-            n_atoms
-        ));
-    }
-    if data.masses.len() != n_atoms {
-        return Err(format!(
-            "masses length ({}) != atom count ({})",
-            data.masses.len(),
-            n_atoms
-        ));
-    }
-    if data.atom_type_indices.len() != n_atoms {
-        return Err(format!(
-            "atom_type_indices length ({}) != atom count ({})",
-            data.atom_type_indices.len(),
-            n_atoms
-        ));
-    }
-    if data.num_excluded_atoms.len() != n_atoms {
-        return Err(format!(
-            "num_excluded_atoms length ({}) != atom count ({})",
-            data.num_excluded_atoms.len(),
-            n_atoms
-        ));
-    }
-    if data.amber_atom_types.len() != n_atoms {
-        return Err(format!(
-            "amber_atom_types length ({}) != atom count ({})",
-            data.amber_atom_types.len(),
-            n_atoms
-        ));
-    }
-    if data.radii.len() != n_atoms {
-        return Err(format!(
-            "radii length ({}) != atom count ({})",
-            data.radii.len(),
-            n_atoms
-        ));
-    }
-    if data.screen.len() != n_atoms {
-        return Err(format!(
-            "screen length ({}) != atom count ({})",
-            data.screen.len(),
-            n_atoms
-        ));
-    }
-
-    let n_res = data.residue_labels.len();
-    if data.residue_pointers.len() != n_res {
-        return Err(format!(
-            "residue_pointers length ({}) != residue_labels length ({})",
-            data.residue_pointers.len(),
-            n_res
-        ));
-    }
-
-    let expected_nb = data.n_types * data.n_types;
-    if data.nb_parm_index.len() != expected_nb {
-        return Err(format!(
-            "nb_parm_index length ({}) != n_types^2 ({})",
-            data.nb_parm_index.len(),
-            expected_nb
-        ));
-    }
-
-    if data.bond_force_constants.len() != data.bond_equil_values.len() {
-        return Err(format!(
-            "bond_force_constants length ({}) != bond_equil_values length ({})",
-            data.bond_force_constants.len(),
-            data.bond_equil_values.len()
-        ));
-    }
-    if data.angle_force_constants.len() != data.angle_equil_values.len() {
-        return Err(format!(
-            "angle_force_constants length ({}) != angle_equil_values length ({})",
-            data.angle_force_constants.len(),
-            data.angle_equil_values.len()
-        ));
-    }
-    if data.dihedral_force_constants.len() != data.dihedral_periodicities.len() {
-        return Err("dihedral_force_constants and dihedral_periodicities length mismatch".into());
-    }
-    if data.dihedral_force_constants.len() != data.dihedral_phases.len() {
-        return Err("dihedral_force_constants and dihedral_phases length mismatch".into());
-    }
-    if data.dihedral_force_constants.len() != data.scee_scale_factors.len() {
-        return Err("dihedral_force_constants and scee_scale_factors length mismatch".into());
-    }
-    if data.dihedral_force_constants.len() != data.scnb_scale_factors.len() {
-        return Err("dihedral_force_constants and scnb_scale_factors length mismatch".into());
-    }
-
-    if !data.bonds_inc_hydrogen.len().is_multiple_of(3) {
-        return Err(format!(
-            "bonds_inc_hydrogen length ({}) not divisible by 3",
-            data.bonds_inc_hydrogen.len()
-        ));
-    }
-    if !data.bonds_without_hydrogen.len().is_multiple_of(3) {
-        return Err(format!(
-            "bonds_without_hydrogen length ({}) not divisible by 3",
-            data.bonds_without_hydrogen.len()
-        ));
-    }
-    if !data.angles_inc_hydrogen.len().is_multiple_of(4) {
-        return Err(format!(
-            "angles_inc_hydrogen length ({}) not divisible by 4",
-            data.angles_inc_hydrogen.len()
-        ));
-    }
-    if !data.angles_without_hydrogen.len().is_multiple_of(4) {
-        return Err(format!(
-            "angles_without_hydrogen length ({}) not divisible by 4",
-            data.angles_without_hydrogen.len()
-        ));
-    }
-    if !data.dihedrals_inc_hydrogen.len().is_multiple_of(5) {
-        return Err(format!(
-            "dihedrals_inc_hydrogen length ({}) not divisible by 5",
-            data.dihedrals_inc_hydrogen.len()
-        ));
-    }
-    if !data.dihedrals_without_hydrogen.len().is_multiple_of(5) {
-        return Err(format!(
-            "dihedrals_without_hydrogen length ({}) not divisible by 5",
-            data.dihedrals_without_hydrogen.len()
-        ));
-    }
-
-    Ok(())
+fn strs(v: &[String]) -> Vec<&str> {
+    v.iter().map(String::as_str).collect()
 }
 
-// ============================================================================
-// POINTERS Construction
-// ============================================================================
+fn one_based(v: &[usize]) -> Vec<i32> {
+    v.iter().map(|&x| x as i32 + 1).collect()
+}
 
-/// Build the 31-element POINTERS array from `PrmtopData`.
-fn build_pointers(data: &PrmtopData) -> Vec<i32> {
-    let n_atoms = data.atom_names.len() as i32;
-    let n_types = data.n_types as i32;
-    let nbonh = (data.bonds_inc_hydrogen.len() / 3) as i32;
-    let mbona = (data.bonds_without_hydrogen.len() / 3) as i32;
-    let ntheth = (data.angles_inc_hydrogen.len() / 4) as i32;
-    let mtheta = (data.angles_without_hydrogen.len() / 4) as i32;
-    let nphih = (data.dihedrals_inc_hydrogen.len() / 5) as i32;
-    let mphia = (data.dihedrals_without_hydrogen.len() / 5) as i32;
-    let nnb: i32 = data.excluded_atoms_list.len() as i32;
-    let nres = data.residue_labels.len() as i32;
-    let numbnd = data.bond_force_constants.len() as i32;
-    let numang = data.angle_force_constants.len() as i32;
-    let nptra = data.dihedral_force_constants.len() as i32;
+fn field<T>(v: &[T], f: impl Fn(&T) -> f64) -> Vec<f64> {
+    v.iter().map(f).collect()
+}
 
-    let ifbox: i32 = if data.box_info.is_some() { 1 } else { 0 };
-
-    // NMXRS: maximum number of atoms in any residue.
-    let nmxrs = compute_max_residue_size(data);
-
-    // NUMEXTRA: number of extra points (virtual sites).
-    let numextra: i32 = data
-        .box_info
-        .as_ref()
-        .map_or(0, |b| b.num_extra_points as i32);
+/// The 31-element POINTERS array.
+fn build_pointers(top: &Topology, enc: &Encoded) -> Vec<i32> {
+    let n_types = top.lj_table().n_types() as i32;
+    let nbonh = (enc.bonds_h.len() / 3) as i32;
+    let mbona = (enc.bonds.len() / 3) as i32;
+    let ntheth = (enc.angles_h.len() / 4) as i32;
+    let mtheta = (enc.angles.len() / 4) as i32;
+    let nphih = (enc.dihedrals_h.len() / 5) as i32;
+    let mphia = (enc.dihedrals.len() / 5) as i32;
+    let nnb: i32 = (0..top.n_atoms())
+        .map(|i| top.excluded_partners(i).len().max(1) as i32)
+        .sum();
+    let ifbox = top.box_info().is_some() as i32;
+    let nmxrs = (0..top.n_residues())
+        .map(|r| top.residue_range(r).len())
+        .max()
+        .unwrap_or(0) as i32;
+    let numextra = top.box_info().map_or(0, |b| b.num_extra_points as i32);
 
     vec![
-        n_atoms,  // [0]  NATOM
-        n_types,  // [1]  NTYPES
-        nbonh,    // [2]  NBONH
-        mbona,    // [3]  MBONA
-        ntheth,   // [4]  NTHETH
-        mtheta,   // [5]  MTHETA
-        nphih,    // [6]  NPHIH
-        mphia,    // [7]  MPHIA
-        0,        // [8]  NHPARM
-        0,        // [9]  NPARM
-        nnb,      // [10] NNB (total excluded atoms)
-        nres,     // [11] NRES
-        mbona,    // [12] NBONA = MBONA
-        mtheta,   // [13] NTHETA = MTHETA
-        mphia,    // [14] NPHIA = MPHIA
-        numbnd,   // [15] NUMBND
-        numang,   // [16] NUMANG
-        nptra,    // [17] NPTRA
-        n_types,  // [18] NATYP = NTYPES
-        0,        // [19] NPHB
-        0,        // [20] IFPERT
-        0,        // [21] NBPER
-        0,        // [22] NGPER
-        0,        // [23] NDPER
-        0,        // [24] MBPER
-        0,        // [25] MGPER
-        0,        // [26] MDPER
-        ifbox,    // [27] IFBOX
-        nmxrs,    // [28] NMXRS
-        0,        // [29] IFCAP
-        numextra, // [30] NUMEXTRA
+        top.n_atoms() as i32,              // [0]  NATOM
+        n_types,                           // [1]  NTYPES
+        nbonh,                             // [2]  NBONH
+        mbona,                             // [3]  MBONA
+        ntheth,                            // [4]  NTHETH
+        mtheta,                            // [5]  MTHETA
+        nphih,                             // [6]  NPHIH
+        mphia,                             // [7]  MPHIA
+        0,                                 // [8]  NHPARM
+        0,                                 // [9]  NPARM
+        nnb,                               // [10] NNB
+        top.n_residues() as i32,           // [11] NRES
+        mbona,                             // [12] NBONA
+        mtheta,                            // [13] NTHETA
+        mphia,                             // [14] NPHIA
+        top.bond_types().len() as i32,     // [15] NUMBND
+        top.angle_types().len() as i32,    // [16] NUMANG
+        top.dihedral_types().len() as i32, // [17] NPTRA
+        n_types,                           // [18] NATYP
+        0,                                 // [19] NPHB
+        0,                                 // [20] IFPERT
+        0,                                 // [21] NBPER
+        0,                                 // [22] NGPER
+        0,                                 // [23] NDPER
+        0,                                 // [24] MBPER
+        0,                                 // [25] MGPER
+        0,                                 // [26] MDPER
+        ifbox,                             // [27] IFBOX
+        nmxrs,                             // [28] NMXRS
+        0,                                 // [29] IFCAP
+        numextra,                          // [30] NUMEXTRA
     ]
-}
-
-/// Compute the maximum number of atoms across all residues.
-fn compute_max_residue_size(data: &PrmtopData) -> i32 {
-    let n_atoms = data.atom_names.len();
-    let n_res = data.residue_labels.len();
-    if n_res == 0 {
-        return 0;
-    }
-
-    let mut max_size: usize = 0;
-    for i in 0..n_res {
-        let start = data.residue_pointers[i];
-        let end = if i + 1 < n_res {
-            data.residue_pointers[i + 1]
-        } else {
-            n_atoms
-        };
-        let size = end.saturating_sub(start);
-        if size > max_size {
-            max_size = size;
-        }
-    }
-    max_size as i32
 }
 
 // ============================================================================
 // Section Writers
 // ============================================================================
 
-/// Write a `%FLAG` and `%FORMAT` header pair.
-fn write_flag_format(out: &mut String, flag: &str, format: &str) {
-    let _ = writeln!(out, "%FLAG {}", flag);
-    let _ = writeln!(out, "%FORMAT({})", format);
-}
-
 /// Write the AMBER `CMAP_*` sections in the layout tleap uses.
-fn write_cmap_sections(out: &mut String, data: &PrmtopData) {
-    let counts = [data.cmaps.len() as i32, data.cmap_grids.len() as i32];
+fn write_cmap_sections(out: &mut String, top: &Topology) {
+    let counts = [top.cmaps().len() as i32, top.cmap_grids().len() as i32];
     write_fixed_int_section(out, "CMAP_COUNT", &counts, 2, 8);
-    let resolutions: Vec<i32> = data
-        .cmap_grids
+    let resolutions: Vec<i32> = top
+        .cmap_grids()
         .iter()
         .map(|g| g.resolution as i32)
         .collect();
     write_fixed_int_section(out, "CMAP_RESOLUTION", &resolutions, 20, 4);
-    for (i, grid) in data.cmap_grids.iter().enumerate() {
+    for (i, grid) in top.cmap_grids().iter().enumerate() {
         let _ = writeln!(out, "%FLAG CMAP_PARAMETER_{:02}", i + 1);
         let _ = writeln!(out, "%COMMENT  {}", grid.title);
         let _ = writeln!(out, "%FORMAT(8F9.5)");
@@ -634,8 +305,8 @@ fn write_cmap_sections(out: &mut String, data: &PrmtopData) {
             out.push('\n');
         }
     }
-    let index: Vec<i32> = data
-        .cmaps
+    let index: Vec<i32> = top
+        .cmaps()
         .iter()
         .flat_map(|t| {
             let [a, b, c, d, e] = t.atoms.map(|x| x as i32 + 1);
@@ -643,6 +314,12 @@ fn write_cmap_sections(out: &mut String, data: &PrmtopData) {
         })
         .collect();
     write_fixed_int_section(out, "CMAP_INDEX", &index, 6, 8);
+}
+
+/// Write a `%FLAG` and `%FORMAT` header pair.
+fn write_flag_format(out: &mut String, flag: &str, format: &str) {
+    let _ = writeln!(out, "%FLAG {}", flag);
+    let _ = writeln!(out, "%FORMAT({})", format);
 }
 
 /// Write an integer section with `per_line` values of `width` characters.

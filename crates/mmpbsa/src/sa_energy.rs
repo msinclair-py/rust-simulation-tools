@@ -4,8 +4,8 @@
 //!
 //! Uses the Shrake-Rupley SASA engine from `rst_core::sasa`.
 
-use rst_core::amber::prmtop::AmberTopology;
 use rst_core::sasa::SASAEngine;
+use rst_core::topology::Topology;
 
 /// Parameters for the SA non-polar solvation calculation.
 #[derive(Debug, Clone)]
@@ -48,16 +48,12 @@ pub struct SaEnergy {
 /// * `topology` - AMBER topology (used for radii and residue mapping)
 /// * `coords` - Atomic coordinates in Angstroms
 /// * `params` - SA calculation parameters
-pub fn compute_sa_energy(
-    topology: &AmberTopology,
-    coords: &[[f64; 3]],
-    params: &SaParams,
-) -> SaEnergy {
+pub fn compute_sa_energy(topology: &Topology, coords: &[[f64; 3]], params: &SaParams) -> SaEnergy {
     let residue_indices = topology.atom_residue_indices();
 
     let engine = SASAEngine::new(
         coords,
-        &topology.radii,
+        topology.radii(),
         &residue_indices,
         params.probe_radius,
         params.n_sphere_points,
@@ -81,45 +77,7 @@ mod tests {
     #[test]
     fn test_single_atom_sa() {
         // Single atom: SASA = 4π(r + probe)²
-        use std::sync::Arc;
-        let top = AmberTopology {
-            n_atoms: 1,
-            n_residues: 1,
-            n_types: 1,
-            atom_names: vec!["C".to_string()],
-            atom_type_indices: vec![0],
-            charges: vec![0.0],
-            charges_amber: vec![0.0],
-            residue_labels: vec!["ALA".to_string()],
-            residue_pointers: vec![0],
-            lj_sigma: Arc::new(vec![]),
-            lj_epsilon: Arc::new(vec![]),
-            atom_sigmas: vec![],
-            atom_epsilons: vec![],
-            bonds: vec![],
-            bond_types: vec![],
-            masses: vec![12.0],
-            radii: vec![1.7],
-            screen: vec![0.72],
-            bond_force_constants: Arc::new(vec![]),
-            bond_equil_values: Arc::new(vec![]),
-            angle_force_constants: Arc::new(vec![]),
-            angle_equil_values: Arc::new(vec![]),
-            dihedral_force_constants: Arc::new(vec![]),
-            dihedral_periodicities: Arc::new(vec![]),
-            dihedral_phases: Arc::new(vec![]),
-            angles: vec![],
-            dihedrals: vec![],
-            num_excluded_atoms: vec![0],
-            excluded_atoms_list: vec![],
-            scee_scale_factor: 1.2,
-            scnb_scale_factor: 2.0,
-            lj_acoef: Arc::new(vec![]),
-            lj_bcoef: Arc::new(vec![]),
-            nb_parm_index: Arc::new(vec![]),
-            cmap_grids: Default::default(),
-            cmaps: Vec::new(),
-        };
+        let top = crate::single_atom_topology("C", 0.0, 1.7, 0.72, 12.0);
 
         let coords = [[0.0, 0.0, 0.0]];
         let params = SaParams::default();
@@ -150,6 +108,6 @@ mod tests {
         }
 
         let top = rst_core::amber::prmtop::parse_prmtop(path).expect("Failed to parse prmtop");
-        assert_eq!(top.radii.len(), top.n_atoms);
+        assert_eq!(top.radii().len(), top.n_atoms());
     }
 }

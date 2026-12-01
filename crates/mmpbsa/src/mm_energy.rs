@@ -1,7 +1,8 @@
 //! Molecular mechanics energy calculation using AMBER force field parameters.
 
 use rayon::prelude::*;
-use rst_core::amber::prmtop::AmberTopology;
+use rst_core::topology::Topology;
+use rst_core::units::COULOMB_KCAL_ANGSTROM;
 
 /// Flat triangular bitmap for O(1) pair lookups without hashing.
 /// For a pair (i, j) where i < j, the bit index is j*(j-1)/2 + i.
@@ -57,48 +58,24 @@ impl MmEnergy {
     }
 }
 
-/// Build set of excluded atom pairs from topology exclusion lists.
-pub fn build_exclusion_set(topology: &AmberTopology) -> PairBitmap {
-    let mut excluded = PairBitmap::new(topology.n_atoms.max(2));
-    let mut offset = 0usize;
-    for i in 0..topology.n_atoms {
-        let count = if i < topology.num_excluded_atoms.len() {
-            topology.num_excluded_atoms[i]
-        } else {
-            0
-        };
-        for k in 0..count {
-            if offset + k < topology.excluded_atoms_list.len() {
-                let j = topology.excluded_atoms_list[offset + k];
-                // AMBER uses 0 as placeholder when there are no exclusions
-                if j < topology.n_atoms {
-                    let (lo, hi) = if i < j { (i, j) } else { (j, i) };
-                    excluded.set(lo, hi);
-                }
-            }
-        }
-        offset += count;
+/// Every excluded pair (1-2, 1-3 and 1-4) as a bitmap.
+pub fn build_exclusion_set(topology: &Topology) -> PairBitmap {
+    let mut excluded = PairBitmap::new(topology.n_atoms().max(2));
+    for (i, j) in topology.excluded_pairs() {
+        excluded.set(i, j);
     }
     excluded
 }
 
-/// Extract 1-4 pairs from dihedrals (those without ignore_14 flag).
-pub fn build_14_pairs(topology: &AmberTopology) -> PairBitmap {
-    let mut pairs = PairBitmap::new(topology.n_atoms.max(2));
-    for &(i, _j, _k, l, _type_idx, ignore_14) in &topology.dihedrals {
-        if !ignore_14 {
-            let (lo, hi) = if i < l { (i, l) } else { (l, i) };
-            pairs.set(lo, hi);
-        }
-    }
-    pairs
-}
-
-fn distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+fn distance_sq(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
-    (dx * dx + dy * dy + dz * dz).sqrt()
+    dx * dx + dy * dy + dz * dz
+}
+
+fn distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+    distance_sq(a, b).sqrt()
 }
 
 fn compute_angle(a: &[f64; 3], b: &[f64; 3], c: &[f64; 3]) -> f64 {
@@ -148,120 +125,83 @@ fn b2_normalized(b2: &[f64; 3]) -> [f64; 3] {
     [b2[0] / len, b2[1] / len, b2[2] / len]
 }
 
-/// Look up LJ A and B coefficients for atom pair (i, j).
-pub(crate) fn lj_ab(topology: &AmberTopology, i: usize, j: usize) -> (f64, f64) {
-    let ti = topology.atom_type_indices[i];
-    let tj = topology.atom_type_indices[j];
-    let idx = topology.nb_parm_index[topology.n_types * ti + tj];
-    if idx < 1 {
-        return (0.0, 0.0);
-    }
-    let idx = (idx - 1) as usize;
-    (topology.lj_acoef[idx], topology.lj_bcoef[idx])
-}
-
 /// Compute all MM energy components for a single frame.
 ///
-/// Convenience wrapper that builds exclusion and 1-4 sets internally.
+/// Convenience wrapper that builds the exclusion set internally.
 /// For repeated calls with the same topology, prefer
-/// [`compute_mm_energy_with_nb`] with pre-built sets.
-pub fn compute_mm_energy(topology: &AmberTopology, coords: &[[f64; 3]]) -> MmEnergy {
+/// [`compute_mm_energy_with_nb`] with a pre-built set.
+pub fn compute_mm_energy(topology: &Topology, coords: &[[f64; 3]]) -> MmEnergy {
     let excluded = build_exclusion_set(topology);
-    let pairs_14 = build_14_pairs(topology);
-    compute_mm_energy_with_nb(topology, coords, &excluded, &pairs_14)
+    compute_mm_energy_with_nb(topology, coords, &excluded)
 }
 
-/// Compute all MM energy components for a single frame using pre-built
-/// exclusion and 1-4 pair sets.
+/// Compute all MM energy components for a single frame using a pre-built
+/// exclusion set.
 ///
-/// This avoids redundant set construction when the same topology is used
-/// across multiple frames or subsystems.
+/// Excluded pairs (1-2, 1-3, 1-4) get no regular nonbonded energy; each
+/// 1-4 pair is added once, scaled by its own SCEE/SCNB.
 pub fn compute_mm_energy_with_nb(
-    topology: &AmberTopology,
+    topology: &Topology,
     coords: &[[f64; 3]],
     excluded: &PairBitmap,
-    pairs_14: &PairBitmap,
 ) -> MmEnergy {
     let mut energy = MmEnergy::default();
+    let q = topology.charges();
 
     // Bond energy: E = K_b * (r - r_eq)^2
-    for (idx, &(i, j)) in topology.bonds.iter().enumerate() {
-        let type_idx = topology.bond_types[idx];
-        let k = topology.bond_force_constants[type_idx];
-        let r_eq = topology.bond_equil_values[type_idx];
-        let r = distance(&coords[i], &coords[j]);
-        energy.bond += k * (r - r_eq) * (r - r_eq);
+    for b in topology.bonds() {
+        let t = topology.bond_types()[b.ty];
+        let r = distance(&coords[b.i], &coords[b.j]);
+        energy.bond += t.k * (r - t.r0) * (r - t.r0);
     }
 
     // Angle energy: E = K_a * (theta - theta_eq)^2
-    for &(i, j, k, type_idx) in &topology.angles {
-        let ka = topology.angle_force_constants[type_idx];
-        let theta_eq = topology.angle_equil_values[type_idx];
-        let theta = compute_angle(&coords[i], &coords[j], &coords[k]);
-        energy.angle += ka * (theta - theta_eq) * (theta - theta_eq);
+    for a in topology.angles() {
+        let t = topology.angle_types()[a.ty];
+        let theta = compute_angle(&coords[a.i], &coords[a.j], &coords[a.k]);
+        energy.angle += t.k * (theta - t.theta0) * (theta - t.theta0);
     }
 
     // Dihedral energy: E = pk * [1 + cos(n*phi - gamma)]
     // AMBER prmtop DIHEDRAL_FORCE_CONSTANT stores pk (already Vn/2, the half-barrier height)
-    for &(i, j, k, l, type_idx, _ignore_14) in &topology.dihedrals {
-        let pk = topology.dihedral_force_constants[type_idx];
-        let n = topology.dihedral_periodicities[type_idx];
-        let gamma = topology.dihedral_phases[type_idx];
-        let phi = compute_dihedral(&coords[i], &coords[j], &coords[k], &coords[l]);
-        energy.dihedral += pk * (1.0 + (n * phi - gamma).cos());
+    for d in topology.dihedrals() {
+        let t = topology.dihedral_types()[d.ty];
+        let phi = compute_dihedral(&coords[d.i], &coords[d.j], &coords[d.k], &coords[d.l]);
+        energy.dihedral += t.k * (1.0 + (t.periodicity * phi - t.phase).cos());
+    }
+
+    // Scaled 1-4 pairs.
+    for p in topology.pairs_14() {
+        let r2 = distance_sq(&coords[p.i], &coords[p.j]);
+        let r6 = r2 * r2 * r2;
+        let (a, b) = topology.lj_ab(p.i, p.j);
+        energy.vdw_14 += (a / (r6 * r6) - b / r6) / p.scnb;
+        energy.elec_14 += COULOMB_KCAL_ANGSTROM * q[p.i] * q[p.j] / r2.sqrt() / p.scee;
     }
 
     // Non-bonded interactions (parallelized over outer atom index)
-    let scee = topology.scee_scale_factor;
-    let scnb = topology.scnb_scale_factor;
-    let (nb_vdw, nb_elec, nb_vdw_14, nb_elec_14) = (0..topology.n_atoms)
+    let n = topology.n_atoms();
+    let (nb_vdw, nb_elec) = (0..n)
         .into_par_iter()
         .map(|i| {
             let mut vdw = 0.0f64;
             let mut elec = 0.0f64;
-            let mut vdw_14 = 0.0f64;
-            let mut elec_14 = 0.0f64;
-            for j in (i + 1)..topology.n_atoms {
-                let dx = coords[i][0] - coords[j][0];
-                let dy = coords[i][1] - coords[j][1];
-                let dz = coords[i][2] - coords[j][2];
-                let r2 = dx * dx + dy * dy + dz * dz;
-
-                if pairs_14.contains(i, j) {
-                    let r = r2.sqrt();
-                    let r6 = r2 * r2 * r2;
-                    let r12 = r6 * r6;
-
-                    let (a, b) = lj_ab(topology, i, j);
-                    vdw_14 += (a / r12 - b / r6) / scnb;
-
-                    let qi = topology.charges_amber[i];
-                    let qj = topology.charges_amber[j];
-                    elec_14 += qi * qj / r / scee;
-                } else if !excluded.contains(i, j) {
-                    let r = r2.sqrt();
-                    let r6 = r2 * r2 * r2;
-                    let r12 = r6 * r6;
-
-                    let (a, b) = lj_ab(topology, i, j);
-                    vdw += a / r12 - b / r6;
-
-                    let qi = topology.charges_amber[i];
-                    let qj = topology.charges_amber[j];
-                    elec += qi * qj / r;
+            for j in (i + 1)..n {
+                if excluded.contains(i, j) {
+                    continue;
                 }
+                let r2 = distance_sq(&coords[i], &coords[j]);
+                let r6 = r2 * r2 * r2;
+                let (a, b) = topology.lj_ab(i, j);
+                vdw += a / (r6 * r6) - b / r6;
+                elec += q[i] * q[j] / r2.sqrt();
             }
-            (vdw, elec, vdw_14, elec_14)
+            (vdw, elec)
         })
-        .reduce(
-            || (0.0, 0.0, 0.0, 0.0),
-            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
-        );
+        .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
 
     energy.vdw = nb_vdw;
-    energy.elec = nb_elec;
-    energy.vdw_14 = nb_vdw_14;
-    energy.elec_14 = nb_elec_14;
+    energy.elec = COULOMB_KCAL_ANGSTROM * nb_elec;
 
     energy
 }
@@ -269,68 +209,36 @@ pub fn compute_mm_energy_with_nb(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rst_core::amber::prmtop::AmberTopology;
+    use rst_core::topology::{
+        Angle, AngleType, Atom, Bond, BondType, Dihedral, DihedralType, LjTable, TopologyBuilder,
+    };
 
-    use std::sync::Arc;
-
-    /// Helper to create a minimal topology for testing.
-    fn minimal_topology() -> AmberTopology {
-        AmberTopology {
-            n_atoms: 0,
-            n_residues: 0,
-            n_types: 0,
-            atom_names: vec![],
-            atom_type_indices: vec![],
-            charges: vec![],
-            charges_amber: vec![],
-            residue_labels: vec![],
-            residue_pointers: vec![],
-            lj_sigma: Arc::new(vec![]),
-            lj_epsilon: Arc::new(vec![]),
-            atom_sigmas: vec![],
-            atom_epsilons: vec![],
-            bonds: vec![],
-            bond_types: vec![],
-            masses: vec![],
-            radii: vec![],
-            screen: vec![],
-            bond_force_constants: Arc::new(vec![]),
-            bond_equil_values: Arc::new(vec![]),
-            angle_force_constants: Arc::new(vec![]),
-            angle_equil_values: Arc::new(vec![]),
-            dihedral_force_constants: Arc::new(vec![]),
-            dihedral_periodicities: Arc::new(vec![]),
-            dihedral_phases: Arc::new(vec![]),
-            angles: vec![],
-            dihedrals: vec![],
-            num_excluded_atoms: vec![],
-            excluded_atoms_list: vec![],
-            scee_scale_factor: 1.2,
-            scnb_scale_factor: 2.0,
-            lj_acoef: Arc::new(vec![]),
-            lj_bcoef: Arc::new(vec![]),
-            nb_parm_index: Arc::new(vec![]),
-            cmap_grids: Default::default(),
-            cmaps: Vec::new(),
+    /// `n` uncharged atoms without LJ in one residue.
+    fn atoms(n: usize) -> TopologyBuilder {
+        let mut b = TopologyBuilder::new("test");
+        b.set_lj_table(LjTable::from_rmin_half_epsilon(&[(0.0, 0.0)]));
+        b.add_residue("RES");
+        for i in 0..n {
+            b.add_atom(Atom {
+                name: format!("A{i}"),
+                amber_type: "X".into(),
+                lj_type: 0,
+                charge: 0.0,
+                atomic_number: 6,
+                mass: 12.0,
+                radius: 1.5,
+                screen: 0.8,
+            });
         }
+        b
     }
 
     #[test]
     fn test_bond_energy() {
-        let mut top = minimal_topology();
-        top.n_atoms = 2;
-        top.bonds = vec![(0, 1)];
-        top.bond_types = vec![0];
-        top.bond_force_constants = Arc::new(vec![300.0]); // kcal/mol/Å²
-        top.bond_equil_values = Arc::new(vec![1.5]); // Å
-        top.num_excluded_atoms = vec![1, 0];
-        top.excluded_atoms_list = vec![1];
-        top.atom_type_indices = vec![0, 0];
-        top.n_types = 1;
-        top.charges_amber = vec![0.0, 0.0];
-        top.nb_parm_index = Arc::new(vec![1]);
-        top.lj_acoef = Arc::new(vec![0.0]);
-        top.lj_bcoef = Arc::new(vec![0.0]);
+        let mut b = atoms(2);
+        let ty = b.add_bond_type(BondType { k: 300.0, r0: 1.5 }); // kcal/mol/Å², Å
+        b.add_bond(Bond { i: 0, j: 1, ty });
+        let top = b.build().unwrap();
 
         // Bond at 2.0 Å, equilibrium 1.5 Å → E = 300 * (0.5)^2 = 75 kcal/mol
         let coords = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
@@ -340,19 +248,18 @@ mod tests {
 
     #[test]
     fn test_angle_energy() {
-        let mut top = minimal_topology();
-        top.n_atoms = 3;
-        top.angles = vec![(0, 1, 2, 0)];
-        top.angle_force_constants = Arc::new(vec![50.0]); // kcal/mol/rad²
-        top.angle_equil_values = Arc::new(vec![std::f64::consts::PI]); // 180°
-        top.num_excluded_atoms = vec![2, 1, 0];
-        top.excluded_atoms_list = vec![1, 2, 2];
-        top.atom_type_indices = vec![0, 0, 0];
-        top.n_types = 1;
-        top.charges_amber = vec![0.0, 0.0, 0.0];
-        top.nb_parm_index = Arc::new(vec![1]);
-        top.lj_acoef = Arc::new(vec![0.0]);
-        top.lj_bcoef = Arc::new(vec![0.0]);
+        let mut b = atoms(3);
+        let ty = b.add_angle_type(AngleType {
+            k: 50.0,
+            theta0: std::f64::consts::PI,
+        }); // kcal/mol/rad², 180°
+        b.add_angle(Angle {
+            i: 0,
+            j: 1,
+            k: 2,
+            ty,
+        });
+        let top = b.build().unwrap();
 
         // 90° angle, eq=180° → delta = PI/2 → E = 50 * (PI/2)^2
         let coords = [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
@@ -368,22 +275,25 @@ mod tests {
 
     #[test]
     fn test_dihedral_energy() {
-        let mut top = minimal_topology();
-        top.n_atoms = 4;
-        top.dihedrals = vec![(0, 1, 2, 3, 0, false)];
-        top.dihedral_force_constants = Arc::new(vec![2.0]); // kcal/mol
-        top.dihedral_periodicities = Arc::new(vec![2.0]);
-        top.dihedral_phases = Arc::new(vec![std::f64::consts::PI]); // gamma = PI
-        top.num_excluded_atoms = vec![3, 2, 1, 0];
-        top.excluded_atoms_list = vec![1, 2, 3, 2, 3, 3];
-        top.atom_type_indices = vec![0, 0, 0, 0];
-        top.n_types = 1;
-        top.charges_amber = vec![0.0, 0.0, 0.0, 0.0];
-        top.nb_parm_index = Arc::new(vec![1]);
-        top.lj_acoef = Arc::new(vec![0.0]);
-        top.lj_bcoef = Arc::new(vec![0.0]);
+        let mut b = atoms(4);
+        let ty = b.add_dihedral_type(DihedralType {
+            k: 2.0,
+            periodicity: 2.0,
+            phase: std::f64::consts::PI,
+            scee: 1.2,
+            scnb: 2.0,
+        });
+        b.add_dihedral(Dihedral {
+            i: 0,
+            j: 1,
+            k: 2,
+            l: 3,
+            ty,
+            improper: false,
+            calc_14: true,
+        });
+        let top = b.build().unwrap();
 
-        // Trans dihedral (phi=PI): E = 2 * [1 + cos(2*PI - PI)] = 2 * [1 + cos(PI)] = 0
         // (pk=2.0 is already the half-barrier height in AMBER prmtop convention)
         let coords = [
             [1.0, 1.0, 0.0],
@@ -400,6 +310,58 @@ mod tests {
         );
     }
 
+    /// A bonded 1-4 pair gets only its scaled energy, with its own SCEE.
+    #[test]
+    fn one_four_pair_is_excluded_and_scaled_by_its_dihedral() {
+        let mut b = atoms(0);
+        for (i, q) in [1.0, 0.0, 0.0, -1.0].into_iter().enumerate() {
+            b.add_atom(Atom {
+                name: format!("Q{i}"),
+                amber_type: "X".into(),
+                lj_type: 0,
+                charge: q,
+                atomic_number: 6,
+                mass: 12.0,
+                radius: 1.5,
+                screen: 0.8,
+            });
+        }
+        let bt = b.add_bond_type(BondType { k: 0.0, r0: 1.0 });
+        for i in 0..3 {
+            b.add_bond(Bond {
+                i,
+                j: i + 1,
+                ty: bt,
+            });
+        }
+        let ty = b.add_dihedral_type(DihedralType {
+            k: 0.0,
+            periodicity: 1.0,
+            phase: 0.0,
+            scee: 2.0,
+            scnb: 1.0,
+        });
+        b.add_dihedral(Dihedral {
+            i: 0,
+            j: 1,
+            k: 2,
+            l: 3,
+            ty,
+            improper: false,
+            calc_14: true,
+        });
+        let top = b.build().unwrap();
+        let coords = [[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0]];
+        let e = compute_mm_energy(&top, &coords);
+        assert_eq!(e.elec, 0.0);
+        // q·q·332.05/4 Å, halved by SCEE 2.
+        assert!(
+            (e.elec_14 - -332.05221729 / 4.0 / 2.0).abs() < 1e-9,
+            "{}",
+            e.elec_14
+        );
+    }
+
     #[test]
     fn test_parse_and_compute() {
         // Integration test using raf.prmtop if available
@@ -410,14 +372,12 @@ mod tests {
 
         let top = rst_core::amber::prmtop::parse_prmtop(path).expect("Failed to parse prmtop");
 
-        // Verify new fields are populated
-        assert!(!top.masses.is_empty());
-        assert!(!top.bond_force_constants.is_empty());
-        assert!(!top.angle_force_constants.is_empty());
-        assert!(!top.dihedral_force_constants.is_empty());
-        assert!(!top.angles.is_empty());
-        assert!(!top.dihedrals.is_empty());
-        assert_eq!(top.charges_amber.len(), top.n_atoms);
-        assert_eq!(top.bond_types.len(), top.bonds.len());
+        assert!(!top.masses().is_empty());
+        assert!(!top.bond_types().is_empty());
+        assert!(!top.angle_types().is_empty());
+        assert!(!top.dihedral_types().is_empty());
+        assert!(!top.angles().is_empty());
+        assert!(!top.dihedrals().is_empty());
+        assert_eq!(top.charges().len(), top.n_atoms());
     }
 }

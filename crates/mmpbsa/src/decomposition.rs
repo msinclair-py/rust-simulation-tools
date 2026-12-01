@@ -6,10 +6,11 @@
 //! molecule, plus its share of the SA non-polar term.
 
 use crate::gb_energy::{GbEnergy, GbParams};
-use crate::mm_energy::{build_14_pairs, build_exclusion_set, lj_ab};
+use crate::mm_energy::build_exclusion_set;
 use crate::sa_energy::{SaEnergy, SaParams};
-use crate::subsystem::{extract_coords, extract_subtopology};
-use rst_core::amber::prmtop::AmberTopology;
+use crate::subsystem::extract_coords;
+use rst_core::topology::Topology;
+use rst_core::units::COULOMB_KCAL_ANGSTROM;
 use std::collections::HashMap;
 
 /// Pre-computed GB and SA energy results that can be reused between
@@ -73,7 +74,7 @@ pub struct DecompositionResult {
 /// * `gb_params` - GB calculation parameters
 /// * `sa_params` - SA calculation parameters
 pub fn decompose_binding_energy(
-    complex_top: &AmberTopology,
+    complex_top: &Topology,
     coords: &[[f64; 3]],
     receptor_residues: &[usize],
     ligand_residues: &[usize],
@@ -95,7 +96,7 @@ pub fn decompose_binding_energy(
 /// energies to skip their recomputation. Use this when you have already
 /// called `compute_binding_energy` and want to reuse those results.
 pub fn decompose_binding_energy_with_precomputed(
-    complex_top: &AmberTopology,
+    complex_top: &Topology,
     coords: &[[f64; 3]],
     receptor_residues: &[usize],
     ligand_residues: &[usize],
@@ -123,16 +124,16 @@ pub fn decompose_binding_energy_with_precomputed(
 ///
 /// Returns `(effective_complex_top, effective_coords, receptor_sel, ligand_sel, remapped_receptor_residues, remapped_ligand_residues)`.
 fn build_effective_complex(
-    topology: &AmberTopology,
+    topology: &Topology,
     coords: &[[f64; 3]],
     receptor_residues: &[usize],
     ligand_residues: &[usize],
 ) -> Result<
     (
-        AmberTopology,
+        Topology,
         Vec<[f64; 3]>,
-        rst_core::amber::prmtop::AtomSelection,
-        rst_core::amber::prmtop::AtomSelection,
+        rst_core::topology::AtomSelection,
+        rst_core::topology::AtomSelection,
         Vec<usize>,
         Vec<usize>,
     ),
@@ -152,7 +153,7 @@ fn build_effective_complex(
     let complex_sel = topology.build_selection(&complex_residues)?;
 
     // Fast path: complex covers all atoms — no extraction needed.
-    if complex_sel.atom_indices.len() == topology.n_atoms {
+    if complex_sel.atom_indices.len() == topology.n_atoms() {
         let receptor_sel = topology.build_selection(receptor_residues)?;
         let ligand_sel = topology.build_selection(ligand_residues)?;
         return Ok((
@@ -168,12 +169,12 @@ fn build_effective_complex(
     // Solvated path: extract a complex sub-topology.
     log::info!(
         "Decomposition: solvated topology detected ({} total atoms). Extracting complex sub-topology ({} atoms from {} residues).",
-        topology.n_atoms,
+        topology.n_atoms(),
         complex_sel.atom_indices.len(),
         complex_residues.len(),
     );
 
-    let complex_top = extract_subtopology(topology, &complex_sel.atom_indices);
+    let complex_top = topology.subset(&complex_sel.atom_indices)?;
     let complex_coords = extract_coords(coords, &complex_sel.atom_indices);
 
     // Re-map receptor/ligand residue indices from original to complex-local.
@@ -208,7 +209,7 @@ fn build_effective_complex(
 }
 
 fn decompose_binding_energy_impl(
-    complex_top: &AmberTopology,
+    complex_top: &Topology,
     coords: &[[f64; 3]],
     receptor_residues: &[usize],
     ligand_residues: &[usize],
@@ -227,11 +228,15 @@ fn decompose_binding_energy_impl(
     ) = build_effective_complex(complex_top, coords, receptor_residues, ligand_residues)?;
 
     let atom_res = effective_complex_top.atom_residue_indices();
-    // Build exclusion and 1-4 sets for the effective complex (not the original solvated topology)
+    // Exclusions (1-2, 1-3, 1-4) and scaled 1-4 pairs of the effective
+    // complex (not the original solvated topology).
     let excluded = build_exclusion_set(&effective_complex_top);
-    let pairs_14 = build_14_pairs(&effective_complex_top);
-    let scee = effective_complex_top.scee_scale_factor;
-    let scnb = effective_complex_top.scnb_scale_factor;
+    let pairs_14: HashMap<(usize, usize), (f64, f64)> = effective_complex_top
+        .pairs_14()
+        .iter()
+        .map(|p| ((p.i, p.j), (p.scee, p.scnb)))
+        .collect();
+    let q = effective_complex_top.charges();
 
     // Accumulate pairwise vdW + elec per residue (receptor↔ligand only)
     let mut res_vdw: HashMap<usize, f64> = HashMap::new();
@@ -248,29 +253,19 @@ fn decompose_binding_energy_impl(
                 continue;
             }
 
-            let (vdw_e, elec_e) = if pairs_14.contains(i, j) {
-                let r2 = r * r;
-                let r6 = r2 * r2 * r2;
-                let r12 = r6 * r6;
-                let (a, b) = lj_ab(&effective_complex_top, ri, li);
-                let vdw = (a / r12 - b / r6) / scnb;
-                let qi = effective_complex_top.charges_amber[ri];
-                let qj = effective_complex_top.charges_amber[li];
-                let elec = qi * qj / r / scee;
-                (vdw, elec)
+            let (scee, scnb) = if let Some(&scale) = pairs_14.get(&(i, j)) {
+                scale
             } else if !excluded.contains(i, j) {
-                let r2 = r * r;
-                let r6 = r2 * r2 * r2;
-                let r12 = r6 * r6;
-                let (a, b) = lj_ab(&effective_complex_top, ri, li);
-                let vdw = a / r12 - b / r6;
-                let qi = effective_complex_top.charges_amber[ri];
-                let qj = effective_complex_top.charges_amber[li];
-                let elec = qi * qj / r;
-                (vdw, elec)
+                (1.0, 1.0)
             } else {
                 continue;
             };
+            let r2 = r * r;
+            let r6 = r2 * r2 * r2;
+            let r12 = r6 * r6;
+            let (a, b) = effective_complex_top.lj_ab(ri, li);
+            let vdw_e = (a / r12 - b / r6) / scnb;
+            let elec_e = COULOMB_KCAL_ANGSTROM * q[ri] * q[li] / r / scee;
 
             // Split equally between the two residues
             let res_ri = atom_res[ri];
@@ -285,9 +280,9 @@ fn decompose_binding_energy_impl(
     // Extract subtopologies and coordinates for receptor and ligand (needed
     // for both GB and SA when not using precomputed values, and also used
     // later for SA per-atom distribution even with precomputed values).
-    let rec_sub_top = extract_subtopology(&effective_complex_top, &rec_sel.atom_indices);
+    let rec_sub_top = effective_complex_top.subset(&rec_sel.atom_indices)?;
     let rec_coords = extract_coords(&complex_coords, &rec_sel.atom_indices);
-    let lig_sub_top = extract_subtopology(&effective_complex_top, &lig_sel.atom_indices);
+    let lig_sub_top = effective_complex_top.subset(&lig_sel.atom_indices)?;
     let lig_coords = extract_coords(&complex_coords, &lig_sel.atom_indices);
 
     // GB decomposition: per-atom ΔGB = GB(complex) - GB(receptor/ligand)
@@ -314,12 +309,12 @@ fn decompose_binding_energy_impl(
     // Compute per-atom self-energy change as a proxy for distribution
     let dielectric_factor =
         -0.5 * (1.0 / gb_params.solute_dielectric - 1.0 / gb_params.solvent_dielectric);
-    let mut atom_gb_weights: Vec<f64> = Vec::with_capacity(effective_complex_top.n_atoms);
+    let mut atom_gb_weights: Vec<f64> = Vec::with_capacity(effective_complex_top.n_atoms());
     let mut total_weight = 0.0f64;
 
     // For receptor atoms
     for (local_i, &global_i) in rec_sel.atom_indices.iter().enumerate() {
-        let q = effective_complex_top.charges_amber[global_i];
+        let q = q[global_i];
         let self_complex = dielectric_factor * q * q / complex_gb.born_radii[global_i];
         let self_isolated = dielectric_factor * q * q / rec_gb.born_radii[local_i];
         let w = (self_complex - self_isolated).abs();
@@ -328,7 +323,7 @@ fn decompose_binding_energy_impl(
     }
     // For ligand atoms
     for (local_i, &global_i) in lig_sel.atom_indices.iter().enumerate() {
-        let q = effective_complex_top.charges_amber[global_i];
+        let q = q[global_i];
         let self_complex = dielectric_factor * q * q / complex_gb.born_radii[global_i];
         let self_isolated = dielectric_factor * q * q / lig_gb.born_radii[local_i];
         let w = (self_complex - self_isolated).abs();
@@ -382,7 +377,7 @@ fn decompose_binding_energy_impl(
         .zip(orig_receptor_residues.iter())
         .map(|(&orig_r, &remapped_r)| ResidueContribution {
             residue_index: orig_r,
-            residue_label: complex_top.residue_labels[orig_r].clone(),
+            residue_label: complex_top.residue_labels()[orig_r].clone(),
             vdw: *res_vdw.get(&remapped_r).unwrap_or(&0.0),
             elec: *res_elec.get(&remapped_r).unwrap_or(&0.0),
             polar: *res_gb.get(&remapped_r).unwrap_or(&0.0),
@@ -395,7 +390,7 @@ fn decompose_binding_energy_impl(
         .zip(orig_ligand_residues.iter())
         .map(|(&orig_r, &remapped_r)| ResidueContribution {
             residue_index: orig_r,
-            residue_label: complex_top.residue_labels[orig_r].clone(),
+            residue_label: complex_top.residue_labels()[orig_r].clone(),
             vdw: *res_vdw.get(&remapped_r).unwrap_or(&0.0),
             elec: *res_elec.get(&remapped_r).unwrap_or(&0.0),
             polar: *res_gb.get(&remapped_r).unwrap_or(&0.0),
@@ -429,14 +424,14 @@ mod tests {
         let top =
             rst_core::amber::prmtop::parse_prmtop(prmtop_path).expect("Failed to parse prmtop");
         let mut reader =
-            MdcrdReader::open(mdcrd_path, top.n_atoms, false).expect("Failed to open mdcrd");
+            MdcrdReader::open(mdcrd_path, top.n_atoms(), false).expect("Failed to open mdcrd");
         let (coords, _box_dims) = reader
             .read_frame()
             .expect("Failed to read frame")
             .expect("No frames");
 
         let receptor_residues: Vec<usize> = (0..166).collect();
-        let ligand_residues: Vec<usize> = (166..top.n_residues).collect();
+        let ligand_residues: Vec<usize> = (166..top.n_residues()).collect();
 
         let gb_params = GbParams {
             model: GbModel::ObcI,

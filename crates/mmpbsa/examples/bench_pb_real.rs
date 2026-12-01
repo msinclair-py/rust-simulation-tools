@@ -17,7 +17,8 @@ fn main() {
 
     println!(
         "System: {} atoms, {} residues",
-        topo.n_atoms, topo.n_residues
+        topo.n_atoms(),
+        topo.n_residues()
     );
 
     let receptor_residues: Vec<usize> = (0..307).collect();

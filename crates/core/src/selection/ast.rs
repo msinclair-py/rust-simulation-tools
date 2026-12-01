@@ -85,7 +85,9 @@ pub enum NumericField {
     Mass,
     Charge,
     Radius,
+    /// LJ σ in nm (the selection language keeps its pre-ADR-0002 units).
     Sigma,
+    /// LJ ε in kJ/mol.
     Epsilon,
 }
 
