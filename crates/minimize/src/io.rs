@@ -1,11 +1,49 @@
-//! Coordinate file I/O utilities for minimization.
+//! Coordinate file I/O for minimization, and the file-level entry point
+//! [`minimize_file`].
 //!
 //! Writes AMBER inpcrd/rst7 coordinate files with positions in Å. Reading
 //! goes through `rst_core::amber::inpcrd::parse_inpcrd`, which also returns Å.
 
 use std::path::Path;
 
+use rst_core::amber::inpcrd::parse_inpcrd;
 use rst_core::amber::inpcrd_writer::{write_inpcrd, InpcrdData};
+use rst_core::topology::Topology;
+
+use crate::config::MinimizeConfig;
+use crate::minimizer::{minimize, MinimizeResult};
+
+/// Why [`minimize_file`] failed.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum MinimizeFileError {
+    /// Reading the coordinates or writing the result failed.
+    #[error("{0}")]
+    Io(String),
+    /// The minimization itself rejected the input.
+    #[error("{0}")]
+    Minimize(String),
+}
+
+/// Minimize the coordinates in `inpcrd_path` (Å) against `topology` and, if
+/// `output` is given, write the minimized coordinates and box there.
+pub fn minimize_file(
+    topology: &Topology,
+    inpcrd_path: &Path,
+    config: &MinimizeConfig,
+    output: Option<&Path>,
+) -> Result<MinimizeResult, MinimizeFileError> {
+    let crd = parse_inpcrd(inpcrd_path).map_err(MinimizeFileError::Io)?;
+    let (mut positions, mut box_dims) = (crd.positions, crd.box_dimensions);
+
+    let result = minimize(topology, &mut positions, &mut box_dims, config)
+        .map_err(MinimizeFileError::Minimize)?;
+
+    if let Some(path) = output {
+        write_minimized_coords(path, &positions, box_dims, "minimized coordinates")
+            .map_err(MinimizeFileError::Io)?;
+    }
+    Ok(result)
+}
 
 /// Write minimized coordinates to an inpcrd file.
 ///
@@ -40,7 +78,6 @@ pub fn write_minimized_coords(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rst_core::amber::inpcrd::parse_inpcrd;
 
     #[test]
     fn write_and_read_roundtrip() {

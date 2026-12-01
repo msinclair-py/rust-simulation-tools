@@ -3,10 +3,27 @@
 //! This module provides efficient computation of per-residue interaction energies
 //! using cell lists for neighbor searching and reaction field electrostatics.
 
+mod session;
+
+pub use session::{FingerprintMode, FrameFingerprint, Session, SessionError};
+
 use rayon::prelude::*;
 use std::cell::RefCell;
 
+use crate::topology::Topology;
+use crate::units::{ANGSTROM_TO_NM, KCAL_TO_KJ};
 use crate::util::distance_squared;
+
+/// Per-atom LJ σ (nm) and ε (kJ/mol), the units the fingerprint calculation
+/// works in (ADR-0002).
+pub fn lj_params_nm_kj(topology: &Topology) -> (Vec<f64>, Vec<f64>) {
+    (0..topology.n_atoms())
+        .map(|i| {
+            let (sigma, epsilon) = topology.lj_sigma_epsilon(i);
+            (sigma * ANGSTROM_TO_NM, epsilon * KCAL_TO_KJ)
+        })
+        .unzip()
+}
 
 // Physical constants
 const COULOMB_CONSTANT: f64 = 138.935458; // kJ/(mol·nm·e²)

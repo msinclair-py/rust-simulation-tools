@@ -14,14 +14,17 @@ use pyo3::types::{PyDict, PyList};
 
 use rst_core::amber::inpcrd::parse_inpcrd;
 use rst_core::amber::prmtop::parse_prmtop;
-use rst_core::fingerprint::{compute_fingerprints_from_residues, PartnerData, ResidueData};
+use rst_core::fingerprint::{
+    compute_fingerprints_from_residues, lj_params_nm_kj, FingerprintMode, PartnerData, ResidueData,
+    Session as FingerprintSession, SessionError,
+};
 use rst_core::kabsch::kabsch_align;
 use rst_core::sasa::{get_vdw_radius, SASAEngine};
 use rst_core::selection::Selection;
-use rst_core::topology::{AtomSelection, Topology};
-use rst_core::trajectory::dcd::{read_dcd_header, DcdReader};
-use rst_core::units::{scale_coords, ANGSTROM_TO_NM, KCAL_TO_KJ, NM_TO_ANGSTROM};
-use rst_core::wrapping::unwrap_system;
+use rst_core::topology::Topology;
+use rst_core::trajectory::dcd::{read_dcd_header, DcdReader, FrameRange};
+use rst_core::units::{scale_coords, ANGSTROM_TO_NM, NM_TO_ANGSTROM};
+use rst_core::wrapping::{unwrap_dcd, unwrap_system, UnwrapDcdError};
 
 use rst_ipsae::{ChainType, ScoringParams};
 
@@ -29,8 +32,8 @@ use rst_tleap::IonCount;
 
 use rst_minimize::config::MinimizeConfig;
 use rst_minimize::force::EnergyComponents;
-use rst_minimize::io as minimize_io;
 use rst_minimize::minimizer;
+use rst_minimize::{minimize_file, MinimizeFileError};
 
 use rst_mmpbsa::binding::{self, BindingConfig, SolvationMethod, TrajectoryFormat};
 use rst_mmpbsa::decomposition;
@@ -211,81 +214,30 @@ fn unwrap_dcd_py<'py>(
     end_frame: Option<usize>,
     stride: usize,
 ) -> PyResult<(Bound<'py, PyArray3<f64>>, Bound<'py, PyArray2<f64>>)> {
-    let mut reader = DcdReader::open(dcd_path)
-        .map_err(|e| PyIOError::new_err(format!("Failed to open DCD: {}", e)))?;
+    let range = FrameRange {
+        start: start_frame,
+        end: end_frame,
+        stride,
+    };
+    let out = unwrap_dcd(dcd_path, range).map_err(|e| match e {
+        UnwrapDcdError::Io(m) => PyIOError::new_err(m),
+        UnwrapDcdError::Invalid(m) => PyValueError::new_err(m),
+    })?;
 
-    if !reader.header().has_unit_cell {
-        return Err(PyValueError::new_err(
-            "DCD file does not contain unit cell information required for unwrapping",
-        ));
-    }
-
-    let total_frames = reader.n_frames();
-    let actual_end = end_frame.unwrap_or(total_frames).min(total_frames);
-
-    if start_frame >= actual_end {
-        return Err(PyValueError::new_err(format!(
-            "start_frame ({}) must be less than end_frame ({})",
-            start_frame, actual_end
-        )));
-    }
-
-    // Read selected frames
-    let mut trajectory: Vec<Vec<[f64; 3]>> = Vec::new();
-    let mut box_dimensions: Vec<[f64; 3]> = Vec::new();
-
-    for frame_idx in (start_frame..actual_end).step_by(stride) {
-        reader.seek_frame(frame_idx).map_err(|e| {
-            PyIOError::new_err(format!("Failed to seek to frame {}: {}", frame_idx, e))
-        })?;
-
-        match reader.read_frame() {
-            Ok(Some((coords, Some(box_info)))) => {
-                // box_info is [a, b, c, alpha, beta, gamma]; lengths in Å
-                trajectory.push(coords);
-                box_dimensions.push([box_info[0], box_info[1], box_info[2]]);
-            }
-            Ok(Some((_, None))) => {
-                return Err(PyValueError::new_err(format!(
-                    "Frame {} missing unit cell information",
-                    frame_idx
-                )));
-            }
-            Ok(None) => break,
-            Err(e) => {
-                return Err(PyIOError::new_err(format!(
-                    "Failed to read frame {}: {}",
-                    frame_idx, e
-                )));
-            }
-        }
-    }
-
-    if trajectory.is_empty() {
-        return Err(PyValueError::new_err("No frames were read from DCD file"));
-    }
-
-    // Perform unwrapping
-    let unwrapped = unwrap_system(&trajectory, &box_dimensions)
-        .map_err(|e| PyValueError::new_err(format!("Unwrapping failed: {}", e)))?;
-
-    // Convert to numpy arrays
-    let n_frames = unwrapped.len();
-
-    let unwrapped_nm: Vec<Vec<[f64; 3]>> =
-        unwrapped.iter().map(|f| coords_angstrom_to_nm(f)).collect();
-    let traj_array = trajectory_to_array3(&unwrapped_nm);
-    let mut box_array = Array2::<f64>::zeros((n_frames, 3));
-    for (i, box_dim) in box_dimensions.iter().enumerate() {
-        let [a, b, c] = box_lengths_angstrom_to_nm(box_dim);
-        box_array[[i, 0]] = a;
-        box_array[[i, 1]] = b;
-        box_array[[i, 2]] = c;
-    }
+    let unwrapped_nm: Vec<Vec<[f64; 3]>> = out
+        .positions
+        .iter()
+        .map(|f| coords_angstrom_to_nm(f))
+        .collect();
+    let box_nm: Vec<[f64; 3]> = out
+        .box_lengths
+        .iter()
+        .map(box_lengths_angstrom_to_nm)
+        .collect();
 
     Ok((
-        traj_array.to_pyarray_bound(py),
-        box_array.to_pyarray_bound(py),
+        trajectory_to_array3(&unwrapped_nm).to_pyarray_bound(py),
+        Array2::from(box_nm).to_pyarray_bound(py),
     ))
 }
 
@@ -852,12 +804,12 @@ impl PyTopology {
 
     /// Per-atom LJ σ in nm.
     fn sigmas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec_bound(py, lj_nm_kj(&self.inner).0)
+        PyArray1::from_vec_bound(py, lj_params_nm_kj(&self.inner).0)
     }
 
     /// Per-atom LJ ε in kJ/mol.
     fn epsilons<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec_bound(py, lj_nm_kj(&self.inner).1)
+        PyArray1::from_vec_bound(py, lj_params_nm_kj(&self.inner).1)
     }
 
     fn atom_residue_indices<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
@@ -1000,17 +952,6 @@ impl PyTopology {
             .get_bonds_for_residues(&residue_indices)
             .map_err(PyValueError::new_err)
     }
-}
-
-/// Per-atom LJ (σ in nm, ε in kJ/mol): the units the Python API and the
-/// fingerprint calculation promise (ADR-0002).
-fn lj_nm_kj(top: &Topology) -> (Vec<f64>, Vec<f64>) {
-    (0..top.n_atoms())
-        .map(|i| {
-            let (sigma, epsilon) = top.lj_sigma_epsilon(i);
-            (sigma * ANGSTROM_TO_NM, epsilon * KCAL_TO_KJ)
-        })
-        .unzip()
 }
 
 #[pyfunction]
@@ -1199,20 +1140,35 @@ enum PyFingerprintMode {
     Binder = 1,
 }
 
+impl From<PyFingerprintMode> for FingerprintMode {
+    fn from(mode: PyFingerprintMode) -> Self {
+        match mode {
+            PyFingerprintMode::Target => FingerprintMode::Target,
+            PyFingerprintMode::Binder => FingerprintMode::Binder,
+        }
+    }
+}
+
+impl From<FingerprintMode> for PyFingerprintMode {
+    fn from(mode: FingerprintMode) -> Self {
+        match mode {
+            FingerprintMode::Target => PyFingerprintMode::Target,
+            FingerprintMode::Binder => PyFingerprintMode::Binder,
+        }
+    }
+}
+
+fn session_err(e: SessionError) -> PyErr {
+    match e {
+        SessionError::Io(m) => PyIOError::new_err(m),
+        SessionError::Invalid(m) => PyValueError::new_err(m),
+    }
+}
+
 #[pyclass(name = "FingerprintSession")]
 struct PyFingerprintSession {
-    topology: Topology,
-    /// Per-atom LJ σ (nm) and ε (kJ/mol) for the fingerprint calculation.
-    fp_sigmas: Vec<f64>,
-    fp_epsilons: Vec<f64>,
-    dcd_reader: Option<DcdReader>,
-    target_residues: Vec<usize>,
-    binder_residues: Vec<usize>,
-    fingerprint_mode: PyFingerprintMode,
+    inner: FingerprintSession,
     return_residue_names: bool,
-    // Cached selections
-    target_selection: Option<AtomSelection>,
-    binder_atom_indices: Vec<usize>,
 }
 
 #[pymethods]
@@ -1220,69 +1176,28 @@ impl PyFingerprintSession {
     #[new]
     #[pyo3(signature = (topology_path, dcd_path=None))]
     fn new(topology_path: &str, dcd_path: Option<&str>) -> PyResult<Self> {
-        let topology = parse_prmtop(topology_path)
-            .map_err(|e| PyIOError::new_err(format!("Failed to read topology: {}", e)))?;
-
-        let dcd_reader = if let Some(path) = dcd_path {
-            Some(
-                DcdReader::open(path)
-                    .map_err(|e| PyIOError::new_err(format!("Failed to open DCD: {}", e)))?,
-            )
-        } else {
-            None
-        };
-
-        let (fp_sigmas, fp_epsilons) = lj_nm_kj(&topology);
+        let inner = FingerprintSession::open(topology_path, dcd_path.map(std::path::Path::new))
+            .map_err(session_err)?;
         Ok(PyFingerprintSession {
-            topology,
-            fp_sigmas,
-            fp_epsilons,
-            dcd_reader,
-            target_residues: Vec::new(),
-            binder_residues: Vec::new(),
-            fingerprint_mode: PyFingerprintMode::Target,
+            inner,
             return_residue_names: false,
-            target_selection: None,
-            binder_atom_indices: Vec::new(),
         })
     }
 
     fn set_target_residues(&mut self, residue_indices: Vec<usize>) -> PyResult<()> {
-        let selection = self
-            .topology
-            .build_selection(&residue_indices)
-            .map_err(PyValueError::new_err)?;
-        self.target_residues = residue_indices;
-        self.target_selection = Some(selection);
-        Ok(())
+        self.inner
+            .set_target_residues(residue_indices)
+            .map_err(session_err)
     }
 
     fn set_binder_residues(&mut self, residue_indices: Vec<usize>) -> PyResult<()> {
-        // Check for overlap with target residues
-        if !self.target_residues.is_empty() {
-            let target_set: std::collections::HashSet<usize> =
-                self.target_residues.iter().copied().collect();
-            for &idx in &residue_indices {
-                if target_set.contains(&idx) {
-                    return Err(PyValueError::new_err(format!(
-                        "Binder and target selections overlap at residue {}",
-                        idx
-                    )));
-                }
-            }
-        }
-
-        let indices = self
-            .topology
-            .get_atom_indices_for_residues(&residue_indices)
-            .map_err(PyValueError::new_err)?;
-        self.binder_residues = residue_indices;
-        self.binder_atom_indices = indices;
-        Ok(())
+        self.inner
+            .set_binder_residues(residue_indices)
+            .map_err(session_err)
     }
 
     fn set_fingerprint_mode(&mut self, mode: PyFingerprintMode) -> PyResult<()> {
-        self.fingerprint_mode = mode;
+        self.inner.set_mode(mode.into());
         Ok(())
     }
 
@@ -1296,102 +1211,17 @@ impl PyFingerprintSession {
         self.return_residue_names = value;
     }
 
-    fn compute_next_frame<'py>(&mut self, py: Python<'py>) -> PyResult<Option<PyObject>> {
-        let reader = self
-            .dcd_reader
-            .as_mut()
-            .ok_or_else(|| PyValueError::new_err("No DCD file loaded"))?;
-
-        let frame_data = reader.read_frame().map_err(PyIOError::new_err)?;
-
-        let (positions, _box_info) = match frame_data {
-            Some(data) => data,
-            None => return Ok(None),
+    fn compute_next_frame(&mut self, py: Python<'_>) -> PyResult<Option<PyObject>> {
+        let Some(fp) = self.inner.next_frame().map_err(session_err)? else {
+            return Ok(None);
         };
-        // Fingerprint follows OpenMM conventions (nm, kJ/mol).
-        let positions = coords_angstrom_to_nm(&positions);
-
-        if self.target_selection.is_none() {
-            return Err(PyValueError::new_err("Target selection not set"));
-        }
-        if self.binder_atom_indices.is_empty() && self.binder_residues.is_empty() {
-            return Err(PyValueError::new_err("Binder selection not set"));
-        }
-
-        // Determine which residues to fingerprint and which are partners based on mode
-        let (fingerprint_residues, partner_indices) = match self.fingerprint_mode {
-            PyFingerprintMode::Target => {
-                let selection = self.target_selection.as_ref().unwrap();
-                let n_residues = selection.residue_offsets.len() - 1;
-                let mut residues = Vec::with_capacity(n_residues);
-                for r in 0..n_residues {
-                    let start = selection.residue_offsets[r];
-                    let end = selection.residue_offsets[r + 1];
-                    let atom_indices = &selection.atom_indices[start..end];
-                    let residue = ResidueData::from_global_indices(
-                        &positions,
-                        self.topology.charges(),
-                        &self.fp_sigmas,
-                        &self.fp_epsilons,
-                        atom_indices,
-                    );
-                    residues.push(residue);
-                }
-                (residues, self.binder_atom_indices.clone())
-            }
-            PyFingerprintMode::Binder => {
-                // Build binder selection for fingerprinting
-                let binder_selection = self
-                    .topology
-                    .build_selection(&self.binder_residues)
-                    .map_err(PyValueError::new_err)?;
-                let n_residues = binder_selection.residue_offsets.len() - 1;
-                let mut residues = Vec::with_capacity(n_residues);
-                for r in 0..n_residues {
-                    let start = binder_selection.residue_offsets[r];
-                    let end = binder_selection.residue_offsets[r + 1];
-                    let atom_indices = &binder_selection.atom_indices[start..end];
-                    let residue = ResidueData::from_global_indices(
-                        &positions,
-                        self.topology.charges(),
-                        &self.fp_sigmas,
-                        &self.fp_epsilons,
-                        atom_indices,
-                    );
-                    residues.push(residue);
-                }
-                // Partner is the target atoms
-                let target_selection = self.target_selection.as_ref().unwrap();
-                (residues, target_selection.atom_indices.clone())
-            }
-        };
-
-        let partner = PartnerData::new(
-            &positions,
-            self.topology.charges(),
-            &self.fp_sigmas,
-            &self.fp_epsilons,
-            &partner_indices,
-        );
-
-        let (elec, vdw) = compute_fingerprints_from_residues(&fingerprint_residues, &partner);
-
-        let vdw_arr = PyArray1::from_vec_bound(py, vdw);
-        let elec_arr = PyArray1::from_vec_bound(py, elec);
-
+        let vdw = PyArray1::from_vec_bound(py, fp.vdw);
+        let elec = PyArray1::from_vec_bound(py, fp.elec);
         if self.return_residue_names {
-            let indices = match self.fingerprint_mode {
-                PyFingerprintMode::Target => &self.target_residues,
-                PyFingerprintMode::Binder => &self.binder_residues,
-            };
-            let labels: Vec<&str> = indices
-                .iter()
-                .filter_map(|&i| self.topology.residue_labels().get(i).map(|s| s.as_str()))
-                .collect();
-            let names = PyList::new_bound(py, &labels);
-            Ok(Some((vdw_arr, elec_arr, names).into_py(py)))
+            let names = PyList::new_bound(py, self.inner.fingerprint_residue_labels());
+            Ok(Some((vdw, elec, names).into_py(py)))
         } else {
-            Ok(Some((vdw_arr, elec_arr).into_py(py)))
+            Ok(Some((vdw, elec).into_py(py)))
         }
     }
 
@@ -1399,7 +1229,7 @@ impl PyFingerprintSession {
         slf
     }
 
-    fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<PyObject>> {
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<PyObject>> {
         self.compute_next_frame(py)
     }
 
@@ -1407,93 +1237,65 @@ impl PyFingerprintSession {
 
     #[getter]
     fn n_atoms(&self) -> usize {
-        self.topology.n_atoms()
+        self.inner.topology().n_atoms()
     }
 
     #[getter]
     fn n_residues(&self) -> usize {
-        self.topology.n_residues()
+        self.inner.topology().n_residues()
     }
 
     #[getter]
     fn n_frames(&self) -> usize {
-        self.dcd_reader.as_ref().map(|r| r.n_frames()).unwrap_or(0)
+        self.inner.n_frames()
     }
 
     #[getter]
     fn current_frame(&self) -> usize {
-        self.dcd_reader
-            .as_ref()
-            .map(|r| r.current_frame())
-            .unwrap_or(0)
+        self.inner.current_frame()
     }
 
     fn seek(&mut self, frame: usize) -> PyResult<()> {
-        let reader = self
-            .dcd_reader
-            .as_mut()
-            .ok_or_else(|| PyValueError::new_err("No DCD trajectory loaded"))?;
-        reader.seek_frame(frame).map_err(PyIOError::new_err)
+        self.inner.seek(frame).map_err(session_err)
     }
 
     #[getter]
     fn residue_labels<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        let indices = match self.fingerprint_mode {
-            PyFingerprintMode::Target => &self.target_residues,
-            PyFingerprintMode::Binder => &self.binder_residues,
-        };
-        let labels: Vec<&str> = indices
-            .iter()
-            .filter_map(|&i| self.topology.residue_labels().get(i).map(|s| s.as_str()))
-            .collect();
-        PyList::new_bound(py, &labels)
+        PyList::new_bound(py, self.inner.fingerprint_residue_labels())
     }
 
     #[getter]
     fn n_fingerprint_residues(&self) -> usize {
-        match self.fingerprint_mode {
-            PyFingerprintMode::Target => self.target_residues.len(),
-            PyFingerprintMode::Binder => self.binder_residues.len(),
-        }
+        self.inner.fingerprint_residues().len()
     }
 
     #[getter]
     fn fingerprint_mode(&self) -> PyFingerprintMode {
-        self.fingerprint_mode
+        self.inner.mode().into()
     }
 
     /// Get the binder residue indices (0-based).
     #[getter]
     fn binder_residue_indices<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        PyList::new_bound(py, &self.binder_residues)
+        PyList::new_bound(py, self.inner.binder_residues())
     }
 
     /// Get the target residue indices (0-based).
     #[getter]
     fn target_residue_indices<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        PyList::new_bound(py, &self.target_residues)
+        PyList::new_bound(py, self.inner.target_residues())
     }
 
     /// Get the binder residue labels directly (independent of fingerprint_mode).
     #[getter]
     fn binder_residue_labels<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        let labels: Vec<&str> = self
-            .binder_residues
-            .iter()
-            .filter_map(|&i| self.topology.residue_labels().get(i).map(|s| s.as_str()))
-            .collect();
-        PyList::new_bound(py, &labels)
+        PyList::new_bound(py, self.inner.binder_residue_labels())
     }
 
     /// Get the target residue labels directly (independent of fingerprint_mode).
     #[getter]
     fn target_residue_labels<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        let labels: Vec<&str> = self
-            .target_residues
-            .iter()
-            .filter_map(|&i| self.topology.residue_labels().get(i).map(|s| s.as_str()))
-            .collect();
-        PyList::new_bound(py, &labels)
+        PyList::new_bound(py, self.inner.target_residue_labels())
     }
 }
 
@@ -3010,6 +2812,27 @@ impl PyMinimizeResult {
     }
 }
 
+/// Shared by `minimize` and `minimize_topology`: config default, error mapping.
+fn run_minimize_file(
+    topology: &Topology,
+    inpcrd_path: &str,
+    config: Option<&PyMinimizeConfig>,
+    output: Option<&str>,
+) -> PyResult<PyMinimizeResult> {
+    let cfg = config.map(|c| c.inner.clone()).unwrap_or_default();
+    minimize_file(
+        topology,
+        std::path::Path::new(inpcrd_path),
+        &cfg,
+        output.map(std::path::Path::new),
+    )
+    .map(|inner| PyMinimizeResult { inner })
+    .map_err(|e| match e {
+        MinimizeFileError::Io(m) => PyIOError::new_err(m),
+        MinimizeFileError::Minimize(m) => PyValueError::new_err(m),
+    })
+}
+
 /// Run energy minimization from file paths.
 ///
 /// Reads the topology and coordinates, performs minimization, optionally
@@ -3034,25 +2857,7 @@ fn minimize_py(
 ) -> PyResult<PyMinimizeResult> {
     let topology = parse_prmtop(prmtop_path).map_err(PyIOError::new_err)?;
 
-    let crd = parse_inpcrd(inpcrd_path).map_err(PyIOError::new_err)?;
-    let (mut positions, mut box_dims) = (crd.positions, crd.box_dimensions);
-
-    let cfg = config.map(|c| c.inner.clone()).unwrap_or_default();
-
-    let result = minimizer::minimize(&topology, &mut positions, &mut box_dims, &cfg)
-        .map_err(PyValueError::new_err)?;
-
-    if let Some(out_path) = output {
-        minimize_io::write_minimized_coords(
-            std::path::Path::new(out_path),
-            &positions,
-            box_dims,
-            "minimized coordinates",
-        )
-        .map_err(PyIOError::new_err)?;
-    }
-
-    Ok(PyMinimizeResult { inner: result })
+    run_minimize_file(&topology, inpcrd_path, config, output)
 }
 
 /// Run energy minimization using an existing AmberTopology object.
@@ -3077,25 +2882,7 @@ fn minimize_topology_py(
     config: Option<&PyMinimizeConfig>,
     output: Option<&str>,
 ) -> PyResult<PyMinimizeResult> {
-    let crd = parse_inpcrd(inpcrd_path).map_err(PyIOError::new_err)?;
-    let (mut positions, mut box_dims) = (crd.positions, crd.box_dimensions);
-
-    let cfg = config.map(|c| c.inner.clone()).unwrap_or_default();
-
-    let result = minimizer::minimize(&topology.inner, &mut positions, &mut box_dims, &cfg)
-        .map_err(PyValueError::new_err)?;
-
-    if let Some(out_path) = output {
-        minimize_io::write_minimized_coords(
-            std::path::Path::new(out_path),
-            &positions,
-            box_dims,
-            "minimized coordinates",
-        )
-        .map_err(PyIOError::new_err)?;
-    }
-
-    Ok(PyMinimizeResult { inner: result })
+    run_minimize_file(&topology.inner, inpcrd_path, config, output)
 }
 
 // ============================================================================
