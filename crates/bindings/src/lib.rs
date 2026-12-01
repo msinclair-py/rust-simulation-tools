@@ -81,7 +81,7 @@ fn array2_to_coords(arr: &ndarray::ArrayView2<f64>) -> Vec<[f64; 3]> {
 }
 
 // Unit edge (ADR-0002): Rust readers and physics work in Å; the Python API
-// takes and returns nm. These two helpers are the only crossing points.
+// takes and returns nm. Every length crossing goes through these helpers.
 
 /// Python-side nm → Rust-side Å.
 fn coords_nm_to_angstrom(coords: &[[f64; 3]]) -> Vec<[f64; 3]> {
@@ -93,16 +93,19 @@ fn coords_angstrom_to_nm(coords: &[[f64; 3]]) -> Vec<[f64; 3]> {
     scale_coords(coords, ANGSTROM_TO_NM)
 }
 
+/// Box lengths `[a, b, c]`: Å → nm.
+fn box_lengths_angstrom_to_nm(b: &[f64; 3]) -> [f64; 3] {
+    [
+        b[0] * ANGSTROM_TO_NM,
+        b[1] * ANGSTROM_TO_NM,
+        b[2] * ANGSTROM_TO_NM,
+    ]
+}
+
 /// Unit-cell `[a, b, c, alpha, beta, gamma]`: lengths Å → nm, angles unchanged.
 fn unit_cell_angstrom_to_nm(cell: &[f64; 6]) -> [f64; 6] {
-    [
-        cell[0] * ANGSTROM_TO_NM,
-        cell[1] * ANGSTROM_TO_NM,
-        cell[2] * ANGSTROM_TO_NM,
-        cell[3],
-        cell[4],
-        cell[5],
-    ]
+    let [a, b, c] = box_lengths_angstrom_to_nm(&[cell[0], cell[1], cell[2]]);
+    [a, b, c, cell[3], cell[4], cell[5]]
 }
 
 // ============================================================================
@@ -275,9 +278,10 @@ fn unwrap_dcd_py<'py>(
     let traj_array = trajectory_to_array3(&unwrapped_nm);
     let mut box_array = Array2::<f64>::zeros((n_frames, 3));
     for (i, box_dim) in box_dimensions.iter().enumerate() {
-        box_array[[i, 0]] = box_dim[0] * ANGSTROM_TO_NM;
-        box_array[[i, 1]] = box_dim[1] * ANGSTROM_TO_NM;
-        box_array[[i, 2]] = box_dim[2] * ANGSTROM_TO_NM;
+        let [a, b, c] = box_lengths_angstrom_to_nm(box_dim);
+        box_array[[i, 0]] = a;
+        box_array[[i, 1]] = b;
+        box_array[[i, 2]] = c;
     }
 
     Ok((
@@ -1023,13 +1027,9 @@ fn read_inpcrd_py<'py>(
         coord_array[[i, 2]] = z;
     }
 
-    let box_dims = coords.box_dimensions.map(|b| {
-        vec![
-            b[0] * ANGSTROM_TO_NM,
-            b[1] * ANGSTROM_TO_NM,
-            b[2] * ANGSTROM_TO_NM,
-        ]
-    });
+    let box_dims = coords
+        .box_dimensions
+        .map(|b| box_lengths_angstrom_to_nm(&b).to_vec());
 
     Ok((coord_array.to_pyarray_bound(py), box_dims))
 }

@@ -44,6 +44,32 @@ fn inpcrd_positions_and_box_are_angstrom() {
     assert_eq!(crd.box_angles, Some([90.0, 90.0, 90.0]));
 }
 
+#[test]
+fn inpcrd_without_box_line_has_no_box() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("no_box.inpcrd");
+    std::fs::write(
+        &path,
+        "one atom\n     1\n   1.0000000   2.0000000   3.0000000\n",
+    )
+    .unwrap();
+
+    let crd = parse_inpcrd(&path).unwrap();
+
+    assert_eq!(crd.positions, vec![[1.0, 2.0, 3.0]]);
+    assert_eq!(crd.box_dimensions, None);
+}
+
+#[test]
+fn inpcrd_empty_or_missing_file_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty.inpcrd");
+    std::fs::write(&empty, "").unwrap();
+
+    assert!(parse_inpcrd(&empty).is_err());
+    assert!(parse_inpcrd(dir.path().join("missing.inpcrd")).is_err());
+}
+
 /// Expected values are MDAnalysis's reading of the same frame (Å).
 #[test]
 fn dcd_positions_and_box_lengths_are_angstrom() {
