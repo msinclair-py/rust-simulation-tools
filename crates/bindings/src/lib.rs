@@ -37,7 +37,6 @@ use rst_mmpbsa::decomposition;
 use rst_mmpbsa::entropy;
 use rst_mmpbsa::gb_energy::{self, GbModel, GbParams};
 use rst_mmpbsa::mdcrd::MdcrdReader;
-use rst_mmpbsa::mm_energy;
 use rst_mmpbsa::pb_energy::{self, PbParams};
 use rst_mmpbsa::sa_energy::{self, SaParams};
 
@@ -1732,7 +1731,7 @@ impl PySaParams {
 
 #[pyclass(name = "MmEnergy")]
 struct PyMmEnergy {
-    inner: mm_energy::MmEnergy,
+    inner: rst_mm::MmEnergy,
 }
 
 #[pymethods]
@@ -2121,7 +2120,7 @@ fn compute_mm_energy_py(
 ) -> PyResult<PyMmEnergy> {
     let coords_nm = array2_to_coords(&coords.as_array());
     let coords_vec = coords_nm_to_angstrom(&coords_nm);
-    let inner = mm_energy::compute_mm_energy(&topology.inner, &coords_vec);
+    let inner = rst_mm::MmModel::new(&topology.inner).energy(&topology.inner, &coords_vec);
     Ok(PyMmEnergy { inner })
 }
 

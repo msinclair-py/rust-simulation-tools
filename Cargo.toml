@@ -6,6 +6,7 @@ members = [
     "crates/ipsae",
     "crates/tleap",
     "crates/minimize",
+    "crates/mm",
     "crates/am1",
     "crates/antechamber",
 ]

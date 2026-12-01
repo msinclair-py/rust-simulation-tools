@@ -6,11 +6,10 @@
 //! molecule, plus its share of the SA non-polar term.
 
 use crate::gb_energy::{GbEnergy, GbParams};
-use crate::mm_energy::build_exclusion_set;
 use crate::sa_energy::{SaEnergy, SaParams};
 use crate::subsystem::extract_coords;
 use rst_core::topology::Topology;
-use rst_core::units::COULOMB_KCAL_ANGSTROM;
+use rst_mm::{nonbonded, MmModel};
 use std::collections::HashMap;
 
 /// Pre-computed GB and SA energy results that can be reused between
@@ -228,14 +227,9 @@ fn decompose_binding_energy_impl(
     ) = build_effective_complex(complex_top, coords, receptor_residues, ligand_residues)?;
 
     let atom_res = effective_complex_top.atom_residue_indices();
-    // Exclusions (1-2, 1-3, 1-4) and scaled 1-4 pairs of the effective
-    // complex (not the original solvated topology).
-    let excluded = build_exclusion_set(&effective_complex_top);
-    let pairs_14: HashMap<(usize, usize), (f64, f64)> = effective_complex_top
-        .pairs_14()
-        .iter()
-        .map(|p| ((p.i, p.j), (p.scee, p.scnb)))
-        .collect();
+    // Exclusions and 1-4 scaling of the effective complex (not the original
+    // solvated topology).
+    let mm = MmModel::new(&effective_complex_top);
     let q = effective_complex_top.charges();
 
     // Accumulate pairwise vdW + elec per residue (receptor↔ligand only)
@@ -244,28 +238,16 @@ fn decompose_binding_energy_impl(
 
     for &ri in &rec_sel.atom_indices {
         for &li in &lig_sel.atom_indices {
-            let (i, j) = if ri < li { (ri, li) } else { (li, ri) };
-            let dx = complex_coords[ri][0] - complex_coords[li][0];
-            let dy = complex_coords[ri][1] - complex_coords[li][1];
-            let dz = complex_coords[ri][2] - complex_coords[li][2];
-            let r = (dx * dx + dy * dy + dz * dz).sqrt();
-            if r < 1e-10 {
-                continue;
-            }
-
-            let (scee, scnb) = if let Some(&scale) = pairs_14.get(&(i, j)) {
-                scale
-            } else if !excluded.contains(i, j) {
-                (1.0, 1.0)
-            } else {
+            let Some(scaling) = mm.pair_scaling(ri, li) else {
                 continue;
             };
-            let r2 = r * r;
-            let r6 = r2 * r2 * r2;
-            let r12 = r6 * r6;
-            let (a, b) = effective_complex_top.lj_ab(ri, li);
-            let vdw_e = (a / r12 - b / r6) / scnb;
-            let elec_e = COULOMB_KCAL_ANGSTROM * q[ri] * q[li] / r / scee;
+            let d = nonbonded::delta(&complex_coords[ri], &complex_coords[li], None);
+            let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if r2 < nonbonded::MIN_R2 {
+                continue;
+            }
+            let (vdw_e, elec_e, _) =
+                nonbonded::pair(&effective_complex_top, &mm, ri, li, r2, scaling);
 
             // Split equally between the two residues
             let res_ri = atom_res[ri];

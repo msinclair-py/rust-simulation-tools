@@ -20,13 +20,13 @@ use rst_core::topology::{
     Angle, AngleType, Atom, Bond, BondType, Dihedral, DihedralType, LjTable, Topology,
     TopologyBuilder,
 };
+use rst_mm::MmModel;
 use rst_mmpbsa::binding::{
     BindingConfig, FrameEnergy, SolvationMethod, SubsystemEnergy, TrajectoryFormat,
 };
 use rst_mmpbsa::decomposition::decompose_binding_energy;
 use rst_mmpbsa::entropy::interaction_entropy;
 use rst_mmpbsa::gb_energy::{GbModel, GbParams};
-use rst_mmpbsa::mm_energy::{compute_mm_energy, compute_mm_energy_with_nb, PairBitmap};
 use rst_mmpbsa::pb_energy::{compute_pb_energy, PbParams};
 use rst_mmpbsa::sa_energy::{compute_sa_energy, SaParams};
 use std::f64::consts::PI;
@@ -132,9 +132,9 @@ fn build_synthetic_coords(n_atoms: usize) -> Vec<[f64; 3]> {
     coords
 }
 
-/// Pre-build the exclusion set (mirrors what the binding code does).
-fn build_nb_sets(topology: &Topology) -> PairBitmap {
-    rst_mmpbsa::mm_energy::build_exclusion_set(topology)
+/// Pre-build the MM model (mirrors what the binding code does).
+fn build_nb_sets(topology: &Topology) -> MmModel {
+    MmModel::new(topology)
 }
 
 /// Generate synthetic frame energies for entropy benchmarks.
@@ -216,7 +216,7 @@ fn bench_mm_energy(c: &mut Criterion) {
             BenchmarkId::new("with_prebuilt_nb", &label),
             &(&top, &coords, &excluded),
             |b, &(top, coords, excl)| {
-                b.iter(|| compute_mm_energy_with_nb(black_box(top), black_box(coords), excl));
+                b.iter(|| excl.energy(black_box(top), black_box(coords)));
             },
         );
 
@@ -225,7 +225,7 @@ fn bench_mm_energy(c: &mut Criterion) {
             BenchmarkId::new("with_nb_build", &label),
             &(&top, &coords),
             |b, &(top, coords)| {
-                b.iter(|| compute_mm_energy(black_box(top), black_box(coords)));
+                b.iter(|| MmModel::new(black_box(top)).energy(top, black_box(coords)));
             },
         );
     }
@@ -581,7 +581,7 @@ fn bench_nb_set_construction(c: &mut Criterion) {
         let label = format!("{}atoms", top.n_atoms());
 
         group.bench_with_input(BenchmarkId::new("exclusion_set", &label), &top, |b, top| {
-            b.iter(|| rst_mmpbsa::mm_energy::build_exclusion_set(black_box(top)));
+            b.iter(|| MmModel::new(black_box(top)));
         });
     }
     group.finish();
@@ -635,7 +635,7 @@ fn bench_scaling(c: &mut Criterion) {
             BenchmarkId::new("mm_scaling", n_atoms),
             &(&top, &coords, &excluded),
             |b, &(top, coords, excl)| {
-                b.iter(|| compute_mm_energy_with_nb(black_box(top), black_box(coords), excl));
+                b.iter(|| excl.energy(black_box(top), black_box(coords)));
             },
         );
     }

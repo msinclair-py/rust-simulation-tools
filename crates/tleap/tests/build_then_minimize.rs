@@ -36,12 +36,9 @@ fn built_peptide_minimizes_in_process_from_sander_energies() {
         .unwrap()
         .energy_components;
     for (term, ours, sander) in [
-        // The minimizer reports all bonded energy in its `bond` term.
-        (
-            "bonded",
-            start.bond,
-            SANDER_BOND + SANDER_ANGLE + SANDER_DIHED,
-        ),
+        ("bond", start.bond, SANDER_BOND),
+        ("angle", start.angle, SANDER_ANGLE),
+        ("dihedral", start.dihedral, SANDER_DIHED),
         // Regular nonbonded would double-count 1-4 pairs missing from the
         // exclusions.
         ("vdw", start.vdw, SANDER_VDW),

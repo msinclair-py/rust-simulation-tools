@@ -1,0 +1,9 @@
+[package]
+name = "rst-mm"
+version = "0.1.0"
+edition = "2021"
+description = "AMBER molecular-mechanics energy model: bonded, LJ and Coulomb kernels over a Topology"
+
+[dependencies]
+rst-core = { path = "../core" }
+rayon = "1.11.0"
