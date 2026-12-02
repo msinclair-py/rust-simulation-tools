@@ -14,3 +14,5 @@ pub mod nonbonded;
 pub mod pbc;
 pub mod pme;
 pub mod restraints;
+
+pub use io::{minimize_file, MinimizeFileError};

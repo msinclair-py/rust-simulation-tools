@@ -1,5 +1,72 @@
 //! Periodic boundary unwrapping for trajectory continuity.
 
+use std::path::Path;
+
+use crate::trajectory::dcd::{DcdReader, FrameRange};
+
+/// Why [`unwrap_dcd`] failed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UnwrapDcdError {
+    /// The file could not be opened or a frame could not be read.
+    Io(String),
+    /// The request or the trajectory cannot be unwrapped (bad range, no unit cell).
+    Invalid(String),
+}
+
+impl std::fmt::Display for UnwrapDcdError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(m) | Self::Invalid(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for UnwrapDcdError {}
+
+/// An unwrapped trajectory: positions and per-frame box edge lengths, in Å.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnwrappedTrajectory {
+    pub positions: Vec<Vec<[f64; 3]>>,
+    pub box_lengths: Vec<[f64; 3]>,
+}
+
+/// Read `range` of a DCD file and unwrap it with [`unwrap_system`].
+///
+/// Every selected frame must carry a unit cell.
+pub fn unwrap_dcd(
+    path: impl AsRef<Path>,
+    range: FrameRange,
+) -> Result<UnwrappedTrajectory, UnwrapDcdError> {
+    let mut reader = DcdReader::open(path)
+        .map_err(|e| UnwrapDcdError::Io(format!("Failed to open DCD: {}", e)))?;
+    if !reader.header().has_unit_cell {
+        return Err(UnwrapDcdError::Invalid(
+            "DCD file does not contain unit cell information required for unwrapping".into(),
+        ));
+    }
+
+    let mut trajectory = Vec::new();
+    let mut box_lengths = Vec::new();
+    for frame in reader.frames(range).map_err(UnwrapDcdError::Invalid)? {
+        let frame = frame.map_err(UnwrapDcdError::Io)?;
+        let lengths = frame.box_lengths().ok_or_else(|| {
+            UnwrapDcdError::Invalid(format!(
+                "Frame {} missing unit cell information",
+                frame.index
+            ))
+        })?;
+        trajectory.push(frame.positions);
+        box_lengths.push(lengths);
+    }
+
+    let positions = unwrap_system(&trajectory, &box_lengths)
+        .map_err(|e| UnwrapDcdError::Invalid(format!("Unwrapping failed: {}", e)))?;
+    Ok(UnwrappedTrajectory {
+        positions,
+        box_lengths,
+    })
+}
+
 /// Unwrap a trajectory to remove periodic boundary artifacts.
 ///
 /// # Arguments
