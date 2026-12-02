@@ -25,9 +25,11 @@
 //! With AMBER internal charges, `q_i * q_j / r` directly yields kcal/mol
 //! because `18.2223^2 = 332.0522` (the Coulomb constant in kcal*A/(mol*e^2)).
 
+use crate::nonbonded::erfc_approx;
+use rst_mm::nonbonded::delta;
 use rustfft::num_complex::Complex64;
 use rustfft::{Fft, FftPlanner};
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_2_SQRT_PI, PI};
 use std::sync::Arc;
 
 // ============================================================================
@@ -838,6 +840,64 @@ impl PmeCalculator {
         let sum_q2: f64 = charges.iter().map(|&q| q * q).sum();
         -self.alpha / PI.sqrt() * sum_q2
     }
+
+    /// Subtract the reciprocal-space Ewald interaction of excluded pairs
+    /// (1-2, 1-3, 1-4):
+    ///
+    /// ```text
+    /// E_corr = -sum_{(i,j) excluded} q_i * q_j * erf(alpha * r_ij) / r_ij
+    /// ```
+    ///
+    /// Uses the minimum image for `r_ij` and accumulates `-grad E_corr` into
+    /// `forces`. Charges must be in AMBER internal units.
+    pub fn compute_excluded_correction(
+        &self,
+        positions: &[[f64; 3]],
+        charges: &[f64],
+        box_dims: &[f64; 3],
+        excluded_pairs: impl IntoIterator<Item = (usize, usize)>,
+        forces: &mut [[f64; 3]],
+    ) -> f64 {
+        let n_atoms = positions.len();
+        assert_eq!(charges.len(), n_atoms);
+        assert_eq!(forces.len(), n_atoms);
+
+        let alpha = self.alpha;
+        let alpha_sq = alpha * alpha;
+        let two_alpha_over_sqrt_pi = alpha * FRAC_2_SQRT_PI;
+
+        let mut e_corr = 0.0;
+        for (i, j) in excluded_pairs {
+            let qq = charges[i] * charges[j];
+            if qq == 0.0 {
+                continue;
+            }
+            let d = delta(&positions[i], &positions[j], Some(box_dims));
+            let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            let x2 = alpha_sq * r2;
+            let f_over_r = if x2 < 1.0e-4 {
+                // Small x = alpha * r: use Taylor series to avoid 0/0 and
+                // catastrophic cancellation in erf(x)/r^3 - (2a/sqrt(pi))exp(-x^2)/r^2.
+                // erf(x)/r = (2*alpha/sqrt(pi)) * (1 - x^2/3 + x^4/10)
+                // -(1/r) dE_corr/dr = -qq * (4*alpha^3/(3*sqrt(pi))) * (1 - 3/5 * x^2)
+                e_corr -= qq * two_alpha_over_sqrt_pi * (1.0 - x2 / 3.0 + 0.1 * x2 * x2);
+                -qq * (2.0 / 3.0) * two_alpha_over_sqrt_pi * alpha_sq * (1.0 - 0.6 * x2)
+            } else {
+                let r = r2.sqrt();
+                let x = alpha * r;
+                let erf_val = 1.0 - erfc_approx(x);
+                let inv_r = 1.0 / r;
+                e_corr -= qq * erf_val * inv_r;
+                qq * (two_alpha_over_sqrt_pi * (-x2).exp() * inv_r * inv_r
+                    - erf_val * inv_r * inv_r * inv_r)
+            };
+            for k in 0..3 {
+                forces[i][k] += f_over_r * d[k];
+                forces[j][k] -= f_over_r * d[k];
+            }
+        }
+        e_corr
+    }
 }
 
 // ============================================================================
@@ -1583,6 +1643,153 @@ mod tests {
                     numerical_force,
                     (numerical_force - analytical_force).abs(),
                 );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Excluded-pair correction tests
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn excluded_correction_energy_and_force_gradient() {
+        let box_dims = [20.0, 20.0, 20.0];
+        let q = 18.2223;
+        let charges = [q, -0.5 * q];
+        let pme = PmeCalculator::new(box_dims, 8.0, 2, &charges);
+
+        // Place pair at r = 1 / alpha so alpha * r = 1.0, where erf(1) = 0.8427007929497149.
+        let r = 1.0 / pme.alpha();
+        let positions = [[5.0, 10.0, 10.0], [5.0 + r, 10.0, 10.0]];
+        let mut forces = [[0.0; 3]; 2];
+
+        let e =
+            pme.compute_excluded_correction(&positions, &charges, &box_dims, [(0, 1)], &mut forces);
+
+        let erf_1 = 0.842_700_792_949_714_9;
+        let expected_e = -(charges[0] * charges[1]) * erf_1 / r;
+        assert!(
+            (e - expected_e).abs() < 1e-4 * expected_e.abs(),
+            "energy mismatch: got {e}, expected {expected_e}"
+        );
+
+        // Newton's third law and central finite-difference gradient check.
+        assert!((forces[0][0] + forces[1][0]).abs() < 1e-10);
+        let h = 1e-6;
+        for atom in 0..2 {
+            for dim in 0..3 {
+                let mut pos_p = positions;
+                let mut pos_m = positions;
+                pos_p[atom][dim] += h;
+                pos_m[atom][dim] -= h;
+                let mut dummy = [[0.0; 3]; 2];
+                let ep = pme.compute_excluded_correction(
+                    &pos_p,
+                    &charges,
+                    &box_dims,
+                    [(0, 1)],
+                    &mut dummy,
+                );
+                let em = pme.compute_excluded_correction(
+                    &pos_m,
+                    &charges,
+                    &box_dims,
+                    [(0, 1)],
+                    &mut dummy,
+                );
+                let numeric = -(ep - em) / (2.0 * h);
+                assert!(
+                    (numeric - forces[atom][dim]).abs() < 1e-4 * numeric.abs().max(1.0),
+                    "atom {atom} dim {dim}: analytic {}, numeric {numeric}",
+                    forces[atom][dim]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn excluded_correction_small_r_and_zero_distance_limit() {
+        let box_dims = [20.0, 20.0, 20.0];
+        let q = 18.2223;
+        let charges = [q, -q];
+        let pme = PmeCalculator::new(box_dims, 8.0, 2, &charges);
+        let expected_limit = -(charges[0] * charges[1]) * pme.alpha() * FRAC_2_SQRT_PI;
+
+        // Exact r = 0: erf(alpha*r)/r -> 2*alpha/sqrt(pi), force -> 0.
+        let pos_zero = [[10.0, 10.0, 10.0], [10.0, 10.0, 10.0]];
+        let mut forces_zero = [[0.0; 3]; 2];
+        let e_zero = pme.compute_excluded_correction(
+            &pos_zero,
+            &charges,
+            &box_dims,
+            [(0, 1)],
+            &mut forces_zero,
+        );
+        assert!(e_zero.is_finite(), "e_zero is not finite: {e_zero}");
+        assert!(
+            (e_zero - expected_limit).abs() < 1e-10 * expected_limit.abs(),
+            "e_zero={e_zero}, expected={expected_limit}"
+        );
+        assert_eq!(forces_zero, [[0.0; 3]; 2]);
+
+        // Very small r = 1e-6: smooth limit, no catastrophic cancellation in force.
+        let r = 1e-6;
+        let pos_small = [[10.0, 10.0, 10.0], [10.0 + r, 10.0, 10.0]];
+        let mut forces_small = [[0.0; 3]; 2];
+        let e_small = pme.compute_excluded_correction(
+            &pos_small,
+            &charges,
+            &box_dims,
+            [(0, 1)],
+            &mut forces_small,
+        );
+        assert!(
+            (e_small - expected_limit).abs() < 1e-9 * expected_limit.abs(),
+            "e_small={e_small}, expected={expected_limit}"
+        );
+        // Leading force term: F_0x = -q0*q1 * (-4*alpha^3 / (3*sqrt(pi))) * (-r)
+        // Here d = r_0 - r_1 = [-r, 0, 0], f_over_r = -qq * 4*alpha^3/(3*sqrt(pi)),
+        // so F_0x = f_over_r * (-r) = qq * 4*alpha^3/(3*sqrt(pi)) * r.
+        let expected_f0x =
+            charges[0] * charges[1] * (4.0 * pme.alpha().powi(3) / (3.0 * PI.sqrt())) * r;
+        assert!(
+            (forces_small[0][0] - expected_f0x).abs() < 1e-10,
+            "forces_small[0][0]={}, expected={expected_f0x}",
+            forces_small[0][0]
+        );
+    }
+
+    #[test]
+    fn excluded_correction_uses_minimum_image() {
+        let box_dims = [20.0, 20.0, 20.0];
+        let q = 18.2223;
+        let charges = [q, -0.5 * q];
+        let pme = PmeCalculator::new(box_dims, 8.0, 2, &charges);
+
+        let pos_interior = [[5.0, 10.0, 10.0], [6.5, 10.0, 10.0]];
+        let pos_wrapped = [[19.5, 10.0, 10.0], [1.0, 10.0, 10.0]];
+        let mut f_interior = [[0.0; 3]; 2];
+        let mut f_wrapped = [[0.0; 3]; 2];
+
+        let e_interior = pme.compute_excluded_correction(
+            &pos_interior,
+            &charges,
+            &box_dims,
+            [(0, 1)],
+            &mut f_interior,
+        );
+        let e_wrapped = pme.compute_excluded_correction(
+            &pos_wrapped,
+            &charges,
+            &box_dims,
+            [(0, 1)],
+            &mut f_wrapped,
+        );
+
+        assert!((e_interior - e_wrapped).abs() < 1e-12);
+        for atom in 0..2 {
+            for dim in 0..3 {
+                assert!((f_interior[atom][dim] - f_wrapped[atom][dim]).abs() < 1e-12);
             }
         }
     }
