@@ -85,13 +85,10 @@ pub fn run_scf(mol: &Am1Molecule, config: &ScfConfig) -> Result<Am1Result, Strin
     // Build core Hamiltonian
     let h_core = build_core_hamiltonian(mol, &overlap, &tei);
 
-    // Initial guess: diagonalize H_core
-    let h_sym = symmetrize(&h_core);
-    let eigen = SymmetricEigen::new(h_sym);
-    let mut coeffs = sort_eigenvectors(&eigen.eigenvalues, &eigen.eigenvectors);
-
-    // Build initial density matrix
-    let mut density = build_density(&coeffs, n_occ, n);
+    // Initial guess: diagonal neutral-atom density matrix (standard MOPAC/SQM guess).
+    // Diagonalizing bare H_core omits electron-electron repulsion and causes severe
+    // charge sloshing / SCF divergence on larger polar molecules.
+    let mut density = build_initial_density(mol);
     let mut old_density = density.clone();
 
     // DIIS storage
@@ -141,7 +138,7 @@ pub fn run_scf(mol: &Am1Molecule, config: &ScfConfig) -> Result<Am1Result, Strin
         // Diagonalize Fock matrix
         let f_sym = symmetrize(&fock);
         let eigen = SymmetricEigen::new(f_sym);
-        coeffs = sort_eigenvectors(&eigen.eigenvalues, &eigen.eigenvectors);
+        let coeffs = sort_eigenvectors(&eigen.eigenvalues, &eigen.eigenvectors);
 
         // Build new density matrix
         old_density = density.clone();
@@ -192,6 +189,26 @@ pub fn run_scf(mol: &Am1Molecule, config: &ScfConfig) -> Result<Am1Result, Strin
         rms_density_change: rms_change,
         density,
     })
+}
+
+/// Build the standard NDDO diagonal initial density matrix.
+///
+/// Each atom starts neutral (`Z_core / n_orb` on each of its basis diagonals),
+/// with any net molecular charge distributed uniformly across basis functions
+/// so that `Tr(P) = 2 * n_occ`.
+fn build_initial_density(mol: &Am1Molecule) -> DMatrix<f64> {
+    let n = mol.n_basis;
+    let charge_per_orb = (mol.charge as f64) / (n as f64);
+    let mut p = DMatrix::zeros(n, n);
+    for atom in &mol.atoms {
+        let n_orb = atom.params.n_orbitals as usize;
+        let diag = (atom.params.core_charge as f64) / (n_orb as f64) - charge_per_orb;
+        for offset in 0..n_orb {
+            let idx = atom.basis_offset + offset;
+            p[(idx, idx)] = diag;
+        }
+    }
+    p
 }
 
 /// Build density matrix from MO coefficients.

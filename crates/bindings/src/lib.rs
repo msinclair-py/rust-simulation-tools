@@ -3004,20 +3004,19 @@ fn parameterize_ligand_py(
         charge_method: charge_method.parse().map_err(PyValueError::new_err)?,
     };
 
-    let result = rst_antechamber::parameterize_file(std::path::Path::new(input_path), &config)
-        .map_err(|e| match e {
-            rst_antechamber::LigandFileError::Read(msg) => PyIOError::new_err(msg),
-            rst_antechamber::LigandFileError::UnsupportedFormat(ext) => PyValueError::new_err(
-                format!("Unsupported input format '{ext}'. Use .sdf, .mol, or .mol2"),
-            ),
-            other => PyValueError::new_err(other.to_string()),
-        })?;
-
-    let mol2_out = rst_antechamber::to_mol2(&result);
-
-    // Write mol2 file
-    rst_core::mol2::write_mol2_file(&mol2_out, std::path::Path::new(output_path))
-        .map_err(PyIOError::new_err)?;
+    rst_antechamber::parameterize_file_to_mol2(
+        std::path::Path::new(input_path),
+        std::path::Path::new(output_path),
+        &config,
+    )
+    .map_err(|e| match e {
+        rst_antechamber::LigandFileError::Read(msg)
+        | rst_antechamber::LigandFileError::Write(msg) => PyIOError::new_err(msg),
+        rst_antechamber::LigandFileError::UnsupportedFormat(ext) => PyValueError::new_err(format!(
+            "Unsupported input format '{ext}'. Use .sdf, .mol, or .mol2"
+        )),
+        other => PyValueError::new_err(other.to_string()),
+    })?;
 
     Ok(())
 }

@@ -497,3 +497,85 @@ fn test_h2_charges_zero() {
         result.charges[1]
     );
 }
+
+// ============================================================================
+// Aspirin: SQM single-point on the GAFF2 oracle fixture geometry
+// SQM reference: Heat of formation = -135.001 kcal/mol
+//                Total SCF energy  = -2543.864 eV
+// ============================================================================
+
+#[test]
+fn test_aspirin_sqm_comparison() {
+    let atomic_numbers = vec![
+        6, 6, 8, 8, 6, 6, 6, 6, 6, 6, 6, 8, 8, 1, 1, 1, 1, 1, 1, 1, 1,
+    ];
+    let coords = vec![
+        [-2.5958, -2.2698, 0.0673],
+        [-1.7186, -1.1370, -0.3748],
+        [-1.5691, -0.7911, -1.5397],
+        [-1.1425, -0.5502, 0.7465],
+        [-0.2350, 0.4609, 0.4171],
+        [-0.6983, 1.7774, 0.5106],
+        [0.1639, 2.8338, 0.2237],
+        [1.4844, 2.5753, -0.1425],
+        [1.9496, 1.2582, -0.2166],
+        [1.0949, 0.1823, 0.0702],
+        [1.5904, -1.2185, 0.0217],
+        [0.9773, -2.2257, 0.3238],
+        [2.8644, -1.3009, -0.4086],
+        [-3.0061, -2.7739, -0.8124],
+        [-3.4222, -1.8846, 0.6694],
+        [-2.0084, -2.9943, 0.6371],
+        [-1.7270, 1.9777, 0.7969],
+        [-0.1934, 3.8591, 0.2834],
+        [2.1563, 3.4001, -0.3691],
+        [2.9860, 1.0845, -0.4973],
+        [3.0490, -2.2635, -0.4066],
+    ];
+    let ref_charges = [
+        -0.225, 0.320, -0.319, -0.203, 0.099, -0.143, -0.087, -0.148, -0.060, -0.121, 0.357,
+        -0.352, -0.292, 0.109, 0.109, 0.125, 0.151, 0.140, 0.141, 0.156, 0.243,
+    ];
+    let elements = [
+        "C1", "C2", "O3", "O4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "O12", "O13", "H14",
+        "H15", "H16", "H17", "H18", "H19", "H20", "H21",
+    ];
+
+    let result = compute_am1(&atomic_numbers, &coords, 0, None).unwrap();
+
+    println!("\n=== Aspirin ===");
+    println!(
+        "Converged: {}, iterations: {}, rms: {:.3e}",
+        result.converged, result.n_iterations, result.rms_density_change
+    );
+    println!(
+        "Total energy: {:.4} eV (SQM: -2543.8640 eV)",
+        result.total_energy
+    );
+    println!(
+        "Heat of formation: {:.3} kcal/mol (SQM: -135.001 kcal/mol)",
+        result.heat_of_formation
+    );
+    print_comparison(&elements, &result.charges, &ref_charges);
+
+    assert!(result.converged, "SCF should converge for aspirin");
+
+    let max_charge_diff = result
+        .charges
+        .iter()
+        .zip(ref_charges.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_charge_diff < 0.02,
+        "Max charge diff from SQM is {:.4} e (expected < 0.02 e)",
+        max_charge_diff
+    );
+
+    let energy_diff = (result.total_energy - (-2543.8640)).abs();
+    assert!(
+        energy_diff < 1.0,
+        "Total energy differs from SQM by {:.3} eV",
+        energy_diff
+    );
+}

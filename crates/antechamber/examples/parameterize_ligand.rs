@@ -26,10 +26,12 @@ fn main() -> Result<(), String> {
         net_charge,
         charge_method: ChargeMethod::Am1Bcc,
     };
-    let result = rst_antechamber::parameterize_file(&PathBuf::from(input), &config)
-        .map_err(|e| e.to_string())?;
-    let mol2 = rst_antechamber::to_mol2(&result);
-    rst_core::mol2::write_mol2_file(&mol2, &PathBuf::from(output))?;
+    let mol2 = rst_antechamber::parameterize_file_to_mol2(
+        &PathBuf::from(input),
+        &PathBuf::from(output),
+        &config,
+    )
+    .map_err(|e| e.to_string())?;
     println!(
         "{} atoms, {} bonds -> {}",
         mol2.atoms.len(),
