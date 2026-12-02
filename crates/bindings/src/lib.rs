@@ -3016,7 +3016,8 @@ fn parameterize_ligand_py(
     let mol2_out = rst_antechamber::to_mol2(&result);
 
     // Write mol2 file
-    write_mol2_file(&mol2_out, std::path::Path::new(output_path)).map_err(PyIOError::new_err)?;
+    rst_core::mol2::write_mol2_file(&mol2_out, std::path::Path::new(output_path))
+        .map_err(PyIOError::new_err)?;
 
     Ok(())
 }
@@ -3059,83 +3060,4 @@ fn compute_am1_charges_py<'py>(
     let charges = rst_am1::compute_am1_charges(&an, &c, charge).map_err(PyValueError::new_err)?;
 
     Ok(charges.to_pyarray_bound(py))
-}
-
-/// Write a mol2 file from a Mol2Molecule struct.
-fn write_mol2_file(
-    mol: &rst_core::mol2::Mol2Molecule,
-    path: &std::path::Path,
-) -> Result<(), String> {
-    use std::fmt::Write as FmtWrite;
-    use std::fs;
-
-    let mut content = String::new();
-
-    // MOLECULE section
-    writeln!(content, "@<TRIPOS>MOLECULE").unwrap();
-    writeln!(content, "{}", mol.name).unwrap();
-    writeln!(
-        content,
-        "{:>5}{:>6}{:>6}{:>6}{:>6}",
-        mol.atoms.len(),
-        mol.bonds.len(),
-        mol.substructures.len(),
-        0,
-        0
-    )
-    .unwrap();
-    writeln!(content, "SMALL").unwrap();
-    writeln!(content, "USER_CHARGES").unwrap();
-    writeln!(content).unwrap();
-
-    // ATOM section
-    writeln!(content, "@<TRIPOS>ATOM").unwrap();
-    for atom in &mol.atoms {
-        writeln!(
-            content,
-            "{:>7} {:<8} {:>10.4} {:>10.4} {:>10.4} {:<8} {:>5} {:<8} {:>10.6}",
-            atom.id,
-            atom.name,
-            atom.position[0],
-            atom.position[1],
-            atom.position[2],
-            atom.atom_type,
-            atom.residue_id,
-            atom.residue_name,
-            atom.charge,
-        )
-        .unwrap();
-    }
-
-    // BOND section
-    writeln!(content, "@<TRIPOS>BOND").unwrap();
-    for (i, bond) in mol.bonds.iter().enumerate() {
-        writeln!(
-            content,
-            "{:>6}{:>5}{:>5} {}",
-            i + 1,
-            bond.atom1 + 1,
-            bond.atom2 + 1,
-            bond.bond_type,
-        )
-        .unwrap();
-    }
-
-    // SUBSTRUCTURE section
-    if !mol.substructures.is_empty() {
-        writeln!(content, "@<TRIPOS>SUBSTRUCTURE").unwrap();
-        for sub in &mol.substructures {
-            writeln!(
-                content,
-                "{:>7} {:<8} {:>5} TEMP              0 ****  ****    0 ROOT",
-                sub.id,
-                sub.name,
-                sub.root_atom + 1,
-            )
-            .unwrap();
-        }
-    }
-
-    fs::write(path, content)
-        .map_err(|e| format!("Failed to write mol2 file '{}': {}", path.display(), e))
 }

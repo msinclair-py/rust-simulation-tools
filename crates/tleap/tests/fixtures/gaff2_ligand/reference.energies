@@ -1,0 +1,10 @@
+# Amber 26 SANDER single point; &cntrl imin=1, maxcyc=0, ntb=0, cut=999.0, igb=0, ntpr=1
+BOND = 0.8772
+ANGLE = 3.9418
+DIHED = 34.8095
+VDWAALS = 0.3318
+EEL = -15409.4094
+HBOND = 0.0000
+1-4 VDW = 6.0511
+1-4 EEL = -1751.3923
+RESTRAINT = 0.0000
