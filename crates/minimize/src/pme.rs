@@ -16,16 +16,14 @@
 //!
 //! # Units
 //!
-//! All inputs and outputs use AMBER internal units:
+//! All inputs and outputs use AMBER/ADR-0002 internal units:
 //! - Positions in Angstroms
-//! - Charges in AMBER internal units (`q_amber = q_real * 18.2223`)
+//! - Charges in elementary charge units (`e`)
 //! - Energies in kcal/mol
 //! - Forces in kcal/(mol*A)
-//!
-//! With AMBER internal charges, `q_i * q_j / r` directly yields kcal/mol
-//! because `18.2223^2 = 332.0522` (the Coulomb constant in kcal*A/(mol*e^2)).
 
 use crate::nonbonded::erfc_approx;
+use rst_core::units::COULOMB_KCAL_ANGSTROM;
 use rst_mm::nonbonded::delta;
 use rustfft::num_complex::Complex64;
 use rustfft::{Fft, FftPlanner};
@@ -455,7 +453,7 @@ fn compute_influence_function(dims: [usize; 3], box_dims: [f64; 3], alpha: f64) 
 ///
 /// # Units
 ///
-/// - Charges must be in AMBER internal units (`q * 18.2223`).
+/// - Charges in elementary charge units (`e`).
 /// - Positions in Angstroms.
 /// - Returned energies in kcal/mol.
 /// - Forces accumulated in kcal/(mol*A).
@@ -488,7 +486,7 @@ impl PmeCalculator {
     /// * `box_dims` - Periodic box dimensions `[x, y, z]` in Angstroms.
     /// * `cutoff` - Real-space cutoff in Angstroms.
     /// * `n_atoms` - Number of atoms (used only for capacity hints).
-    /// * `charges` - Atomic charges in AMBER internal units. Only used for
+    /// * `charges` - Atomic charges in elementary charge units (`e`). Only used for
     ///   validating array length; charges are passed again at each force call.
     ///
     /// # Panics
@@ -582,7 +580,7 @@ impl PmeCalculator {
     /// # Arguments
     ///
     /// * `positions` - Atomic positions in Angstroms.
-    /// * `charges` - Atomic charges in AMBER internal units.
+    /// * `charges` - Atomic charges in elementary charge units (`e`).
     /// * `box_dims` - Current periodic box dimensions `[x, y, z]` in Angstroms.
     /// * `forces` - Mutable force array; reciprocal-space forces are added here.
     ///
@@ -637,12 +635,10 @@ impl PmeCalculator {
         // and k = 2*pi*M.
         //
         // Our bc_grid already contains |F(k)|^2 * exp(-k^2/(4*alpha^2)) / k^2,
-        // so:
-        //   E_recip = (2*pi/V) * sum_{k!=0} |Q(k)|^2 * bc_grid(k)
-        //
-        // With AMBER internal charges, the result is directly in kcal/mol.
+        // so with elementary charges (e):
+        //   E_recip = COULOMB_KCAL_ANGSTROM * (2*pi/V) * sum_{k!=0} |Q(k)|^2 * bc_grid(k)
         let volume = box_dims[0] * box_dims[1] * box_dims[2];
-        let energy_prefactor = 2.0 * PI / volume;
+        let energy_prefactor = COULOMB_KCAL_ANGSTROM * 2.0 * PI / volume;
 
         let mut e_recip = 0.0;
         for i in 0..total {
@@ -689,11 +685,8 @@ impl PmeCalculator {
         // ----------------------------------------------------------------
         // Step 6: Self-energy correction
         // ----------------------------------------------------------------
-        // E_self = -alpha / sqrt(pi) * sum(q_i^2)
-        // With AMBER internal charges, q_i^2 = q_real^2 * 332.0522, so the
-        // result is directly in kcal/mol.
-        let sum_q2: f64 = charges.iter().map(|&q| q * q).sum();
-        let e_self = -self.alpha / PI.sqrt() * sum_q2;
+        // E_self = -COULOMB_KCAL_ANGSTROM * alpha / sqrt(pi) * sum(q_i^2)
+        let e_self = self.self_energy_correction(charges);
 
         e_recip + e_self
     }
@@ -828,28 +821,26 @@ impl PmeCalculator {
     /// by the Ewald sum:
     ///
     /// ```text
-    /// E_self = -alpha / sqrt(pi) * sum_i(q_i^2)
+    /// E_self = -COULOMB_KCAL_ANGSTROM * alpha / sqrt(pi) * sum_i(q_i^2)
     /// ```
-    ///
-    /// With AMBER internal charges, the result is directly in kcal/mol.
     ///
     /// # Arguments
     ///
-    /// * `charges` - Atomic charges in AMBER internal units.
+    /// * `charges` - Atomic charges in elementary charge units (`e`).
     pub fn self_energy_correction(&self, charges: &[f64]) -> f64 {
         let sum_q2: f64 = charges.iter().map(|&q| q * q).sum();
-        -self.alpha / PI.sqrt() * sum_q2
+        -COULOMB_KCAL_ANGSTROM * self.alpha / PI.sqrt() * sum_q2
     }
 
     /// Subtract the reciprocal-space Ewald interaction of excluded pairs
     /// (1-2, 1-3, 1-4):
     ///
     /// ```text
-    /// E_corr = -sum_{(i,j) excluded} q_i * q_j * erf(alpha * r_ij) / r_ij
+    /// E_corr = -COULOMB_KCAL_ANGSTROM * sum_{(i,j) excluded} q_i * q_j * erf(alpha * r_ij) / r_ij
     /// ```
     ///
     /// Uses the minimum image for `r_ij` and accumulates `-grad E_corr` into
-    /// `forces`. Charges must be in AMBER internal units.
+    /// `forces`. Charges are in elementary charge units (`e`).
     pub fn compute_excluded_correction(
         &self,
         positions: &[[f64; 3]],
@@ -868,7 +859,7 @@ impl PmeCalculator {
 
         let mut e_corr = 0.0;
         for (i, j) in excluded_pairs {
-            let qq = charges[i] * charges[j];
+            let qq = COULOMB_KCAL_ANGSTROM * charges[i] * charges[j];
             if qq == 0.0 {
                 continue;
             }
@@ -1287,16 +1278,14 @@ mod tests {
     fn test_self_energy_correction() {
         let box_dims = [30.0, 30.0, 30.0];
         let cutoff = 10.0;
-        // Use AMBER internal charges: q_amber = q_real * 18.2223
-        // For a single unit charge: q_amber = 18.2223
-        let q_amber = 18.2223;
-        let charges = vec![q_amber];
+        let q = 1.0; // elementary charge (e)
+        let charges = vec![q];
         let pme = PmeCalculator::new(box_dims, cutoff, 1, &charges);
 
         let e_self = pme.self_energy_correction(&charges);
 
-        // E_self = -alpha/sqrt(pi) * q_amber^2
-        let expected = -pme.alpha() / PI.sqrt() * q_amber * q_amber;
+        // E_self = -COULOMB_KCAL_ANGSTROM * alpha / sqrt(pi) * q^2
+        let expected = -COULOMB_KCAL_ANGSTROM * pme.alpha() / PI.sqrt() * q * q;
         assert!(
             (e_self - expected).abs() < 1e-10,
             "Self energy: {} vs expected {}",
@@ -1397,7 +1386,7 @@ mod tests {
         let box_dims = [20.0, 20.0, 20.0];
         let cutoff = 8.0;
         // Two opposite charges separated by 3 Angstroms
-        let q = 18.2223; // 1 elementary charge in AMBER units
+        let q = 1.0; // elementary charge (e)
         let charges = vec![q, -q];
         let positions = [[10.0, 10.0, 10.0], [10.0, 10.0, 13.0]];
         let mut forces = [[0.0; 3]; 2];
@@ -1445,7 +1434,7 @@ mod tests {
     fn test_forces_are_accumulated() {
         // Forces should be ADDED to existing values, not overwritten.
         let box_dims = [20.0, 20.0, 20.0];
-        let q = 18.2223;
+        let q = 1.0;
         let charges = vec![q, -q];
         let positions = [[10.0, 10.0, 10.0], [10.0, 10.0, 13.0]];
 
@@ -1478,7 +1467,7 @@ mod tests {
         // For a two-atom system, forces should sum to zero (Newton's third law)
         // within numerical precision.
         let box_dims = [20.0, 20.0, 20.0];
-        let q = 18.2223;
+        let q = 1.0;
         let charges = vec![q, -q];
         let positions = [[10.0, 10.0, 10.0], [10.0, 10.0, 13.0]];
         let mut forces = [[0.0; 3]; 2];
@@ -1503,7 +1492,7 @@ mod tests {
     fn test_forces_along_separation_axis() {
         // For two charges separated along z, the force should be primarily along z.
         let box_dims = [20.0, 20.0, 20.0];
-        let q = 18.2223;
+        let q = 1.0;
         let charges = vec![q, -q];
         let positions = [[10.0, 10.0, 9.0], [10.0, 10.0, 11.0]];
         let mut forces = [[0.0; 3]; 2];
@@ -1535,7 +1524,7 @@ mod tests {
         // Energy should not depend on where in the box the system is placed
         // (periodic boundary conditions).
         let box_dims = [20.0, 20.0, 20.0];
-        let q = 18.2223;
+        let q = 1.0;
         let charges = vec![q, -q];
 
         let mut forces = [[0.0; 3]; 2];
@@ -1603,7 +1592,7 @@ mod tests {
         // Verify that the analytical forces match numerical finite differences
         // of the energy. This is the most rigorous correctness test.
         let box_dims = [20.0, 20.0, 20.0];
-        let q = 18.2223;
+        let q = 1.0;
         let charges = vec![q, -q, 0.5 * q];
         let mut pme = PmeCalculator::new(box_dims, 8.0, 3, &charges);
 
@@ -1654,7 +1643,7 @@ mod tests {
     #[test]
     fn excluded_correction_energy_and_force_gradient() {
         let box_dims = [20.0, 20.0, 20.0];
-        let q = 18.2223;
+        let q = 1.0;
         let charges = [q, -0.5 * q];
         let pme = PmeCalculator::new(box_dims, 8.0, 2, &charges);
 
@@ -1667,7 +1656,7 @@ mod tests {
             pme.compute_excluded_correction(&positions, &charges, &box_dims, [(0, 1)], &mut forces);
 
         let erf_1 = 0.842_700_792_949_714_9;
-        let expected_e = -(charges[0] * charges[1]) * erf_1 / r;
+        let expected_e = -COULOMB_KCAL_ANGSTROM * (charges[0] * charges[1]) * erf_1 / r;
         assert!(
             (e - expected_e).abs() < 1e-4 * expected_e.abs(),
             "energy mismatch: got {e}, expected {expected_e}"
@@ -1710,10 +1699,11 @@ mod tests {
     #[test]
     fn excluded_correction_small_r_and_zero_distance_limit() {
         let box_dims = [20.0, 20.0, 20.0];
-        let q = 18.2223;
+        let q = 1.0;
         let charges = [q, -q];
         let pme = PmeCalculator::new(box_dims, 8.0, 2, &charges);
-        let expected_limit = -(charges[0] * charges[1]) * pme.alpha() * FRAC_2_SQRT_PI;
+        let expected_limit =
+            -COULOMB_KCAL_ANGSTROM * (charges[0] * charges[1]) * pme.alpha() * FRAC_2_SQRT_PI;
 
         // Exact r = 0: erf(alpha*r)/r -> 2*alpha/sqrt(pi), force -> 0.
         let pos_zero = [[10.0, 10.0, 10.0], [10.0, 10.0, 10.0]];
@@ -1750,8 +1740,11 @@ mod tests {
         // Leading force term: F_0x = -q0*q1 * (-4*alpha^3 / (3*sqrt(pi))) * (-r)
         // Here d = r_0 - r_1 = [-r, 0, 0], f_over_r = -qq * 4*alpha^3/(3*sqrt(pi)),
         // so F_0x = f_over_r * (-r) = qq * 4*alpha^3/(3*sqrt(pi)) * r.
-        let expected_f0x =
-            charges[0] * charges[1] * (4.0 * pme.alpha().powi(3) / (3.0 * PI.sqrt())) * r;
+        let expected_f0x = COULOMB_KCAL_ANGSTROM
+            * charges[0]
+            * charges[1]
+            * (4.0 * pme.alpha().powi(3) / (3.0 * PI.sqrt()))
+            * r;
         assert!(
             (forces_small[0][0] - expected_f0x).abs() < 1e-10,
             "forces_small[0][0]={}, expected={expected_f0x}",
@@ -1762,7 +1755,7 @@ mod tests {
     #[test]
     fn excluded_correction_uses_minimum_image() {
         let box_dims = [20.0, 20.0, 20.0];
-        let q = 18.2223;
+        let q = 1.0;
         let charges = [q, -0.5 * q];
         let pme = PmeCalculator::new(box_dims, 8.0, 2, &charges);
 

@@ -160,7 +160,7 @@ impl ForceContext {
         let periodic = box_dims.map(|dims| {
             let mut neighbor_list = NeighborList::new(cutoff, NEIGHBOR_LIST_SKIN);
             neighbor_list.build(positions, &dims);
-            let pme = PmeCalculator::new(dims, cutoff, topology.n_atoms(), mm.scaled_charges());
+            let pme = PmeCalculator::new(dims, cutoff, topology.n_atoms(), topology.charges());
             Periodic { neighbor_list, pme }
         });
         Self {
@@ -212,18 +212,15 @@ impl ForceContext {
                     dims,
                     pme.alpha(),
                 );
-                let elec_recip = pme.compute_reciprocal_forces(
-                    positions,
-                    self.mm.scaled_charges(),
-                    dims,
-                    forces,
-                ) + pme.compute_excluded_correction(
-                    positions,
-                    self.mm.scaled_charges(),
-                    dims,
-                    topology.excluded_pairs(),
-                    forces,
-                );
+                let elec_recip =
+                    pme.compute_reciprocal_forces(positions, topology.charges(), dims, forces)
+                        + pme.compute_excluded_correction(
+                            positions,
+                            topology.charges(),
+                            dims,
+                            topology.excluded_pairs(),
+                            forces,
+                        );
                 EnergyComponents {
                     vdw,
                     elec_direct,
