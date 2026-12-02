@@ -23,7 +23,9 @@ use super::parameters::{
 };
 
 use crate::forcefield::atom_types::element_from_type;
-use crate::forcefield::fields::{parse_four_types, parse_three_types, parse_two_types};
+use crate::forcefield::fields::{
+    parse_four_types, parse_scaling_factors, parse_three_types, parse_two_types,
+};
 
 /// Parse the complete contents of an AMBER parm `.dat` file into a
 /// [`ParameterSet`] structure.
@@ -299,10 +301,14 @@ fn parse_dihedral_section(
             .parse()
             .map_err(|e| format!("Bad dihedral PN on line {}: {}", idx + 1, e))?;
 
+        let (scee, scnb) = parse_scaling_factors(&tokens[4..], params.scee, params.scnb);
+
         let mut terms = vec![DihedralTerm {
             force_constant: pk,
             periodicity: pn.abs(),
             phase,
+            scee,
+            scnb,
         }];
 
         idx += 1;
@@ -335,10 +341,15 @@ fn parse_dihedral_section(
                     Err(_) => break,
                 };
 
+                let (c_scee, c_scnb) =
+                    parse_scaling_factors(&c_tokens[4..], params.scee, params.scnb);
+
                 terms.push(DihedralTerm {
                     force_constant: c_pk,
                     periodicity: c_pn.abs(),
                     phase: c_phase,
+                    scee: c_scee,
+                    scnb: c_scnb,
                 });
 
                 idx += 1;
@@ -405,6 +416,8 @@ fn parse_improper_section(
             .parse()
             .map_err(|e| format!("Bad improper PN on line {}: {}", idx + 1, e))?;
 
+        let (scee, scnb) = parse_scaling_factors(&tokens[3..], params.scee, params.scnb);
+
         params.insert_improper(ImproperParam {
             type1: t1,
             type2: t2,
@@ -413,6 +426,8 @@ fn parse_improper_section(
             force_constant,
             periodicity,
             phase,
+            scee,
+            scnb,
         });
 
         idx += 1;
@@ -516,13 +531,8 @@ fn parse_lj_section(
         let line = lines[idx];
         let trimmed = line.trim();
 
-        if trimmed == "END" {
+        if trimmed == "END" || trimmed.is_empty() {
             return Ok(idx + 1);
-        }
-
-        if trimmed.is_empty() {
-            idx += 1;
-            continue;
         }
 
         // Strip inline comments starting with `!`.
@@ -615,4 +625,66 @@ fn looks_like_equiv_line(line: &str) -> bool {
             && t.chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '*' || c == '+')
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forcefield::data;
+
+    #[test]
+    fn dihedral_and_improper_parse_per_term_scee_scnb_or_default() {
+        let content = "\
+test parm
+cD 12.01
+cA 12.01
+
+cD cA
+cD-cD  300.0  1.52
+
+cD-cD-cD   60.0  109.5
+
+cD-cD-cD-cD    1    0.100    0.000  -5.0    SCEE=1.2 SCNB=6.0  comment
+cD-cD-cD-cD    1    0.300    0.000   3.0    SCEE=1.5 SCNB=6.0  comment
+cA-cA-cA-cA    1    0.200    0.000   2.0    no scaling tags here
+
+cD-cD-cD-cA         1.10   180.00   2.00    SCEE=1.0 SCNB=3.0
+cA-cA-cA-cD         1.10   180.00   2.00
+
+MOD4      RE
+  cD  1.9080  0.1094
+  cA  1.9080  0.1094
+END
+";
+        let ps = parse_parm_dat(content).unwrap();
+
+        let scaled = ps.dihedral("cD", "cD", "cD", "cD").unwrap();
+        assert_eq!(scaled.terms.len(), 2);
+        assert_eq!((scaled.terms[0].scee, scaled.terms[0].scnb), (1.2, 6.0));
+        assert_eq!((scaled.terms[1].scee, scaled.terms[1].scnb), (1.5, 6.0));
+
+        let unscaled = ps.dihedral("cA", "cA", "cA", "cA").unwrap();
+        assert_eq!(unscaled.terms.len(), 1);
+        assert_eq!((unscaled.terms[0].scee, unscaled.terms[0].scnb), (1.2, 2.0));
+
+        let imp_scaled = ps.improper("cD", "cD", "cD", "cA").unwrap();
+        assert_eq!((imp_scaled.scee, imp_scaled.scnb), (1.0, 3.0));
+
+        let imp_default = ps.improper("cA", "cA", "cA", "cD").unwrap();
+        assert_eq!((imp_default.scee, imp_default.scnb), (1.2, 2.0));
+    }
+
+    #[test]
+    fn lipid21_dat_carries_custom_scnb_on_cd_torsion() {
+        let ps = parse_parm_dat(data::LIPID21_DAT).unwrap();
+        let cd = ps.dihedral("cD", "cD", "cD", "cD").unwrap();
+        assert_eq!(cd.terms.len(), 5);
+        for term in &cd.terms {
+            assert_eq!((term.scee, term.scnb), (1.2, 6.0));
+        }
+        let ca = ps.dihedral("cA", "cA", "cA", "cA").unwrap();
+        for term in &ca.terms {
+            assert_eq!((term.scee, term.scnb), (1.2, 2.0));
+        }
+    }
 }

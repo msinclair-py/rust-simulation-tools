@@ -15,7 +15,7 @@ use std::process::Command;
 use rst_core::amber::inpcrd_writer::write_inpcrd;
 use rst_core::amber::prmtop::parse_prmtop;
 use rst_core::amber::prmtop_writer::write_prmtop;
-use rst_tleap::SystemBuilder;
+use rst_tleap::{System, SystemBuilder};
 
 type Energies = BTreeMap<String, f64>;
 
@@ -110,24 +110,18 @@ fn identity(prmtop: &Path) -> (Vec<String>, Vec<String>) {
     (top.atom_names().to_vec(), top.residue_labels().to_vec())
 }
 
-/// Parameterize the fixture's `pdb` with ff19SB (+ OPC when `water`), write prmtop and
-/// inpcrd into a scratch directory, and compare sander's energies (with the
-/// settings recorded in `reference.energies`) with the fixture's.
-fn assert_matches_reference(name: &str, pdb: &str, water: bool) {
+/// Parameterize `system` with `builder`, write prmtop and inpcrd into a scratch
+/// directory, and compare sander's energies (with the settings recorded in
+/// `reference.energies`) with the fixture's.
+fn assert_system_matches_reference(name: &str, builder: &SystemBuilder, system: &System) {
     let Some(sander) = sander() else { return };
     let fx = fixture(name);
     let dir = scratch(name);
 
-    let mut builder = SystemBuilder::new();
-    builder.load_protein_ff19sb().unwrap();
-    if water {
-        builder.load_water_opc().unwrap();
-    }
-    let system = builder.load_pdb(&fx.join(pdb)).unwrap();
-    let topology = builder.parameterize(&system, name).unwrap();
+    let topology = builder.parameterize(system, name).unwrap();
     write_prmtop(&topology, &dir.join("ours.prmtop")).unwrap();
     write_inpcrd(
-        &builder.generate_inpcrd(&system, name),
+        &builder.generate_inpcrd(system, name),
         &dir.join("ours.inpcrd"),
     )
     .unwrap();
@@ -161,12 +155,34 @@ fn assert_matches_reference(name: &str, pdb: &str, water: bool) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Parameterize the fixture's `pdb` using the force field configured by `load_ff`
+/// and compare sander's energies with the fixture's.
+fn assert_pdb_matches_reference(name: &str, pdb: &str, load_ff: impl FnOnce(&mut SystemBuilder)) {
+    let fx = fixture(name);
+    let mut builder = SystemBuilder::new();
+    load_ff(&mut builder);
+    let system = builder.load_pdb(&fx.join(pdb)).unwrap();
+    assert_system_matches_reference(name, &builder, &system);
+}
+
 #[test]
 fn ff19sb_peptide_energies_match_sander() {
-    assert_matches_reference("ff19sb_peptide", "peptide.pdb", false);
+    assert_pdb_matches_reference("ff19sb_peptide", "peptide.pdb", |b| {
+        b.load_protein_ff19sb().unwrap();
+    });
 }
 
 #[test]
 fn solvated_peptide_energies_match_sander() {
-    assert_matches_reference("solvated_peptide", "solvated.pdb", true);
+    assert_pdb_matches_reference("solvated_peptide", "solvated.pdb", |b| {
+        b.load_protein_ff19sb().unwrap();
+        b.load_water_opc().unwrap();
+    });
+}
+
+#[test]
+fn lipid21_popc_energies_match_sander() {
+    assert_pdb_matches_reference("lipid21_popc", "popc.pdb", |b| {
+        b.load_lipid21().unwrap();
+    });
 }

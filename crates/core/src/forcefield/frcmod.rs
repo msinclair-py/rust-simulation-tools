@@ -10,8 +10,8 @@
 //! `frcmod.opc` (OPC water model), and `frcmod.ionslm_126_opc` (ion parameters).
 
 use super::fields::{
-    parse_four_types, parse_three_types, parse_two_types, FOUR_TYPES_WIDTH, THREE_TYPES_WIDTH,
-    TWO_TYPES_WIDTH,
+    parse_four_types, parse_scaling_factors, parse_three_types, parse_two_types, FOUR_TYPES_WIDTH,
+    THREE_TYPES_WIDTH, TWO_TYPES_WIDTH,
 };
 use super::parameters::{
     AngleParam, AtomType, BondParam, CmapGrid, DihedralParam, DihedralTerm, ImproperParam, LjParam,
@@ -403,10 +403,14 @@ fn parse_dihedral_line(
     let periodicity = pn_raw.abs();
     let more_terms = pn_raw < 0.0;
 
+    let (scee, scnb) = parse_scaling_factors(&tokens[4..], params.scee, params.scnb);
+
     let term = DihedralTerm {
         force_constant: pk,
         periodicity,
         phase,
+        scee,
+        scnb,
     };
 
     // Determine if this line continues a pending multi-term dihedral.
@@ -475,6 +479,8 @@ fn parse_improper_line(line: &str, params: &mut ParameterSet) -> Result<(), Stri
         .parse()
         .map_err(|e| format!("Bad PN on IMPR line '{line}': {e}"))?;
 
+    let (scee, scnb) = parse_scaling_factors(&tokens[3..], params.scee, params.scnb);
+
     params.insert_improper(ImproperParam {
         type1,
         type2,
@@ -483,6 +489,8 @@ fn parse_improper_line(line: &str, params: &mut ParameterSet) -> Result<(), Stri
         force_constant,
         phase,
         periodicity,
+        scee,
+        scnb,
     });
 
     Ok(())
@@ -543,5 +551,42 @@ mod tests {
         let bad = "t\nCMAP\n%FLAG CMAP_COUNT 1\n%FLAG CMAP_TITLE\nX\n%FLAG CMAP_RESLIST 1\nALA\n\
                    %FLAG CMAP_RESOLUTION 2\n%FLAG CMAP_PARAMETER\n 1.0 2.0 3.0\n";
         assert!(parse_frcmod(bad).unwrap_err().contains("grid values"));
+    }
+
+    #[test]
+    fn dihedral_and_improper_parse_per_term_scee_scnb_and_overlay_precedence() {
+        let base_text = "\
+base
+DIHE
+cD-cD-cD-cD    1    0.100    0.000   3.0    SCEE=1.2 SCNB=2.0
+cA-cA-cA-cA    1    0.200    0.000   2.0
+
+IMPR
+cD-cD-cD-cA         1.10   180.00   2.00    SCEE=1.0 SCNB=4.0
+cA-cA-cA-cD         1.10   180.00   2.00
+";
+        let overlay_text = "\
+override
+DIHE
+cD-cD-cD-cD    1    0.100    0.000  -5.0    SCEE=1.2 SCNB=6.0  comment
+cD-cD-cD-cD    1    0.300    0.000   3.0    SCNB=5.0
+";
+        let mut base = parse_frcmod(base_text).unwrap();
+        let overlay = parse_frcmod(overlay_text).unwrap();
+        base.overlay(&overlay);
+
+        let cd = base.dihedral("cD", "cD", "cD", "cD").unwrap();
+        assert_eq!(cd.terms.len(), 2);
+        assert_eq!((cd.terms[0].scee, cd.terms[0].scnb), (1.2, 6.0));
+        assert_eq!((cd.terms[1].scee, cd.terms[1].scnb), (1.2, 5.0));
+
+        let ca = base.dihedral("cA", "cA", "cA", "cA").unwrap();
+        assert_eq!((ca.terms[0].scee, ca.terms[0].scnb), (1.2, 2.0));
+
+        let imp_scaled = base.improper("cD", "cD", "cD", "cA").unwrap();
+        assert_eq!((imp_scaled.scee, imp_scaled.scnb), (1.0, 4.0));
+
+        let imp_default = base.improper("cA", "cA", "cA", "cD").unwrap();
+        assert_eq!((imp_default.scee, imp_default.scnb), (1.2, 2.0));
     }
 }
