@@ -30,6 +30,7 @@ pub struct MmEnergy {
     pub angle: f64,
     /// Proper and improper torsions.
     pub dihedral: f64,
+    pub cmap: f64,
     pub vdw: f64,
     pub elec: f64,
     pub vdw_14: f64,
@@ -39,7 +40,14 @@ pub struct MmEnergy {
 impl MmEnergy {
     /// Sum of all terms.
     pub fn total(&self) -> f64 {
-        self.bond + self.angle + self.dihedral + self.vdw + self.elec + self.vdw_14 + self.elec_14
+        self.bond
+            + self.angle
+            + self.dihedral
+            + self.cmap
+            + self.vdw
+            + self.elec
+            + self.vdw_14
+            + self.elec_14
     }
 }
 
@@ -52,6 +60,7 @@ pub struct MmModel {
     excluded: PairBitmap,
     scale_14: HashMap<(usize, usize), (f64, f64)>,
     charges: Vec<f64>,
+    cmap_splines: Vec<bonded::CmapSpline>,
 }
 
 impl MmModel {
@@ -69,6 +78,11 @@ impl MmModel {
                 .map(|p| ((p.i, p.j), (p.scee, p.scnb)))
                 .collect(),
             charges: topology.charges().iter().map(|q| q * scale).collect(),
+            cmap_splines: topology
+                .cmap_grids()
+                .iter()
+                .map(bonded::CmapSpline::from_grid)
+                .collect(),
         }
     }
 
@@ -86,6 +100,10 @@ impl MmModel {
     /// is in kcal/mol.
     pub fn scaled_charges(&self) -> &[f64] {
         &self.charges
+    }
+
+    pub(crate) fn cmap_spline(&self, grid: usize) -> &bonded::CmapSpline {
+        &self.cmap_splines[grid]
     }
 
     /// How the nonbonded interaction of `i` and `j` is scaled, as
@@ -130,7 +148,7 @@ impl MmModel {
             "model/topology mismatch"
         );
         assert_eq!(coords.len(), self.n_atoms(), "coordinate count mismatch");
-        let mut e = bonded::bonded_energy(topology, coords, forces.as_deref_mut());
+        let mut e = bonded::bonded_energy(topology, self, coords, forces.as_deref_mut());
         (e.vdw_14, e.elec_14) =
             nonbonded::pairs_14(topology, self, coords, None, forces.as_deref_mut());
         (e.vdw, e.elec) = nonbonded::all_pairs(topology, self, coords, forces);
@@ -140,7 +158,22 @@ impl MmModel {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use rst_core::forcefield::CmapGrid;
     use rst_core::topology::{Atom, LjTable, Topology, TopologyBuilder};
+
+    /// Asymmetric 4×4 CMAP grid with non-zero first and mixed derivatives.
+    pub fn asymmetric_cmap_grid() -> CmapGrid {
+        CmapGrid {
+            title: "asym".into(),
+            resolution: 4,
+            values: vec![
+                0.8, -1.2, 2.5, 0.3, //
+                -0.4, 3.1, -1.7, 1.9, //
+                2.2, 0.5, -0.9, -2.4, //
+                -1.5, 1.4, 0.7, -0.6,
+            ],
+        }
+    }
 
     /// A builder with one residue of `charges.len()` carbon-like atoms of a
     /// single LJ type with coefficients `(a, b)`.
@@ -198,7 +231,7 @@ mod tests {
     use super::test_support::*;
     use super::*;
     use rst_core::topology::{
-        Angle, AngleType, Bond, BondType, Dihedral, DihedralType, TopologyBuilder,
+        Angle, AngleType, Bond, BondType, CmapTerm, Dihedral, DihedralType, TopologyBuilder,
     };
 
     /// Adds the terms of a chain of `n` atoms starting at atom `off`:
@@ -262,6 +295,13 @@ mod tests {
                 calc_14: false,
             });
         }
+        if n >= 5 {
+            let grid = t.add_cmap_grid(asymmetric_cmap_grid());
+            t.add_cmap(CmapTerm {
+                atoms: [off, off + 1, off + 2, off + 3, off + 4],
+                grid,
+            });
+        }
     }
 
     const CHAIN: [[f64; 3]; 5] = [
@@ -304,12 +344,13 @@ mod tests {
             bond: 1.0,
             angle: 2.0,
             dihedral: 3.0,
+            cmap: 8.0,
             vdw: 4.0,
             elec: 5.0,
             vdw_14: 6.0,
             elec_14: 7.0,
         };
-        assert_eq!(e.total(), 28.0);
+        assert_eq!(e.total(), 36.0);
     }
 
     #[test]
@@ -331,6 +372,7 @@ mod tests {
             ("bond", e.bond),
             ("angle", e.angle),
             ("dihedral", e.dihedral),
+            ("cmap", e.cmap),
             ("vdw", e.vdw),
             ("elec", e.elec),
             ("vdw_14", e.vdw_14),

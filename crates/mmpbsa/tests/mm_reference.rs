@@ -67,6 +67,7 @@ fn mm_energy_matches_reference() {
     assert_rel(e.bond, 210.00492177016483);
     assert_rel(e.angle, 13960.873753544685);
     assert_rel(e.dihedral, 1479.8633978204168);
+    assert_rel(e.cmap, 331.279676965102);
     assert_rel(e.vdw, 19206320.36274212);
     assert_rel(e.elec, -25308.351718880935);
     assert_rel(e.vdw_14, 32841.352020318176);

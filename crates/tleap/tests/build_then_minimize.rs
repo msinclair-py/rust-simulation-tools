@@ -11,6 +11,7 @@ use rst_tleap::SystemBuilder;
 const SANDER_BOND: f64 = 0.5373;
 const SANDER_ANGLE: f64 = 2.2916;
 const SANDER_DIHED: f64 = 15.4394;
+const SANDER_CMAP: f64 = -4.2212;
 const SANDER_VDW: f64 = 11410.3435;
 const SANDER_EEL: f64 = -425.1881;
 const SANDER_14_VDW: f64 = 35.9812;
@@ -39,6 +40,7 @@ fn built_peptide_minimizes_in_process_from_sander_energies() {
         ("bond", start.bond, SANDER_BOND),
         ("angle", start.angle, SANDER_ANGLE),
         ("dihedral", start.dihedral, SANDER_DIHED),
+        ("cmap", start.cmap, SANDER_CMAP),
         // Regular nonbonded would double-count 1-4 pairs missing from the
         // exclusions.
         ("vdw", start.vdw, SANDER_VDW),

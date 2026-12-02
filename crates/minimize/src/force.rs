@@ -45,6 +45,8 @@ pub struct EnergyComponents {
     pub angle: f64,
     /// Dihedral (proper + improper) torsion energy.
     pub dihedral: f64,
+    /// CMAP backbone correction energy.
+    pub cmap: f64,
     /// Van der Waals (Lennard-Jones) energy from direct-space pairs.
     pub vdw: f64,
     /// Direct-space electrostatic energy.
@@ -65,6 +67,7 @@ impl EnergyComponents {
         self.bond
             + self.angle
             + self.dihedral
+            + self.cmap
             + self.vdw
             + self.elec_direct
             + self.elec_recip
@@ -81,6 +84,7 @@ impl From<MmEnergy> for EnergyComponents {
             bond: e.bond,
             angle: e.angle,
             dihedral: e.dihedral,
+            cmap: e.cmap,
             vdw: e.vdw,
             elec_direct: e.elec,
             vdw_14: e.vdw_14,
@@ -94,12 +98,13 @@ impl std::fmt::Display for EnergyComponents {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "BOND={:.4}  ANGLE={:.4}  DIHED={:.4}  VDW={:.4}  \
+            "BOND={:.4}  ANGLE={:.4}  DIHED={:.4}  CMAP={:.4}  VDW={:.4}  \
              EELEC={:.4}  PME={:.4}  1-4VDW={:.4}  1-4EEL={:.4}  \
              RESTRAINT={:.4}  TOTAL={:.4}",
             self.bond,
             self.angle,
             self.dihedral,
+            self.cmap,
             self.vdw,
             self.elec_direct,
             self.elec_recip,
@@ -198,7 +203,7 @@ impl ForceContext {
                 let dims = box_dims
                     .as_ref()
                     .expect("periodic system needs box dimensions");
-                let bonded = bonded_energy(topology, positions, Some(forces));
+                let bonded = bonded_energy(topology, &self.mm, positions, Some(forces));
                 let (vdw_14, elec_14) =
                     pairs_14(topology, &self.mm, positions, Some(dims), Some(forces));
                 neighbor_list.update_if_needed(positions, dims);
@@ -239,17 +244,18 @@ impl ForceContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rst_core::forcefield::CmapGrid;
     use rst_core::topology::{
-        Atom, Bond, BondType, Dihedral, DihedralType, LjTable, TopologyBuilder,
+        Atom, Bond, BondType, CmapTerm, Dihedral, DihedralType, LjTable, TopologyBuilder,
     };
 
-    /// Two charged 4-atom chains, each with a bond chain and a torsion that
-    /// carries a 1-4 pair, the second straddling the periodic boundary.
+    /// Charged chains in a periodic box: a 5-atom chain with a CMAP term, plus
+    /// a 4-atom chain straddling the periodic boundary, each carrying a 1-4 pair.
     fn periodic_system() -> (Topology, Vec<[f64; 3]>, [f64; 3]) {
         let mut t = TopologyBuilder::new("periodic test");
         t.set_lj_table(LjTable::new(1, vec![0], vec![1.0e5], vec![1.0e2]));
         t.add_residue("RES");
-        for (n, charge) in [0.4, -0.3, 0.2, -0.5, 0.3, -0.2, 0.35, -0.25]
+        for (n, charge) in [0.4, -0.3, 0.2, -0.5, 0.1, 0.3, -0.2, 0.35, -0.15]
             .into_iter()
             .enumerate()
         {
@@ -272,8 +278,8 @@ mod tests {
             scee: 1.2,
             scnb: 2.0,
         });
-        for off in [0, 4] {
-            for i in off..off + 3 {
+        for (off, len) in [(0, 5), (5, 4)] {
+            for i in off..off + len - 1 {
                 t.add_bond(Bond {
                     i,
                     j: i + 1,
@@ -290,11 +296,26 @@ mod tests {
                 calc_14: true,
             });
         }
+        let grid = t.add_cmap_grid(CmapGrid {
+            title: "periodic cmap".into(),
+            resolution: 4,
+            values: vec![
+                0.8, -1.2, 2.5, 0.3, //
+                -0.4, 3.1, -1.7, 1.9, //
+                2.2, 0.5, -0.9, -2.4, //
+                -1.5, 1.4, 0.7, -0.6,
+            ],
+        });
+        t.add_cmap(CmapTerm {
+            atoms: [0, 1, 2, 3, 4],
+            grid,
+        });
         let coords = vec![
             [3.0, 10.0, 10.0],
             [4.4, 10.3, 9.9],
             [5.0, 11.6, 10.2],
             [6.5, 11.7, 10.9],
+            [7.1, 13.0, 11.4],
             [23.1, 14.0, 12.0],
             [24.5, 14.2, 12.6],
             [0.6, 15.4, 12.3],
@@ -310,7 +331,7 @@ mod tests {
         let mut ctx = ForceContext::new(&top, &coords, box_dims, 9.0, None);
         let mut forces = vec![[0.0; 3]; coords.len()];
         let e = ctx.compute_forces(&top, &coords, &box_dims, &mut forces);
-        assert!(e.elec_recip != 0.0 && e.elec_14 != 0.0 && e.vdw != 0.0);
+        assert!(e.cmap != 0.0 && e.elec_recip != 0.0 && e.elec_14 != 0.0 && e.vdw != 0.0);
 
         let h = 1e-5;
         let mut scratch = vec![[0.0; 3]; coords.len()];
@@ -348,6 +369,7 @@ mod tests {
             bond: 1.0,
             angle: 2.0,
             dihedral: 3.0,
+            cmap: 10.0,
             vdw: 4.0,
             elec_direct: 5.0,
             elec_recip: 6.0,
@@ -355,7 +377,7 @@ mod tests {
             elec_14: 8.0,
             restraint: 9.0,
         };
-        assert!((e.total() - 45.0).abs() < TOL);
+        assert!((e.total() - 55.0).abs() < TOL);
     }
 
     #[test]
@@ -366,6 +388,7 @@ mod tests {
         };
         let s = format!("{}", e);
         assert!(s.contains("BOND="));
+        assert!(s.contains("CMAP="));
         assert!(s.contains("TOTAL="));
     }
 
