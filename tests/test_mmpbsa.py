@@ -93,6 +93,7 @@ class TestMmEnergy:
         assert isinstance(mm.bond, float)
         assert isinstance(mm.angle, float)
         assert isinstance(mm.dihedral, float)
+        assert isinstance(mm.cmap, float)
         assert isinstance(mm.vdw, float)
         assert isinstance(mm.elec, float)
         assert isinstance(mm.vdw_14, float)
@@ -103,7 +104,7 @@ class TestMmEnergy:
         mm = compute_mm_energy(sub_topo, sub_coords)
 
         expected_total = (
-            mm.bond + mm.angle + mm.dihedral
+            mm.bond + mm.angle + mm.dihedral + mm.cmap
             + mm.vdw + mm.elec + mm.vdw_14 + mm.elec_14
         )
         assert abs(mm.total() - expected_total) < 1e-6

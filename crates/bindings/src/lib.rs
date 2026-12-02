@@ -1551,6 +1551,10 @@ impl PyMmEnergy {
         self.inner.dihedral
     }
     #[getter]
+    fn cmap(&self) -> f64 {
+        self.inner.cmap
+    }
+    #[getter]
     fn vdw(&self) -> f64 {
         self.inner.vdw
     }
@@ -2723,6 +2727,10 @@ impl PyEnergyComponents {
     #[getter]
     fn dihedral(&self) -> f64 {
         self.inner.dihedral
+    }
+    #[getter]
+    fn cmap(&self) -> f64 {
+        self.inner.cmap
     }
     #[getter]
     fn vdw(&self) -> f64 {
