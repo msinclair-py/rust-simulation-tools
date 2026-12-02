@@ -3012,9 +3012,6 @@ fn parameterize_ligand_py(
     .map_err(|e| match e {
         rst_antechamber::LigandFileError::Read(msg)
         | rst_antechamber::LigandFileError::Write(msg) => PyIOError::new_err(msg),
-        rst_antechamber::LigandFileError::UnsupportedFormat(ext) => PyValueError::new_err(format!(
-            "Unsupported input format '{ext}'. Use .sdf, .mol, or .mol2"
-        )),
         other => PyValueError::new_err(other.to_string()),
     })?;
 

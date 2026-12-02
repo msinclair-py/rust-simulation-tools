@@ -498,6 +498,63 @@ fn test_h2_charges_zero() {
     );
 }
 
+struct SqmCase<'a> {
+    name: &'a str,
+    atomic_numbers: &'a [u8],
+    coords: &'a [[f64; 3]],
+    net_charge: i32,
+    elements: &'a [&'a str],
+    ref_charges: &'a [f64],
+    ref_energy_ev: f64,
+    charge_tol: f64,
+    energy_tol: f64,
+}
+
+/// Run AM1 on a molecule and verify convergence, net charge, Mulliken charges,
+/// and total SCF energy against SQM reference values.
+fn assert_matches_sqm(case: &SqmCase<'_>) {
+    let result = compute_am1(case.atomic_numbers, case.coords, case.net_charge, None).unwrap();
+
+    println!("\n=== {} ===", case.name);
+    println!(
+        "Converged: {}, iterations: {}, rms: {:.3e}",
+        result.converged, result.n_iterations, result.rms_density_change
+    );
+    println!(
+        "Total energy: {:.4} eV (SQM: {:.4} eV)",
+        result.total_energy, case.ref_energy_ev
+    );
+    print_comparison(case.elements, &result.charges, case.ref_charges);
+
+    assert!(result.converged, "SCF should converge for {}", case.name);
+    let total: f64 = result.charges.iter().sum();
+    assert!(
+        (total - case.net_charge as f64).abs() < 1e-6,
+        "{}: total charge should be {}, got {total}",
+        case.name,
+        case.net_charge
+    );
+    let max_diff = result
+        .charges
+        .iter()
+        .zip(case.ref_charges.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_diff < case.charge_tol,
+        "{}: max charge diff from SQM is {max_diff:.4} e (expected < {} e)",
+        case.name,
+        case.charge_tol
+    );
+    let energy_diff = (result.total_energy - case.ref_energy_ev).abs();
+    assert!(
+        energy_diff < case.energy_tol,
+        "{}: total energy differs from SQM by {energy_diff:.3} eV (expected < {} eV)",
+        case.name,
+        case.energy_tol
+    );
+}
+
 // ============================================================================
 // Aspirin: SQM single-point on the GAFF2 oracle fixture geometry
 // SQM reference: Heat of formation = -135.001 kcal/mol
@@ -506,10 +563,10 @@ fn test_h2_charges_zero() {
 
 #[test]
 fn test_aspirin_sqm_comparison() {
-    let atomic_numbers = vec![
+    let atomic_numbers = [
         6, 6, 8, 8, 6, 6, 6, 6, 6, 6, 6, 8, 8, 1, 1, 1, 1, 1, 1, 1, 1,
     ];
-    let coords = vec![
+    let coords = [
         [-2.5958, -2.2698, 0.0673],
         [-1.7186, -1.1370, -0.3748],
         [-1.5691, -0.7911, -1.5397],
@@ -541,43 +598,17 @@ fn test_aspirin_sqm_comparison() {
         "H15", "H16", "H17", "H18", "H19", "H20", "H21",
     ];
 
-    let result = compute_am1(&atomic_numbers, &coords, 0, None).unwrap();
-
-    println!("\n=== Aspirin ===");
-    println!(
-        "Converged: {}, iterations: {}, rms: {:.3e}",
-        result.converged, result.n_iterations, result.rms_density_change
-    );
-    println!(
-        "Total energy: {:.4} eV (SQM: -2543.8640 eV)",
-        result.total_energy
-    );
-    println!(
-        "Heat of formation: {:.3} kcal/mol (SQM: -135.001 kcal/mol)",
-        result.heat_of_formation
-    );
-    print_comparison(&elements, &result.charges, &ref_charges);
-
-    assert!(result.converged, "SCF should converge for aspirin");
-
-    let max_charge_diff = result
-        .charges
-        .iter()
-        .zip(ref_charges.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(
-        max_charge_diff < 0.02,
-        "Max charge diff from SQM is {:.4} e (expected < 0.02 e)",
-        max_charge_diff
-    );
-
-    let energy_diff = (result.total_energy - (-2543.8640)).abs();
-    assert!(
-        energy_diff < 1.0,
-        "Total energy differs from SQM by {:.3} eV",
-        energy_diff
-    );
+    assert_matches_sqm(&SqmCase {
+        name: "Aspirin",
+        atomic_numbers: &atomic_numbers,
+        coords: &coords,
+        net_charge: 0,
+        elements: &elements,
+        ref_charges: &ref_charges,
+        ref_energy_ev: -2543.8640,
+        charge_tol: 0.02,
+        energy_tol: 1.0,
+    });
 }
 
 // ============================================================================
@@ -588,8 +619,8 @@ fn test_aspirin_sqm_comparison() {
 
 #[test]
 fn test_acetate_anion_sqm_comparison() {
-    let atomic_numbers = vec![6, 6, 8, 8, 1, 1, 1];
-    let coords = vec![
+    let atomic_numbers = [6, 6, 8, 8, 1, 1, 1];
+    let coords = [
         [-0.6270, -0.0336, -0.1277],
         [0.8595, 0.0517, 0.1719],
         [1.3247, -0.9235, 0.8259],
@@ -601,27 +632,17 @@ fn test_acetate_anion_sqm_comparison() {
     let ref_charges = [-0.283, 0.339, -0.595, -0.592, 0.044, 0.043, 0.044];
     let elements = ["C", "C", "O", "O", "H", "H", "H"];
 
-    let result = compute_am1(&atomic_numbers, &coords, -1, None).unwrap();
-    print_comparison(&elements, &result.charges, &ref_charges);
-
-    assert!(result.converged, "SCF should converge for acetate");
-    let total: f64 = result.charges.iter().sum();
-    assert!(
-        (total - (-1.0)).abs() < 1e-6,
-        "Total charge should be -1.0, got {total}"
-    );
-    let max_diff = result
-        .charges
-        .iter()
-        .zip(ref_charges.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(max_diff < 0.01, "Max charge diff from SQM: {max_diff:.4}");
-    assert!(
-        (result.total_energy - (-939.6947)).abs() < 0.1,
-        "Total energy {:.4} eV differs from SQM -939.6947 eV",
-        result.total_energy
-    );
+    assert_matches_sqm(&SqmCase {
+        name: "Acetate anion",
+        atomic_numbers: &atomic_numbers,
+        coords: &coords,
+        net_charge: -1,
+        elements: &elements,
+        ref_charges: &ref_charges,
+        ref_energy_ev: -939.6947,
+        charge_tol: 0.01,
+        energy_tol: 0.1,
+    });
 }
 
 // ============================================================================
@@ -632,8 +653,8 @@ fn test_acetate_anion_sqm_comparison() {
 
 #[test]
 fn test_methylammonium_cation_sqm_comparison() {
-    let atomic_numbers = vec![6, 7, 1, 1, 1, 1, 1, 1];
-    let coords = vec![
+    let atomic_numbers = [6, 7, 1, 1, 1, 1, 1, 1];
+    let coords = [
         [-0.7531, 0.0054, -0.0087],
         [0.7225, -0.0052, 0.0083],
         [-1.0998, -0.1142, 1.0195],
@@ -646,27 +667,17 @@ fn test_methylammonium_cation_sqm_comparison() {
     let ref_charges = [-0.169, -0.068, 0.152, 0.152, 0.152, 0.261, 0.261, 0.261];
     let elements = ["C", "N", "H", "H", "H", "H", "H", "H"];
 
-    let result = compute_am1(&atomic_numbers, &coords, 1, None).unwrap();
-    print_comparison(&elements, &result.charges, &ref_charges);
-
-    assert!(result.converged, "SCF should converge for methylammonium");
-    let total: f64 = result.charges.iter().sum();
-    assert!(
-        (total - 1.0).abs() < 1e-6,
-        "Total charge should be +1.0, got {total}"
-    );
-    let max_diff = result
-        .charges
-        .iter()
-        .zip(ref_charges.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(max_diff < 0.01, "Max charge diff from SQM: {max_diff:.4}");
-    assert!(
-        (result.total_energy - (-410.9483)).abs() < 0.1,
-        "Total energy {:.4} eV differs from SQM -410.9483 eV",
-        result.total_energy
-    );
+    assert_matches_sqm(&SqmCase {
+        name: "Methylammonium cation",
+        atomic_numbers: &atomic_numbers,
+        coords: &coords,
+        net_charge: 1,
+        elements: &elements,
+        ref_charges: &ref_charges,
+        ref_energy_ev: -410.9483,
+        charge_tol: 0.01,
+        energy_tol: 0.1,
+    });
 }
 
 #[test]
