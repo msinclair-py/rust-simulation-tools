@@ -43,6 +43,7 @@ fn vacuum_minimize_energy_equals_mmpbsa_mm_energy_per_term() {
             mmpbsa.dihedral,
             1479.8633978204168,
         ),
+        ("cmap", mini.cmap, mmpbsa.cmap, 331.279676965102),
         ("vdw", mini.vdw, mmpbsa.vdw, 19206320.36274212),
         ("elec", mini.elec_direct, mmpbsa.elec, -25308.351718880935),
         ("vdw_14", mini.vdw_14, mmpbsa.vdw_14, 32841.352020318176),

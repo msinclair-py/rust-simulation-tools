@@ -10,8 +10,8 @@ crate-type = ["cdylib"]
 [dependencies]
 rst-core = { path = "../core" }
 rst-mm = { path = "../mm" }
-pyo3 = { version = "0.22", features = ["extension-module"] }
-numpy = "0.22"
+pyo3 = { version = "0.30", features = ["extension-module"] }
+numpy = "0.30"
 ndarray = "0.15"
 rst-mmpbsa = { path = "../mmpbsa" }
 rst-ipsae = { path = "../ipsae" }

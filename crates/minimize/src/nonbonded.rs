@@ -16,7 +16,7 @@ use rst_mm::MmModel;
 ///
 /// Abramowitz & Stegun formula 7.1.26, max error ~ 1.5e-7.
 #[inline]
-fn erfc_approx(x: f64) -> f64 {
+pub(crate) fn erfc_approx(x: f64) -> f64 {
     let t = 1.0 / (1.0 + 0.327_591_1 * x);
     let t2 = t * t;
     let t3 = t2 * t;
