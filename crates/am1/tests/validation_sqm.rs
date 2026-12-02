@@ -579,3 +579,102 @@ fn test_aspirin_sqm_comparison() {
         energy_diff
     );
 }
+
+// ============================================================================
+// Acetate anion (CH3COO-, charge = -1)
+// SQM reference: Heat of formation = -113.248 kcal/mol
+//                Total SCF energy  = -939.695 eV
+// ============================================================================
+
+#[test]
+fn test_acetate_anion_sqm_comparison() {
+    let atomic_numbers = vec![6, 6, 8, 8, 1, 1, 1];
+    let coords = vec![
+        [-0.6270, -0.0336, -0.1277],
+        [0.8595, 0.0517, 0.1719],
+        [1.3247, -0.9235, 0.8259],
+        [1.4400, 1.0823, -0.2686],
+        [-0.8356, -0.9329, -0.7149],
+        [-0.9701, 0.8371, -0.6948],
+        [-1.1916, -0.0811, 0.8082],
+    ];
+    let ref_charges = [-0.283, 0.339, -0.595, -0.592, 0.044, 0.043, 0.044];
+    let elements = ["C", "C", "O", "O", "H", "H", "H"];
+
+    let result = compute_am1(&atomic_numbers, &coords, -1, None).unwrap();
+    print_comparison(&elements, &result.charges, &ref_charges);
+
+    assert!(result.converged, "SCF should converge for acetate");
+    let total: f64 = result.charges.iter().sum();
+    assert!(
+        (total - (-1.0)).abs() < 1e-6,
+        "Total charge should be -1.0, got {total}"
+    );
+    let max_diff = result
+        .charges
+        .iter()
+        .zip(ref_charges.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(max_diff < 0.01, "Max charge diff from SQM: {max_diff:.4}");
+    assert!(
+        (result.total_energy - (-939.6947)).abs() < 0.1,
+        "Total energy {:.4} eV differs from SQM -939.6947 eV",
+        result.total_energy
+    );
+}
+
+// ============================================================================
+// Methylammonium cation (CH3NH3+, charge = +1)
+// SQM reference: Heat of formation = 150.358 kcal/mol
+//                Total SCF energy  = -410.948 eV
+// ============================================================================
+
+#[test]
+fn test_methylammonium_cation_sqm_comparison() {
+    let atomic_numbers = vec![6, 7, 1, 1, 1, 1, 1, 1];
+    let coords = vec![
+        [-0.7531, 0.0054, -0.0087],
+        [0.7225, -0.0052, 0.0083],
+        [-1.0998, -0.1142, 1.0195],
+        [-1.0754, 0.9626, -0.4228],
+        [-1.0857, -0.8250, -0.6343],
+        [1.0960, 0.7597, 0.5857],
+        [1.1090, 0.1046, -0.9384],
+        [1.0865, -0.8878, 0.3908],
+    ];
+    let ref_charges = [-0.169, -0.068, 0.152, 0.152, 0.152, 0.261, 0.261, 0.261];
+    let elements = ["C", "N", "H", "H", "H", "H", "H", "H"];
+
+    let result = compute_am1(&atomic_numbers, &coords, 1, None).unwrap();
+    print_comparison(&elements, &result.charges, &ref_charges);
+
+    assert!(result.converged, "SCF should converge for methylammonium");
+    let total: f64 = result.charges.iter().sum();
+    assert!(
+        (total - 1.0).abs() < 1e-6,
+        "Total charge should be +1.0, got {total}"
+    );
+    let max_diff = result
+        .charges
+        .iter()
+        .zip(ref_charges.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(max_diff < 0.01, "Max charge diff from SQM: {max_diff:.4}");
+    assert!(
+        (result.total_energy - (-410.9483)).abs() < 0.1,
+        "Total energy {:.4} eV differs from SQM -410.9483 eV",
+        result.total_energy
+    );
+}
+
+#[test]
+fn test_overcharged_anion_is_rejected() {
+    // H2 has 2 basis functions (max 4 electrons); charge -4 asks for 6 electrons (3 pairs).
+    let err = compute_am1(&[1, 1], &[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], -4, None).unwrap_err();
+    assert!(
+        err.contains("basis") || err.contains("orbitals") || err.contains("electrons"),
+        "unexpected error: {err}"
+    );
+}

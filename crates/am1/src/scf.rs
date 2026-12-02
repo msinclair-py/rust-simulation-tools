@@ -75,6 +75,11 @@ pub fn run_scf(mol: &Am1Molecule, config: &ScfConfig) -> Result<Am1Result, Strin
     if n_occ == 0 {
         return Err("No occupied orbitals".into());
     }
+    if n_occ > n {
+        return Err(format!(
+            "Occupied orbitals ({n_occ}) exceed basis size ({n})"
+        ));
+    }
 
     // Compute overlap matrix
     let overlap = compute_overlap_matrix(mol);
