@@ -51,7 +51,8 @@ pub struct EnergyComponents {
     pub vdw: f64,
     /// Direct-space electrostatic energy.
     pub elec_direct: f64,
-    /// Reciprocal-space electrostatic energy (PME, including self-correction).
+    /// Reciprocal-space electrostatic energy (PME, including self-energy and
+    /// excluded-pair corrections).
     pub elec_recip: f64,
     /// 1-4 van der Waals energy.
     pub vdw_14: f64,
@@ -164,7 +165,7 @@ impl ForceContext {
         let periodic = box_dims.map(|dims| {
             let mut neighbor_list = NeighborList::new(cutoff, NEIGHBOR_LIST_SKIN);
             neighbor_list.build(positions, &dims);
-            let pme = PmeCalculator::new(dims, cutoff, topology.n_atoms(), mm.scaled_charges());
+            let pme = PmeCalculator::new(dims, cutoff, topology.n_atoms(), topology.charges());
             Periodic { neighbor_list, pme }
         });
         Self {
@@ -216,12 +217,15 @@ impl ForceContext {
                     dims,
                     pme.alpha(),
                 );
-                let elec_recip = pme.compute_reciprocal_forces(
-                    positions,
-                    self.mm.scaled_charges(),
-                    dims,
-                    forces,
-                );
+                let elec_recip =
+                    pme.compute_reciprocal_forces(positions, topology.charges(), dims, forces)
+                        + pme.compute_excluded_correction(
+                            positions,
+                            topology.charges(),
+                            dims,
+                            topology.excluded_pairs(),
+                            forces,
+                        );
                 EnergyComponents {
                     vdw,
                     elec_direct,
@@ -327,6 +331,7 @@ mod tests {
     #[test]
     fn periodic_forces_are_minus_gradient_of_total_energy() {
         let (top, coords, dims) = periodic_system();
+        assert!(top.excluded_pairs().count() > 0);
         let box_dims = Some(dims);
         let mut ctx = ForceContext::new(&top, &coords, box_dims, 9.0, None);
         let mut forces = vec![[0.0; 3]; coords.len()];
@@ -353,6 +358,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bonded_pair_in_large_box_has_near_zero_electrostatics() {
+        // Two oppositely charged bonded atoms (1-2 excluded) in a large box.
+        // With the excluded-pair correction, direct + reciprocal electrostatics
+        // cancels to within the tiny periodic-image dipole + PME grid residual.
+        let mut t = TopologyBuilder::new("bonded dipole");
+        t.set_lj_table(LjTable::new(1, vec![0], vec![0.0], vec![0.0]));
+        t.add_residue("RES");
+        for (name, charge) in [("A0", 1.0), ("A1", -1.0)] {
+            t.add_atom(Atom {
+                name: name.into(),
+                amber_type: "CT".into(),
+                lj_type: 0,
+                charge,
+                atomic_number: 6,
+                mass: 12.0,
+                radius: 1.7,
+                screen: 0.72,
+            });
+        }
+        let bt = t.add_bond_type(BondType { k: 0.0, r0: 1.5 });
+        t.add_bond(Bond { i: 0, j: 1, ty: bt });
+        let top = t.build().unwrap();
+
+        let dims = [40.0; 3];
+        let box_dims = Some(dims);
+        let coords = vec![[20.0, 20.0, 20.0], [21.5, 20.0, 20.0]];
+        let mut ctx = ForceContext::new(&top, &coords, box_dims, 9.0, None);
+        let mut forces = vec![[0.0; 3]; 2];
+        let e = ctx.compute_forces(&top, &coords, &box_dims, &mut forces);
+
+        let total_elec = e.elec_direct + e.elec_recip;
+        assert!(
+            total_elec.abs() < 0.05,
+            "excluded bonded pair should have ~0 electrostatics, got {total_elec} (direct={}, recip={})",
+            e.elec_direct,
+            e.elec_recip
+        );
     }
 
     const TOL: f64 = 1e-8;
