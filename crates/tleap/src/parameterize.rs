@@ -369,32 +369,12 @@ fn enumerate_dihedrals(n_atoms: usize, adj: &[Vec<usize>]) -> Vec<(usize, usize,
 // Step 4: Enumerate improper dihedrals
 // ===========================================================================
 
-/// Order the three outer atoms of an improper the way tleap does.
-///
-/// In LEaP (`zbUnitIOIndexTorsionParameters` in `unitio.c`), the first time a
-/// parameter is matched in a unit its outer atoms are ordered according to the
-/// parameter file's written order (`type1`, `type2`, `type4`). LEaP then caches
-/// the entry in the unit's local parameter set via `iParmSetAddImproperTerm`
-/// using the already-sorted types, which resets `sOrder` to `"0123"`. Every
-/// subsequent improper matching the same parameter therefore uses LEaP's
-/// canonical sorted order (wildcards `"X"` first, then alphabetical by type).
-/// Ties (repeated types or wildcards) are broken by ascending atom index.
-fn order_improper_atoms(
-    system: &System,
-    neighbors: &[usize],
-    param: &rst_core::forcefield::ImproperParam,
-    first_use: bool,
-) -> [usize; 3] {
+/// Assign the three outer atoms of an improper to the given 3-slot type
+/// pattern: named types take their slot (lowest atom index first on ties), and
+/// `"X"` wildcard slots are filled with the remaining atoms in index order.
+fn order_improper_atoms(system: &System, neighbors: &[usize], pattern: [&str; 3]) -> [usize; 3] {
     let mut remaining: Vec<usize> = neighbors.to_vec();
     remaining.sort_unstable();
-    let mut pattern = [
-        param.type1.as_str(),
-        param.type2.as_str(),
-        param.type4.as_str(),
-    ];
-    if !first_use {
-        pattern.sort_unstable_by_key(|&ty| (ty != "X", ty));
-    }
     let mut slots: [Option<usize>; 3] = [None; 3];
     for (slot, ty) in slots.iter_mut().zip(pattern) {
         if ty == "X" {
@@ -415,6 +395,15 @@ fn order_improper_atoms(
 /// (C, N, or similar), check whether the force field defines an improper
 /// parameter for the combination. Returns (i, j, k, l) tuples in AMBER
 /// convention where the third atom (index 2, 0-based) is the central sp2 atom.
+///
+/// Outer atoms are ordered the way tleap does (`zbUnitIOIndexTorsionParameters`
+/// in `unitio.c`): the first time a parameter is matched in a unit its outer
+/// atoms follow the parameter file's written order (`type1`, `type2`, `type4`).
+/// LEaP then caches the entry in the unit's local parameter set via
+/// `iParmSetAddImproperTerm` using the already-sorted types, resetting `sOrder`
+/// to `"0123"`. Every subsequent improper matching the same parameter therefore
+/// uses LEaP's canonical sorted order (wildcards `"X"` first, then alphabetical
+/// by type).
 fn enumerate_impropers(
     system: &System,
     adj: &[Vec<usize>],
@@ -445,7 +434,15 @@ fn enumerate_impropers(
                 param.type3.as_str(),
                 param.type4.as_str(),
             ));
-            let [p1, p2, p4] = order_improper_atoms(system, neighbors, param, first_use);
+            let mut pattern = [
+                param.type1.as_str(),
+                param.type2.as_str(),
+                param.type4.as_str(),
+            ];
+            if !first_use {
+                pattern.sort_unstable_by_key(|&ty| (ty != "X", ty));
+            }
+            let [p1, p2, p4] = order_improper_atoms(system, neighbors, pattern);
             impropers.push((p1, p2, center, p4));
         }
     }
