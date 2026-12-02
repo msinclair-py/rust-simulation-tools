@@ -136,7 +136,7 @@ fn kabsch_align_py<'py>(
 
     let aligned = kabsch_align(&traj_vec, &ref_vec, &align_idx);
 
-    Ok(trajectory_to_array3(&aligned).to_pyarray_bound(py))
+    Ok(trajectory_to_array3(&aligned).to_pyarray(py))
 }
 
 // ============================================================================
@@ -150,21 +150,19 @@ fn unwrap_system_py<'py>(
     trajectory: &Bound<'py, numpy::PyUntypedArray>,
     box_dimensions: &Bound<'py, numpy::PyUntypedArray>,
     #[allow(unused_variables)] fragment_indices: Option<PyReadonlyArray1<'py, i64>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Bound<'py, PyAny>> {
     // Check if input is f32
-    let is_f32 = trajectory
-        .dtype()
-        .is_equiv_to(&numpy::dtype_bound::<f32>(py));
+    let is_f32 = trajectory.dtype().is_equiv_to(&numpy::dtype::<f32>(py));
 
     // Convert to f64 for processing
     let traj_f64: PyReadonlyArray3<'py, f64> = if is_f32 {
-        let arr = trajectory.call_method1("astype", (numpy::dtype_bound::<f64>(py),))?;
+        let arr = trajectory.call_method1("astype", (numpy::dtype::<f64>(py),))?;
         arr.extract()?
     } else {
         trajectory.extract()?
     };
     let box_f64: PyReadonlyArray2<'py, f64> = if is_f32 {
-        let arr = box_dimensions.call_method1("astype", (numpy::dtype_bound::<f64>(py),))?;
+        let arr = box_dimensions.call_method1("astype", (numpy::dtype::<f64>(py),))?;
         arr.extract()?
     } else {
         box_dimensions.extract()?
@@ -182,13 +180,13 @@ fn unwrap_system_py<'py>(
 
     let unwrapped = unwrap_system(&traj_vec, &box_vec).map_err(PyValueError::new_err)?;
 
-    let result_f64 = trajectory_to_array3(&unwrapped).to_pyarray_bound(py);
+    let result_f64 = trajectory_to_array3(&unwrapped).to_pyarray(py);
 
     if is_f32 {
-        let result_f32 = result_f64.call_method1("astype", (numpy::dtype_bound::<f32>(py),))?;
-        Ok(result_f32.into())
+        let result_f32 = result_f64.call_method1("astype", (numpy::dtype::<f32>(py),))?;
+        Ok(result_f32)
     } else {
-        Ok(result_f64.into())
+        Ok(result_f64.into_any())
     }
 }
 
@@ -236,8 +234,8 @@ fn unwrap_dcd_py<'py>(
         .collect();
 
     Ok((
-        trajectory_to_array3(&unwrapped_nm).to_pyarray_bound(py),
-        Array2::from(box_nm).to_pyarray_bound(py),
+        trajectory_to_array3(&unwrapped_nm).to_pyarray(py),
+        Array2::from(box_nm).to_pyarray(py),
     ))
 }
 
@@ -280,9 +278,9 @@ fn calculate_sasa<'py>(
 
     let total: f64 = per_atom.iter().sum();
 
-    let result = PyDict::new_bound(py);
-    result.set_item("per_atom", PyArray1::from_vec_bound(py, per_atom))?;
-    result.set_item("per_residue", PyArray1::from_vec_bound(py, per_residue))?;
+    let result = PyDict::new(py);
+    result.set_item("per_atom", PyArray1::from_vec(py, per_atom))?;
+    result.set_item("per_residue", PyArray1::from_vec(py, per_residue))?;
     result.set_item("total", total)?;
 
     Ok(result)
@@ -343,17 +341,17 @@ fn calculate_sasa_trajectory<'py>(
         totals.push(total);
         all_per_atom.extend_from_slice(&per_atom);
 
-        let frame_dict = PyDict::new_bound(py);
+        let frame_dict = PyDict::new(py);
         for (&k, &v) in &per_residue_map {
             frame_dict.set_item(k, v)?;
         }
         per_residue_list.push(frame_dict);
     }
 
-    let result = PyDict::new_bound(py);
-    result.set_item("per_atom", PyArray1::from_vec_bound(py, all_per_atom))?;
-    result.set_item("per_residue", PyList::new_bound(py, &per_residue_list))?;
-    result.set_item("total", PyArray1::from_vec_bound(py, totals))?;
+    let result = PyDict::new(py);
+    result.set_item("per_atom", PyArray1::from_vec(py, all_per_atom))?;
+    result.set_item("per_residue", PyList::new(py, &per_residue_list)?)?;
+    result.set_item("total", PyArray1::from_vec(py, totals))?;
 
     Ok(result)
 }
@@ -386,7 +384,7 @@ fn calculate_residue_sasa<'py>(
     let per_residue_map = engine.calculate_per_residue_sasa();
     let per_residue = hashmap_to_sorted_vec(&per_residue_map);
 
-    Ok(PyArray1::from_vec_bound(py, per_residue))
+    Ok(PyArray1::from_vec(py, per_residue))
 }
 
 #[pyfunction]
@@ -440,9 +438,9 @@ fn compute_sasa_from_topology_py<'py>(
     let per_residue = hashmap_to_sorted_vec(&per_residue_map);
     let total: f64 = per_atom.iter().sum();
 
-    let result = PyDict::new_bound(py);
-    result.set_item("per_atom", PyArray1::from_vec_bound(py, per_atom))?;
-    result.set_item("per_residue", PyArray1::from_vec_bound(py, per_residue))?;
+    let result = PyDict::new(py);
+    result.set_item("per_atom", PyArray1::from_vec(py, per_atom))?;
+    result.set_item("per_residue", PyArray1::from_vec(py, per_residue))?;
     result.set_item("total", total)?;
 
     Ok(result)
@@ -496,17 +494,17 @@ fn compute_sasa_trajectory_from_topology_py<'py>(
         totals.push(total);
         all_per_atom.extend_from_slice(&per_atom);
 
-        let frame_dict = PyDict::new_bound(py);
+        let frame_dict = PyDict::new(py);
         for (&k, &v) in &per_residue_map {
             frame_dict.set_item(k, v)?;
         }
         per_residue_list.push(frame_dict);
     }
 
-    let result = PyDict::new_bound(py);
-    result.set_item("per_atom", PyArray1::from_vec_bound(py, all_per_atom))?;
-    result.set_item("per_residue", PyList::new_bound(py, &per_residue_list))?;
-    result.set_item("total", PyArray1::from_vec_bound(py, totals))?;
+    let result = PyDict::new(py);
+    result.set_item("per_atom", PyArray1::from_vec(py, all_per_atom))?;
+    result.set_item("per_residue", PyList::new(py, &per_residue_list)?)?;
+    result.set_item("total", PyArray1::from_vec(py, totals))?;
 
     Ok(result)
 }
@@ -520,7 +518,7 @@ fn get_vdw_radius_py(element: &str) -> f64 {
 #[pyfunction]
 fn get_radii_array<'py>(py: Python<'py>, elements: Vec<String>) -> Bound<'py, PyArray1<f64>> {
     let radii: Vec<f64> = elements.iter().map(|e| get_vdw_radius(e)).collect();
-    PyArray1::from_vec_bound(py, radii)
+    PyArray1::from_vec(py, radii)
 }
 
 // ============================================================================
@@ -597,10 +595,7 @@ fn compute_fingerprints_py<'py>(
 
     let (elec, vdw) = compute_fingerprints_from_residues(&residues, &partner);
 
-    Ok((
-        PyArray1::from_vec_bound(py, vdw),
-        PyArray1::from_vec_bound(py, elec),
-    ))
+    Ok((PyArray1::from_vec(py, vdw), PyArray1::from_vec(py, elec)))
 }
 
 // ============================================================================
@@ -623,19 +618,19 @@ impl PySelection {
     #[getter]
     fn indices<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
         let i64_indices: Vec<i64> = self.inner.indices.iter().map(|&x| x as i64).collect();
-        PyArray1::from_vec_bound(py, i64_indices)
+        PyArray1::from_vec(py, i64_indices)
     }
 
     /// Atom names for each selected atom.
     #[getter]
-    fn atom_names<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        PyList::new_bound(py, &self.inner.atom_names)
+    fn atom_names<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, &self.inner.atom_names)
     }
 
     /// Residue name for each selected atom.
     #[getter]
-    fn residue_names<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        PyList::new_bound(py, &self.inner.residue_names)
+    fn residue_names<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, &self.inner.residue_names)
     }
 
     /// Residue index (0-based) for each selected atom.
@@ -647,25 +642,25 @@ impl PySelection {
             .iter()
             .map(|&x| x as i64)
             .collect();
-        PyArray1::from_vec_bound(py, i64_indices)
+        PyArray1::from_vec(py, i64_indices)
     }
 
     /// Atomic masses for each selected atom.
     #[getter]
     fn masses<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec_bound(py, self.inner.masses.clone())
+        PyArray1::from_vec(py, self.inner.masses.clone())
     }
 
     /// Partial charges for each selected atom.
     #[getter]
     fn charges<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec_bound(py, self.inner.charges.clone())
+        PyArray1::from_vec(py, self.inner.charges.clone())
     }
 
     /// Born radii for each selected atom.
     #[getter]
     fn radii<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec_bound(py, self.inner.radii.clone())
+        PyArray1::from_vec(py, self.inner.radii.clone())
     }
 
     /// Positions (coordinates) for each selected atom as (n_atoms, 3) array.
@@ -680,7 +675,7 @@ impl PySelection {
                 arr[[i, 1]] = y;
                 arr[[i, 2]] = z;
             }
-            arr.to_pyarray_bound(py)
+            arr.to_pyarray(py)
         })
     }
 
@@ -692,9 +687,9 @@ impl PySelection {
 
     /// Unique residue names in the selection (deduplicated, sorted by residue index).
     #[getter]
-    fn unique_residue_names<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
+    fn unique_residue_names<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let names: Vec<&str> = self.inner.unique_residue_names();
-        PyList::new_bound(py, names)
+        PyList::new(py, names)
     }
 
     /// Unique residue indices (0-based) in the selection (sorted).
@@ -706,7 +701,7 @@ impl PySelection {
             .iter()
             .map(|&x| x as i64)
             .collect();
-        PyArray1::from_vec_bound(py, indices)
+        PyArray1::from_vec(py, indices)
     }
 
     /// Number of atoms in the selection.
@@ -789,33 +784,33 @@ impl PyTopology {
     }
 
     #[getter]
-    fn atom_names<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        PyList::new_bound(py, self.inner.atom_names())
+    fn atom_names<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, self.inner.atom_names())
     }
 
     #[getter]
-    fn residue_labels<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        PyList::new_bound(py, self.inner.residue_labels())
+    fn residue_labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, self.inner.residue_labels())
     }
 
     fn charges<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec_bound(py, self.inner.charges().to_vec())
+        PyArray1::from_vec(py, self.inner.charges().to_vec())
     }
 
     /// Per-atom LJ σ in nm.
     fn sigmas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec_bound(py, lj_params_nm_kj(&self.inner).0)
+        PyArray1::from_vec(py, lj_params_nm_kj(&self.inner).0)
     }
 
     /// Per-atom LJ ε in kJ/mol.
     fn epsilons<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec_bound(py, lj_params_nm_kj(&self.inner).1)
+        PyArray1::from_vec(py, lj_params_nm_kj(&self.inner).1)
     }
 
     fn atom_residue_indices<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
         let indices = self.inner.atom_residue_indices();
         let i64_indices: Vec<i64> = indices.iter().map(|&x| x as i64).collect();
-        PyArray1::from_vec_bound(py, i64_indices)
+        PyArray1::from_vec(py, i64_indices)
     }
 
     fn build_resmap<'py>(
@@ -824,8 +819,8 @@ impl PyTopology {
     ) -> (Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>) {
         let (indices, offsets) = self.inner.build_resmap();
         (
-            PyArray1::from_vec_bound(py, indices),
-            PyArray1::from_vec_bound(py, offsets),
+            PyArray1::from_vec(py, indices),
+            PyArray1::from_vec(py, offsets),
         )
     }
 
@@ -836,7 +831,7 @@ impl PyTopology {
             .iter()
             .map(|&x| x as i64)
             .collect();
-        PyArray1::from_vec_bound(py, ptrs)
+        PyArray1::from_vec(py, ptrs)
     }
 
     fn build_selection<'py>(
@@ -849,18 +844,18 @@ impl PyTopology {
             .build_selection(&residue_indices)
             .map_err(PyValueError::new_err)?;
 
-        let dict = PyDict::new_bound(py);
+        let dict = PyDict::new(py);
         let atom_indices: Vec<i64> = selection.atom_indices.iter().map(|&x| x as i64).collect();
         let offsets: Vec<i64> = selection
             .residue_offsets
             .iter()
             .map(|&x| x as i64)
             .collect();
-        dict.set_item("atom_indices", PyArray1::from_vec_bound(py, atom_indices))?;
-        dict.set_item("residue_offsets", PyArray1::from_vec_bound(py, offsets))?;
+        dict.set_item("atom_indices", PyArray1::from_vec(py, atom_indices))?;
+        dict.set_item("residue_offsets", PyArray1::from_vec(py, offsets))?;
         dict.set_item(
             "residue_labels",
-            PyList::new_bound(py, &selection.residue_labels),
+            PyList::new(py, &selection.residue_labels)?,
         )?;
 
         Ok(dict)
@@ -876,7 +871,7 @@ impl PyTopology {
             .get_atom_indices_for_residues(&residue_indices)
             .map_err(PyValueError::new_err)?;
         let i64_indices: Vec<i64> = indices.iter().map(|&x| x as i64).collect();
-        Ok(PyArray1::from_vec_bound(py, i64_indices))
+        Ok(PyArray1::from_vec(py, i64_indices))
     }
 
     #[pyo3(signature = (expression, coordinates=None))]
@@ -986,7 +981,7 @@ fn read_inpcrd_py<'py>(
         .box_dimensions
         .map(|b| box_lengths_angstrom_to_nm(&b).to_vec());
 
-    Ok((coord_array.to_pyarray_bound(py), box_dims))
+    Ok((coord_array.to_pyarray(py), box_dims))
 }
 
 // ============================================================================
@@ -1047,7 +1042,7 @@ impl PyDcdReader {
 
                 let box_list = box_info.map(|b| unit_cell_angstrom_to_nm(&b).to_vec());
 
-                Ok(Some((coord_array.to_pyarray_bound(py), box_list)))
+                Ok(Some((coord_array.to_pyarray(py), box_list)))
             }
             Ok(None) => Ok(None),
             Err(e) => Err(PyIOError::new_err(e)),
@@ -1098,12 +1093,12 @@ impl PyDcdReader {
         }
 
         let box_result = if has_box {
-            Some(box_array.to_pyarray_bound(py))
+            Some(box_array.to_pyarray(py))
         } else {
             None
         };
 
-        Ok((traj_array.to_pyarray_bound(py), box_result))
+        Ok((traj_array.to_pyarray(py), box_result))
     }
 }
 
@@ -1112,7 +1107,7 @@ impl PyDcdReader {
 fn read_dcd_header_py<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyDict>> {
     let header = read_dcd_header(path).map_err(PyIOError::new_err)?;
 
-    let dict = PyDict::new_bound(py);
+    let dict = PyDict::new(py);
     dict.set_item("n_frames", header.n_frames)?;
     dict.set_item("n_atoms", header.n_atoms)?;
     dict.set_item("start_timestep", header.start_timestep)?;
@@ -1122,7 +1117,7 @@ fn read_dcd_header_py<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, P
     dict.set_item("is_charmm", header.is_charmm)?;
     dict.set_item("is_64bit", header.is_64bit)?;
     dict.set_item("is_big_endian", header.is_big_endian)?;
-    dict.set_item("titles", PyList::new_bound(py, &header.titles))?;
+    dict.set_item("titles", PyList::new(py, &header.titles)?)?;
     dict.set_item("first_frame_offset", header.first_frame_offset)?;
     dict.set_item("frame_size", header.frame_size)?;
 
@@ -1133,7 +1128,7 @@ fn read_dcd_header_py<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, P
 // FINGERPRINT SESSION
 // ============================================================================
 
-#[pyclass(name = "FingerprintMode", eq, eq_int)]
+#[pyclass(name = "FingerprintMode", eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PyFingerprintMode {
     Target = 0,
@@ -1211,17 +1206,17 @@ impl PyFingerprintSession {
         self.return_residue_names = value;
     }
 
-    fn compute_next_frame(&mut self, py: Python<'_>) -> PyResult<Option<PyObject>> {
+    fn compute_next_frame<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         let Some(fp) = self.inner.next_frame().map_err(session_err)? else {
             return Ok(None);
         };
-        let vdw = PyArray1::from_vec_bound(py, fp.vdw);
-        let elec = PyArray1::from_vec_bound(py, fp.elec);
+        let vdw = PyArray1::from_vec(py, fp.vdw);
+        let elec = PyArray1::from_vec(py, fp.elec);
         if self.return_residue_names {
-            let names = PyList::new_bound(py, self.inner.fingerprint_residue_labels());
-            Ok(Some((vdw, elec, names).into_py(py)))
+            let names = PyList::new(py, self.inner.fingerprint_residue_labels())?;
+            Ok(Some((vdw, elec, names).into_pyobject(py)?.into_any()))
         } else {
-            Ok(Some((vdw, elec).into_py(py)))
+            Ok(Some((vdw, elec).into_pyobject(py)?.into_any()))
         }
     }
 
@@ -1229,7 +1224,7 @@ impl PyFingerprintSession {
         slf
     }
 
-    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<PyObject>> {
+    fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         self.compute_next_frame(py)
     }
 
@@ -1260,8 +1255,8 @@ impl PyFingerprintSession {
     }
 
     #[getter]
-    fn residue_labels<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        PyList::new_bound(py, self.inner.fingerprint_residue_labels())
+    fn residue_labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, self.inner.fingerprint_residue_labels())
     }
 
     #[getter]
@@ -1276,26 +1271,26 @@ impl PyFingerprintSession {
 
     /// Get the binder residue indices (0-based).
     #[getter]
-    fn binder_residue_indices<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        PyList::new_bound(py, self.inner.binder_residues())
+    fn binder_residue_indices<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, self.inner.binder_residues())
     }
 
     /// Get the target residue indices (0-based).
     #[getter]
-    fn target_residue_indices<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        PyList::new_bound(py, self.inner.target_residues())
+    fn target_residue_indices<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, self.inner.target_residues())
     }
 
     /// Get the binder residue labels directly (independent of fingerprint_mode).
     #[getter]
-    fn binder_residue_labels<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        PyList::new_bound(py, self.inner.binder_residue_labels())
+    fn binder_residue_labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, self.inner.binder_residue_labels())
     }
 
     /// Get the target residue labels directly (independent of fingerprint_mode).
     #[getter]
-    fn target_residue_labels<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        PyList::new_bound(py, self.inner.target_residue_labels())
+    fn target_residue_labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, self.inner.target_residue_labels())
     }
 }
 
@@ -1303,7 +1298,7 @@ impl PyFingerprintSession {
 // MM-PBSA: Configuration types
 // ============================================================================
 
-#[pyclass(name = "GbModel", eq, eq_int)]
+#[pyclass(name = "GbModel", eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PyGbModel {
     Hct = 0,
@@ -1585,7 +1580,7 @@ impl PyGbEnergy {
     }
 
     fn born_radii<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec_bound(py, self.inner.born_radii.clone())
+        PyArray1::from_vec(py, self.inner.born_radii.clone())
     }
 }
 
@@ -1606,7 +1601,7 @@ impl PySaEnergy {
     }
 
     fn per_atom_sasa<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec_bound(py, self.inner.per_atom_sasa.clone())
+        PyArray1::from_vec(py, self.inner.per_atom_sasa.clone())
     }
 }
 
@@ -1772,7 +1767,7 @@ impl PyBindingResult {
             arr[[i, 1]] = y;
             arr[[i, 2]] = z;
         }
-        arr.to_pyarray_bound(py)
+        arr.to_pyarray(py)
     }
 }
 
@@ -1889,7 +1884,7 @@ impl PyMdcrdReader {
                     arr[[i, 1]] = y;
                     arr[[i, 2]] = z;
                 }
-                Ok(Some(arr.to_pyarray_bound(py)))
+                Ok(Some(arr.to_pyarray(py)))
             }
             Ok(None) => Ok(None),
             Err(e) => Err(PyIOError::new_err(e)),
@@ -2140,7 +2135,7 @@ fn chain_pair_to_dict<'py>(
     py: Python<'py>,
     pair: &rst_ipsae::ChainPairScore,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new_bound(py);
+    let d = PyDict::new(py);
     d.set_item("chain1", &pair.chain1)?;
     d.set_item("chain2", &pair.chain2)?;
     d.set_item("pDockQ", pair.pdockq)?;
@@ -2166,9 +2161,9 @@ fn ipsae_result_to_dict<'py>(
         .map(|p| chain_pair_to_dict(py, p))
         .collect::<PyResult<_>>()?;
 
-    let out = PyDict::new_bound(py);
-    out.set_item("directed_pairs", PyList::new_bound(py, &directed))?;
-    out.set_item("max_pairs", PyList::new_bound(py, &max))?;
+    let out = PyDict::new(py);
+    out.set_item("directed_pairs", PyList::new(py, &directed)?)?;
+    out.set_item("max_pairs", PyList::new(py, &max)?)?;
     Ok(out)
 }
 
@@ -3058,7 +3053,7 @@ fn compute_am1_charges_py<'py>(
 
     let charges = rst_am1::compute_am1_charges(&an, &c, charge).map_err(PyValueError::new_err)?;
 
-    Ok(charges.to_pyarray_bound(py))
+    Ok(charges.to_pyarray(py))
 }
 
 /// Write a mol2 file from a Mol2Molecule struct.
