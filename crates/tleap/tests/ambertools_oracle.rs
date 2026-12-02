@@ -157,7 +157,7 @@ fn assert_system_matches_reference(name: &str, builder: &SystemBuilder, system: 
 
 /// Parameterize the fixture's `pdb` with ff19SB (+ OPC when `water`) and compare
 /// sander's energies with the fixture's.
-fn assert_matches_reference(name: &str, pdb: &str, water: bool) {
+fn assert_ff19sb_pdb_matches_reference(name: &str, pdb: &str, water: bool) {
     let fx = fixture(name);
     let mut builder = SystemBuilder::new();
     builder.load_protein_ff19sb().unwrap();
@@ -170,12 +170,12 @@ fn assert_matches_reference(name: &str, pdb: &str, water: bool) {
 
 #[test]
 fn ff19sb_peptide_energies_match_sander() {
-    assert_matches_reference("ff19sb_peptide", "peptide.pdb", false);
+    assert_ff19sb_pdb_matches_reference("ff19sb_peptide", "peptide.pdb", false);
 }
 
 #[test]
 fn solvated_peptide_energies_match_sander() {
-    assert_matches_reference("solvated_peptide", "solvated.pdb", true);
+    assert_ff19sb_pdb_matches_reference("solvated_peptide", "solvated.pdb", true);
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! charges, writing the result as a TRIPOS mol2 file.
 //!
 //! ```text
-//! cargo run -p rst-tleap --example parameterize_ligand -- <in.sdf> <out.mol2> [net_charge]
+//! cargo run -p rst-antechamber --example parameterize_ligand -- <in.sdf> <out.mol2> [net_charge]
 //! ```
 
 use std::path::PathBuf;

@@ -9,7 +9,7 @@
 # parameterization and the prmtop writer are compared (ADR 0003, issue #21).
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo run -q -p rst-tleap --example parameterize_ligand -- aspirin.sdf aspirin.mol2
+cargo run -q -p rst-antechamber --example parameterize_ligand -- aspirin.sdf aspirin.mol2
 cat > leap.in <<'LEAP'
 source leaprc.gaff2
 m = loadmol2 aspirin.mol2
