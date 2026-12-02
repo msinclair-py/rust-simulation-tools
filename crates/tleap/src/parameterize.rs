@@ -369,28 +369,40 @@ fn enumerate_dihedrals(n_atoms: usize, adj: &[Vec<usize>]) -> Vec<(usize, usize,
 // Step 4: Enumerate improper dihedrals
 // ===========================================================================
 
-/// Enumerate candidate improper dihedrals.
+/// Order the three outer atoms of an improper the way tleap does.
 ///
-/// Order the three outer atoms of an improper the way tleap does: atoms whose
-/// type is named in the matched parameter take that position (lowest atom
-/// index first when a type repeats), and wildcard positions are filled with
-/// the remaining atoms in index order.
+/// In LEaP (`zbUnitIOIndexTorsionParameters` in `unitio.c`), the first time a
+/// parameter is matched in a unit its outer atoms are ordered according to the
+/// parameter file's written order (`type1`, `type2`, `type4`). LEaP then caches
+/// the entry in the unit's local parameter set via `iParmSetAddImproperTerm`
+/// using the already-sorted types, which resets `sOrder` to `"0123"`. Every
+/// subsequent improper matching the same parameter therefore uses LEaP's
+/// canonical sorted order (wildcards `"X"` first, then alphabetical by type).
+/// Ties (repeated types or wildcards) are broken by ascending atom index.
 fn order_improper_atoms(
     system: &System,
     neighbors: &[usize],
     param: &rst_core::forcefield::ImproperParam,
+    first_use: bool,
 ) -> [usize; 3] {
     let mut remaining: Vec<usize> = neighbors.to_vec();
     remaining.sort_unstable();
-    let pattern = [&param.type1, &param.type2, &param.type4];
+    let mut pattern = [
+        param.type1.as_str(),
+        param.type2.as_str(),
+        param.type4.as_str(),
+    ];
+    if !first_use {
+        pattern.sort_unstable_by_key(|&ty| (ty != "X", ty));
+    }
     let mut slots: [Option<usize>; 3] = [None; 3];
     for (slot, ty) in slots.iter_mut().zip(pattern) {
-        if ty.as_str() == "X" {
+        if ty == "X" {
             continue;
         }
         if let Some(pos) = remaining
             .iter()
-            .position(|&a| system.atoms[a].atom_type == *ty)
+            .position(|&a| system.atoms[a].atom_type == ty)
         {
             *slot = Some(remaining.remove(pos));
         }
@@ -409,6 +421,7 @@ fn enumerate_impropers(
     ff_params: &ParameterSet,
 ) -> Vec<(usize, usize, usize, usize)> {
     let mut impropers = Vec::new();
+    let mut seen_params: HashSet<(&str, &str, &str, &str)> = HashSet::new();
 
     for (center, neighbors) in adj.iter().enumerate() {
         if neighbors.len() != 3 {
@@ -426,7 +439,13 @@ fn enumerate_impropers(
         if let Some(param) =
             ff_params.improper(t(n0), t(n1), &system.atoms[center].atom_type, t(n2))
         {
-            let [p1, p2, p4] = order_improper_atoms(system, neighbors, param);
+            let first_use = seen_params.insert((
+                param.type1.as_str(),
+                param.type2.as_str(),
+                param.type3.as_str(),
+                param.type4.as_str(),
+            ));
+            let [p1, p2, p4] = order_improper_atoms(system, neighbors, param, first_use);
             impropers.push((p1, p2, center, p4));
         }
     }
@@ -897,5 +916,226 @@ fn canonical_angle_key(t1: &str, t2: &str, t3: &str) -> String {
         format!("{}-{}-{}", t1, t2, t3)
     } else {
         format!("{}-{}-{}", t3, t2, t1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system;
+    use rst_core::forcefield::frcmod::parse_frcmod;
+
+    fn make_atom(name: &str, atom_type: &str, element: &str) -> system::Atom {
+        let atomic_number = match element {
+            "H" => 1,
+            "C" => 6,
+            "N" => 7,
+            "O" => 8,
+            _ => 6,
+        };
+        system::Atom {
+            name: name.into(),
+            atom_type: atom_type.into(),
+            element: element.into(),
+            charge: 0.0,
+            mass: 12.0,
+            atomic_number,
+            position: [0.0, 0.0, 0.0],
+            residue_idx: 0,
+            born_radius: 1.5,
+            screen: 0.8,
+        }
+    }
+
+    fn improper_atom_names(top: &Topology) -> Vec<[String; 4]> {
+        let names = top.atom_names();
+        top.dihedrals()
+            .iter()
+            .filter(|d| d.improper)
+            .map(|d| {
+                [
+                    names[d.i].clone(),
+                    names[d.j].clone(),
+                    names[d.k].clone(),
+                    names[d.l].clone(),
+                ]
+            })
+            .collect()
+    }
+
+    /// Build a minimal two-center peptide-like system and parameter set to test
+    /// first-vs-subsequent ordering for a single N-centered improper parameter.
+    fn two_n_centers(ca_type: &str, improper_line: &str) -> (System, ParameterSet) {
+        let frcmod = format!(
+            "\
+test params
+MASS
+N   14.01
+C   12.01
+{ca_type:<3} 12.01
+H   1.008
+
+BOND
+N -C   490.0  1.335
+N -{ca_type:<2}  337.0  1.449
+N -H   434.0  1.010
+
+ANGLE
+C -N -{ca_type:<2}  50.0  121.9
+C -N -H   50.0  120.0
+{ca_type:<2}-N -H   50.0  118.0
+
+DIHE
+
+IMPROPER
+{improper_line}
+
+NONBON
+N   1.8240  0.1700
+C   1.9080  0.0860
+{ca_type:<3} 1.9080  0.1094
+H   0.6000  0.0157
+"
+        );
+        let params = parse_frcmod(&frcmod).expect("parse frcmod");
+
+        let mut sys = System::new();
+        for (seq, suffix) in [(1, "1"), (2, "2")] {
+            sys.add_residue(
+                "PEP",
+                'A',
+                seq,
+                vec![
+                    make_atom(&format!("N{suffix}"), "N", "N"),
+                    make_atom(&format!("H{suffix}"), "H", "H"),
+                    make_atom(&format!("CA{suffix}"), ca_type, "C"),
+                    make_atom(&format!("C{suffix}"), "C", "C"),
+                ],
+                vec![(0, 1), (0, 2), (0, 3)],
+            );
+        }
+        (sys, params)
+    }
+
+    #[test]
+    fn first_improper_uses_written_order_and_subsequent_uses_canonical_order() {
+        let (sys, params) =
+            two_n_centers("XC", "C -XC-N -H          1.1          180.          2.");
+        let top = build_topology(&sys, &params, "test").expect("build topology");
+        assert_eq!(
+            improper_atom_names(&top),
+            vec![
+                // First occurrence: written order C - XC - N - H
+                ["C1", "CA1", "N1", "H1"].map(str::to_string),
+                // Second occurrence: canonical alphabetical order C - H - N - XC
+                ["C2", "H2", "N2", "CA2"].map(str::to_string),
+            ]
+        );
+    }
+
+    #[test]
+    fn subsequent_wildcard_improper_sorts_wildcards_before_named_types() {
+        let (sys, params) =
+            two_n_centers("CT", "H -X -N -C          1.1          180.          2.");
+        let top = build_topology(&sys, &params, "test").expect("build topology");
+        assert_eq!(
+            improper_atom_names(&top),
+            vec![
+                // First occurrence: written order H - X - N - C
+                ["H1", "CA1", "N1", "C1"].map(str::to_string),
+                // Second occurrence: canonical order puts X before C and H -> X - C - N - H
+                ["CA2", "C2", "N2", "H2"].map(str::to_string),
+            ]
+        );
+    }
+
+    #[test]
+    fn canonical_parameter_order_is_stable_and_ties_break_by_atom_index() {
+        let frcmod = "\
+test params
+MASS
+C   12.01
+O   16.00
+N   14.01
+CT  12.01
+CA  12.01
+HA  1.008
+
+BOND
+C -O   570.0  1.229
+C -N   490.0  1.335
+C -CT  317.0  1.522
+CA-CA  469.0  1.400
+CA-HA  367.0  1.080
+
+ANGLE
+O -C -N   80.0  122.9
+O -C -CT  80.0  120.4
+N -C -CT  70.0  116.6
+CA-CA-CA  63.0  120.0
+CA-CA-HA  50.0  120.0
+
+DIHE
+
+IMPROPER
+X -X -C -O          10.5         180.          2.
+CA-CA-CA-HA          1.1         180.          2.
+
+NONBON
+C   1.9080  0.0860
+O   1.6612  0.2100
+N   1.8240  0.1700
+CT  1.9080  0.1094
+CA  1.9080  0.0860
+HA  1.4590  0.0150
+";
+        let params = parse_frcmod(frcmod).expect("parse frcmod");
+
+        let mut sys = System::new();
+        for (seq, suffix) in [(1, "1"), (2, "2")] {
+            // Wildcard tie-break: N has lower atom index than CT in res 1,
+            // CT has lower atom index than N in res 2.
+            let atoms = if seq == 1 {
+                vec![
+                    make_atom("C1", "C", "C"),
+                    make_atom("N1", "N", "N"),
+                    make_atom("CT1", "CT", "C"),
+                    make_atom("O1", "O", "O"),
+                ]
+            } else {
+                vec![
+                    make_atom("C2", "C", "C"),
+                    make_atom("CT2", "CT", "C"),
+                    make_atom("N2", "N", "N"),
+                    make_atom("O2", "O", "O"),
+                ]
+            };
+            sys.add_residue("CAR", 'A', seq, atoms, vec![(0, 1), (0, 2), (0, 3)]);
+
+            // Repeated named type CA: lower atom index goes first.
+            sys.add_residue(
+                "ARO",
+                'A',
+                seq + 2,
+                vec![
+                    make_atom(&format!("CG{suffix}"), "CA", "C"),
+                    make_atom(&format!("CE{suffix}"), "CA", "C"),
+                    make_atom(&format!("CD{suffix}"), "CA", "C"),
+                    make_atom(&format!("HD{suffix}"), "HA", "H"),
+                ],
+                vec![(2, 0), (2, 1), (2, 3)],
+            );
+        }
+
+        let top = build_topology(&sys, &params, "test").expect("build topology");
+        assert_eq!(
+            improper_atom_names(&top),
+            vec![
+                ["N1", "CT1", "C1", "O1"].map(str::to_string),
+                ["CG1", "CE1", "CD1", "HD1"].map(str::to_string),
+                ["CT2", "N2", "C2", "O2"].map(str::to_string),
+                ["CG2", "CE2", "CD2", "HD2"].map(str::to_string),
+            ]
+        );
     }
 }

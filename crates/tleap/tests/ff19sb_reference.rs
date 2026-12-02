@@ -141,7 +141,6 @@ fn impropers_match_tleap() {
 }
 
 #[test]
-#[ignore = "tleap's improper atom order is not fully reproduced yet; see #13"]
 fn impropers_match_tleap_atom_order() {
     let reference = parse_prmtop(data_dir().join("reference.prmtop")).unwrap();
     let ours = build_ours();
