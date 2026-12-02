@@ -497,3 +497,195 @@ fn test_h2_charges_zero() {
         result.charges[1]
     );
 }
+
+struct SqmCase<'a> {
+    name: &'a str,
+    atomic_numbers: &'a [u8],
+    coords: &'a [[f64; 3]],
+    net_charge: i32,
+    elements: &'a [&'a str],
+    ref_charges: &'a [f64],
+    ref_energy_ev: f64,
+    charge_tol: f64,
+    energy_tol: f64,
+}
+
+/// Run AM1 on a molecule and verify convergence, net charge, Mulliken charges,
+/// and total SCF energy against SQM reference values.
+fn assert_matches_sqm(case: &SqmCase<'_>) {
+    let result = compute_am1(case.atomic_numbers, case.coords, case.net_charge, None).unwrap();
+
+    println!("\n=== {} ===", case.name);
+    println!(
+        "Converged: {}, iterations: {}, rms: {:.3e}",
+        result.converged, result.n_iterations, result.rms_density_change
+    );
+    println!(
+        "Total energy: {:.4} eV (SQM: {:.4} eV)",
+        result.total_energy, case.ref_energy_ev
+    );
+    print_comparison(case.elements, &result.charges, case.ref_charges);
+
+    assert!(result.converged, "SCF should converge for {}", case.name);
+    let total: f64 = result.charges.iter().sum();
+    assert!(
+        (total - case.net_charge as f64).abs() < 1e-6,
+        "{}: total charge should be {}, got {total}",
+        case.name,
+        case.net_charge
+    );
+    let max_diff = result
+        .charges
+        .iter()
+        .zip(case.ref_charges.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_diff < case.charge_tol,
+        "{}: max charge diff from SQM is {max_diff:.4} e (expected < {} e)",
+        case.name,
+        case.charge_tol
+    );
+    let energy_diff = (result.total_energy - case.ref_energy_ev).abs();
+    assert!(
+        energy_diff < case.energy_tol,
+        "{}: total energy differs from SQM by {energy_diff:.3} eV (expected < {} eV)",
+        case.name,
+        case.energy_tol
+    );
+}
+
+// ============================================================================
+// Aspirin: SQM single-point on the GAFF2 oracle fixture geometry
+// SQM reference: Heat of formation = -135.001 kcal/mol
+//                Total SCF energy  = -2543.864 eV
+// ============================================================================
+
+#[test]
+fn test_aspirin_sqm_comparison() {
+    let atomic_numbers = [
+        6, 6, 8, 8, 6, 6, 6, 6, 6, 6, 6, 8, 8, 1, 1, 1, 1, 1, 1, 1, 1,
+    ];
+    let coords = [
+        [-2.5958, -2.2698, 0.0673],
+        [-1.7186, -1.1370, -0.3748],
+        [-1.5691, -0.7911, -1.5397],
+        [-1.1425, -0.5502, 0.7465],
+        [-0.2350, 0.4609, 0.4171],
+        [-0.6983, 1.7774, 0.5106],
+        [0.1639, 2.8338, 0.2237],
+        [1.4844, 2.5753, -0.1425],
+        [1.9496, 1.2582, -0.2166],
+        [1.0949, 0.1823, 0.0702],
+        [1.5904, -1.2185, 0.0217],
+        [0.9773, -2.2257, 0.3238],
+        [2.8644, -1.3009, -0.4086],
+        [-3.0061, -2.7739, -0.8124],
+        [-3.4222, -1.8846, 0.6694],
+        [-2.0084, -2.9943, 0.6371],
+        [-1.7270, 1.9777, 0.7969],
+        [-0.1934, 3.8591, 0.2834],
+        [2.1563, 3.4001, -0.3691],
+        [2.9860, 1.0845, -0.4973],
+        [3.0490, -2.2635, -0.4066],
+    ];
+    let ref_charges = [
+        -0.225, 0.320, -0.319, -0.203, 0.099, -0.143, -0.087, -0.148, -0.060, -0.121, 0.357,
+        -0.352, -0.292, 0.109, 0.109, 0.125, 0.151, 0.140, 0.141, 0.156, 0.243,
+    ];
+    let elements = [
+        "C1", "C2", "O3", "O4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "O12", "O13", "H14",
+        "H15", "H16", "H17", "H18", "H19", "H20", "H21",
+    ];
+
+    assert_matches_sqm(&SqmCase {
+        name: "Aspirin",
+        atomic_numbers: &atomic_numbers,
+        coords: &coords,
+        net_charge: 0,
+        elements: &elements,
+        ref_charges: &ref_charges,
+        ref_energy_ev: -2543.8640,
+        charge_tol: 0.02,
+        energy_tol: 1.0,
+    });
+}
+
+// ============================================================================
+// Acetate anion (CH3COO-, charge = -1)
+// SQM reference: Heat of formation = -113.248 kcal/mol
+//                Total SCF energy  = -939.695 eV
+// ============================================================================
+
+#[test]
+fn test_acetate_anion_sqm_comparison() {
+    let atomic_numbers = [6, 6, 8, 8, 1, 1, 1];
+    let coords = [
+        [-0.6270, -0.0336, -0.1277],
+        [0.8595, 0.0517, 0.1719],
+        [1.3247, -0.9235, 0.8259],
+        [1.4400, 1.0823, -0.2686],
+        [-0.8356, -0.9329, -0.7149],
+        [-0.9701, 0.8371, -0.6948],
+        [-1.1916, -0.0811, 0.8082],
+    ];
+    let ref_charges = [-0.283, 0.339, -0.595, -0.592, 0.044, 0.043, 0.044];
+    let elements = ["C", "C", "O", "O", "H", "H", "H"];
+
+    assert_matches_sqm(&SqmCase {
+        name: "Acetate anion",
+        atomic_numbers: &atomic_numbers,
+        coords: &coords,
+        net_charge: -1,
+        elements: &elements,
+        ref_charges: &ref_charges,
+        ref_energy_ev: -939.6947,
+        charge_tol: 0.01,
+        energy_tol: 0.1,
+    });
+}
+
+// ============================================================================
+// Methylammonium cation (CH3NH3+, charge = +1)
+// SQM reference: Heat of formation = 150.358 kcal/mol
+//                Total SCF energy  = -410.948 eV
+// ============================================================================
+
+#[test]
+fn test_methylammonium_cation_sqm_comparison() {
+    let atomic_numbers = [6, 7, 1, 1, 1, 1, 1, 1];
+    let coords = [
+        [-0.7531, 0.0054, -0.0087],
+        [0.7225, -0.0052, 0.0083],
+        [-1.0998, -0.1142, 1.0195],
+        [-1.0754, 0.9626, -0.4228],
+        [-1.0857, -0.8250, -0.6343],
+        [1.0960, 0.7597, 0.5857],
+        [1.1090, 0.1046, -0.9384],
+        [1.0865, -0.8878, 0.3908],
+    ];
+    let ref_charges = [-0.169, -0.068, 0.152, 0.152, 0.152, 0.261, 0.261, 0.261];
+    let elements = ["C", "N", "H", "H", "H", "H", "H", "H"];
+
+    assert_matches_sqm(&SqmCase {
+        name: "Methylammonium cation",
+        atomic_numbers: &atomic_numbers,
+        coords: &coords,
+        net_charge: 1,
+        elements: &elements,
+        ref_charges: &ref_charges,
+        ref_energy_ev: -410.9483,
+        charge_tol: 0.01,
+        energy_tol: 0.1,
+    });
+}
+
+#[test]
+fn test_overcharged_anion_is_rejected() {
+    // H2 has 2 basis functions (max 4 electrons); charge -4 asks for 6 electrons (3 pairs).
+    let err = compute_am1(&[1, 1], &[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], -4, None).unwrap_err();
+    assert!(
+        err.contains("basis") || err.contains("orbitals") || err.contains("electrons"),
+        "unexpected error: {err}"
+    );
+}

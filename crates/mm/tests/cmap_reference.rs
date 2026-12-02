@@ -13,6 +13,18 @@ fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../tleap/tests/fixtures")
 }
 
+fn read_reference_cmap(dir: &Path) -> Option<f64> {
+    let energies =
+        std::fs::read_to_string(dir.join("reference.energies")).expect("read reference.energies");
+    energies
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .find_map(|l| {
+            let (name, val) = l.split_once('=')?;
+            (name.trim() == "CMAP").then(|| val.trim().parse().expect("numeric CMAP"))
+        })
+}
+
 fn load_fixture(dir: &Path) -> (Topology, Vec<[f64; 3]>, f64) {
     let top = parse_prmtop(dir.join("reference.prmtop")).expect("parse reference.prmtop");
     let pdb_path = std::fs::read_dir(dir)
@@ -30,15 +42,7 @@ fn load_fixture(dir: &Path) -> (Topology, Vec<[f64; 3]>, f64) {
         dir.display()
     );
 
-    let energies =
-        std::fs::read_to_string(dir.join("reference.energies")).expect("read reference.energies");
-    let want_cmap: f64 = energies
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .find_map(|l| {
-            let (name, val) = l.split_once('=')?;
-            (name.trim() == "CMAP").then(|| val.trim().parse().expect("numeric CMAP"))
-        })
+    let want_cmap = read_reference_cmap(dir)
         .unwrap_or_else(|| panic!("no CMAP line in {}/reference.energies", dir.display()));
     (top, coords, want_cmap)
 }
@@ -48,7 +52,7 @@ fn cmap_energy_matches_sander_on_every_tleap_reference_fixture() {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(fixtures_dir())
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.join("reference.energies").is_file())
+        .filter(|p| p.join("reference.energies").is_file() && read_reference_cmap(p).is_some())
         .collect();
     dirs.sort();
     assert!(

@@ -130,3 +130,21 @@ fn each_charge_method_gives_its_own_charges() {
         "{am1bcc:?} vs {gasteiger:?}"
     );
 }
+
+#[test]
+fn parameterize_file_to_mol2_writes_readable_mol2() {
+    let input = repo_file("tests/antechamber_validation/methanol.sdf");
+    let output =
+        std::env::temp_dir().join(format!("rst_antechamber_out_{}.mol2", std::process::id()));
+
+    let mol2 =
+        rst_antechamber::parameterize_file_to_mol2(&input, &output, &AntechamberConfig::default())
+            .unwrap();
+    let parsed = rst_core::mol2::parse_mol2_file(&output).unwrap();
+    let _ = std::fs::remove_file(&output);
+
+    assert_eq!(parsed.atoms.len(), mol2.atoms.len());
+    assert_eq!(parsed.bonds.len(), mol2.bonds.len());
+    let parsed_types: Vec<&str> = parsed.atoms.iter().map(|a| a.atom_type.as_str()).collect();
+    assert_eq!(parsed_types, ["c3", "oh", "h1", "h1", "h1", "ho"]);
+}
