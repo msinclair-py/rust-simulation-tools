@@ -1,6 +1,5 @@
-//! Units contract for coordinate readers (ADR-0002): every Rust coordinate
-//! reader returns positions and box lengths in Å. Conversion to nm happens
-//! only at the Python edge and in fingerprint.
+//! Units contract for coordinate readers (ADR-0002): every coordinate
+//! reader returns positions and box lengths in Å.
 
 use std::path::{Path, PathBuf};
 

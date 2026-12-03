@@ -5,11 +5,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::{compute_fingerprints_from_residues, lj_params_nm_kj, PartnerData, ResidueData};
+use super::{compute_fingerprints_from_residues, PartnerData, ResidueData};
 use crate::amber::prmtop::parse_prmtop;
 use crate::topology::{AtomSelection, Topology};
 use crate::trajectory::dcd::DcdReader;
-use crate::units::{scale_coords, ANGSTROM_TO_NM};
 
 /// Which selection is fingerprinted; the other one is the interaction partner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -19,7 +18,7 @@ pub enum FingerprintMode {
     Binder,
 }
 
-/// Per-residue interaction energies (kJ/mol) of the fingerprinted selection.
+/// Per-residue interaction energies (kcal/mol) of the fingerprinted selection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameFingerprint {
     pub vdw: Vec<f64>,
@@ -46,11 +45,10 @@ impl std::fmt::Display for SessionError {
 impl std::error::Error for SessionError {}
 
 /// Fingerprints frames of a trajectory for a target/binder pair of residue
-/// selections. Positions go in as Å; fingerprints follow OpenMM conventions
-/// (nm, kJ/mol) internally.
+/// selections (positions and σ in Å, interaction energies and ε in kcal/mol).
 pub struct Session {
     topology: Topology,
-    /// Per-atom LJ σ (nm) and ε (kJ/mol).
+    /// Per-atom LJ σ (Å) and ε (kcal/mol).
     sigmas: Vec<f64>,
     epsilons: Vec<f64>,
     trajectory: Option<DcdReader>,
@@ -64,7 +62,8 @@ pub struct Session {
 impl Session {
     /// A session over `topology`, optionally stepping through `trajectory`.
     pub fn new(topology: Topology, trajectory: Option<DcdReader>) -> Self {
-        let (sigmas, epsilons) = lj_params_nm_kj(&topology);
+        let sigmas = topology.sigmas();
+        let epsilons = topology.epsilons();
         Self {
             topology,
             sigmas,
@@ -198,27 +197,23 @@ impl Session {
     }
 
     /// Fingerprint one set of positions (Å) under the current mode.
-    pub fn compute_frame(
-        &self,
-        positions_angstrom: &[[f64; 3]],
-    ) -> Result<FrameFingerprint, SessionError> {
-        if positions_angstrom.len() != self.topology.n_atoms() {
+    pub fn compute_frame(&self, positions: &[[f64; 3]]) -> Result<FrameFingerprint, SessionError> {
+        if positions.len() != self.topology.n_atoms() {
             return Err(SessionError::Invalid(format!(
                 "Frame has {} atoms but topology has {}",
-                positions_angstrom.len(),
+                positions.len(),
                 self.topology.n_atoms()
             )));
         }
         let (fingerprinted, partner) = self.sides()?;
 
-        let positions = scale_coords(positions_angstrom, ANGSTROM_TO_NM);
         let charges = self.topology.charges();
         let residues: Vec<ResidueData> = fingerprinted
             .residue_offsets
             .windows(2)
             .map(|w| {
                 ResidueData::from_global_indices(
-                    &positions,
+                    positions,
                     charges,
                     &self.sigmas,
                     &self.epsilons,
@@ -227,7 +222,7 @@ impl Session {
             })
             .collect();
         let partner = PartnerData::new(
-            &positions,
+            positions,
             charges,
             &self.sigmas,
             &self.epsilons,

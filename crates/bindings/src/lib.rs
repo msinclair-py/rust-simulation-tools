@@ -17,14 +17,13 @@ use pyo3::types::{PyDict, PyList};
 use rst_core::amber::inpcrd::parse_inpcrd;
 use rst_core::amber::prmtop::parse_prmtop;
 use rst_core::fingerprint::{
-    compute_fingerprints_from_residues, lj_params_nm_kj, FingerprintMode, PartnerData, ResidueData,
+    compute_fingerprints_from_residues, FingerprintMode, PartnerData, ResidueData,
     Session as FingerprintSession, SessionError,
 };
 use rst_core::kabsch::kabsch_align;
 use rst_core::selection::Selection;
 use rst_core::topology::Topology;
 use rst_core::trajectory::dcd::{read_dcd_header, DcdReader};
-use rst_core::units::{scale_coords, ANGSTROM_TO_NM, NM_TO_ANGSTROM};
 
 use rst_ipsae::{ChainType, ScoringParams};
 
@@ -82,38 +81,12 @@ pub(crate) fn array2_to_coords(arr: &ndarray::ArrayView2<f64>) -> Vec<[f64; 3]> 
         .collect()
 }
 
-// Unit edge (ADR-0002): Rust readers and physics work in Å; the Python API
-// takes and returns nm. Every length crossing goes through these helpers.
-
-/// Python-side nm → Rust-side Å.
-fn coords_nm_to_angstrom(coords: &[[f64; 3]]) -> Vec<[f64; 3]> {
-    scale_coords(coords, NM_TO_ANGSTROM)
-}
-
-/// Rust-side Å → Python-side nm.
-pub(crate) fn coords_angstrom_to_nm(coords: &[[f64; 3]]) -> Vec<[f64; 3]> {
-    scale_coords(coords, ANGSTROM_TO_NM)
-}
-
-/// Box lengths `[a, b, c]`: Å → nm.
-pub(crate) fn box_lengths_angstrom_to_nm(b: &[f64; 3]) -> [f64; 3] {
-    [
-        b[0] * ANGSTROM_TO_NM,
-        b[1] * ANGSTROM_TO_NM,
-        b[2] * ANGSTROM_TO_NM,
-    ]
-}
-
-/// Unit-cell `[a, b, c, alpha, beta, gamma]`: lengths Å → nm, angles unchanged.
-fn unit_cell_angstrom_to_nm(cell: &[f64; 6]) -> [f64; 6] {
-    let [a, b, c] = box_lengths_angstrom_to_nm(&[cell[0], cell[1], cell[2]]);
-    [a, b, c, cell[3], cell[4], cell[5]]
-}
-
 // ============================================================================
 // KABSCH ALIGNMENT
 // ============================================================================
 
+/// Align `trajectory` `(n_frames, n_atoms, 3)` onto `reference` `(n_atoms, 3)` (both in Å)
+/// by minimizing RMSD over `align_indices`, returning aligned coordinates in Å.
 #[pyfunction]
 #[pyo3(name = "kabsch_align", signature = (trajectory, reference, align_indices))]
 fn kabsch_align_py<'py>(
@@ -143,6 +116,10 @@ fn kabsch_align_py<'py>(
 // FINGERPRINTS
 // ============================================================================
 
+/// Compute per-residue `(vdw, elec)` interaction fingerprints in kcal/mol.
+///
+/// `positions` `(n_atoms, 3)` and `sigmas` `(n_atoms,)` are in Å; `epsilons` `(n_atoms,)`
+/// is in kcal/mol; `charges` `(n_atoms,)` is in elementary charge units (`e`).
 #[pyfunction]
 #[pyo3(name = "compute_fingerprints")]
 fn compute_fingerprints_py<'py>(
@@ -263,26 +240,26 @@ impl PySelection {
         PyArray1::from_vec(py, i64_indices)
     }
 
-    /// Atomic masses for each selected atom.
+    /// Atomic masses in amu for each selected atom.
     #[getter]
     fn masses<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.inner.masses.clone())
     }
 
-    /// Partial charges for each selected atom.
+    /// Partial charges in elementary charge units (`e`) for each selected atom.
     #[getter]
     fn charges<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.inner.charges.clone())
     }
 
-    /// Born radii for each selected atom.
+    /// Born radii in Å for each selected atom.
     #[getter]
     fn radii<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.inner.radii.clone())
     }
 
-    /// Positions (coordinates) for each selected atom as (n_atoms, 3) array.
-    /// Returns None if coordinates were not provided during selection.
+    /// Positions (coordinates) in Å for each selected atom as an `(n_atoms, 3)` array.
+    /// Returns `None` if coordinates were not provided during selection.
     #[getter]
     fn positions<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray2<f64>>> {
         self.inner.positions().map(|pos| {
@@ -334,12 +311,12 @@ impl PySelection {
         self.inner.n_residues
     }
 
-    /// Calculate the total mass of all atoms in the selection.
+    /// Calculate the total mass (amu) of all atoms in the selection.
     fn total_mass(&self) -> f64 {
         self.inner.total_mass()
     }
 
-    /// Calculate the total charge of all atoms in the selection.
+    /// Calculate the total charge (elementary charge units, `e`) of all atoms in the selection.
     fn total_charge(&self) -> f64 {
         self.inner.total_charge()
     }
@@ -411,18 +388,19 @@ impl PyTopology {
         PyList::new(py, self.inner.residue_labels())
     }
 
+    /// Per-atom partial charges in elementary charge units (`e`).
     fn charges<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.inner.charges().to_vec())
     }
 
-    /// Per-atom LJ σ in nm.
+    /// Per-atom LJ σ in Å.
     fn sigmas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, lj_params_nm_kj(&self.inner).0)
+        PyArray1::from_vec(py, self.inner.sigmas())
     }
 
-    /// Per-atom LJ ε in kJ/mol.
+    /// Per-atom LJ ε in kcal/mol.
     fn epsilons<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, lj_params_nm_kj(&self.inner).1)
+        PyArray1::from_vec(py, self.inner.epsilons())
     }
 
     fn atom_residue_indices<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
@@ -492,6 +470,9 @@ impl PyTopology {
         Ok(PyArray1::from_vec(py, i64_indices))
     }
 
+    /// Select 0-based atom indices matching a VMD-style `expression`.
+    ///
+    /// `coordinates` `(n_atoms, 3)` and `within` distance cutoffs are in Å.
     #[pyo3(signature = (expression, coordinates=None))]
     fn select_atoms(
         &self,
@@ -515,8 +496,8 @@ impl PyTopology {
     /// direct access to atom properties like names, masses, and charges.
     ///
     /// # Arguments
-    /// * `expression` - VMD-style selection expression (e.g., "protein and name CA")
-    /// * `coordinates` - Optional atom coordinates for spatial queries (required for `within`)
+    /// * `expression` - VMD-style selection expression (e.g., `"protein and within 5.0 of resname LIG"`, cutoffs in Å)
+    /// * `coordinates` - Optional `(n_atoms, 3)` atom coordinates in Å (required for `within`)
     ///
     /// # Returns
     /// A `Selection` object containing the selected atoms with their properties
@@ -578,6 +559,7 @@ fn read_prmtop_py(path: &str) -> PyResult<PyTopology> {
 // AMBER INPCRD
 // ============================================================================
 
+/// Read an AMBER inpcrd/rst7 file, returning `(positions, box_dimensions)` in Å.
 #[pyfunction]
 #[pyo3(name = "read_inpcrd")]
 fn read_inpcrd_py<'py>(
@@ -585,19 +567,16 @@ fn read_inpcrd_py<'py>(
     path: &str,
 ) -> PyResult<(Bound<'py, PyArray2<f64>>, Option<Vec<f64>>)> {
     let coords = parse_inpcrd(path).map_err(PyIOError::new_err)?;
-    let positions_nm = coords_angstrom_to_nm(&coords.positions);
 
-    let n_atoms = positions_nm.len();
+    let n_atoms = coords.positions.len();
     let mut coord_array = Array2::<f64>::zeros((n_atoms, 3));
-    for (i, &[x, y, z]) in positions_nm.iter().enumerate() {
+    for (i, &[x, y, z]) in coords.positions.iter().enumerate() {
         coord_array[[i, 0]] = x;
         coord_array[[i, 1]] = y;
         coord_array[[i, 2]] = z;
     }
 
-    let box_dims = coords
-        .box_dimensions
-        .map(|b| box_lengths_angstrom_to_nm(&b).to_vec());
+    let box_dims = coords.box_dimensions.map(|b| b.to_vec());
 
     Ok((coord_array.to_pyarray(py), box_dims))
 }
@@ -606,6 +585,7 @@ fn read_inpcrd_py<'py>(
 // DCD TRAJECTORY
 // ============================================================================
 
+/// Binary DCD trajectory reader returning coordinates in Å and unit cells in `(Å, degrees)`.
 #[pyclass(name = "DcdReader")]
 struct PyDcdReader {
     reader: DcdReader,
@@ -643,13 +623,14 @@ impl PyDcdReader {
         self.reader.seek_frame(frame).map_err(PyIOError::new_err)
     }
 
+    /// Read the next frame as `(positions, unit_cell)`, with positions and cell lengths in Å
+    /// and cell angles `[alpha, beta, gamma]` in degrees.
     fn read_frame<'py>(
         &mut self,
         py: Python<'py>,
     ) -> PyResult<Option<(Bound<'py, PyArray2<f64>>, Option<Vec<f64>>)>> {
         match self.reader.read_frame() {
             Ok(Some((coords, box_info))) => {
-                let coords = coords_angstrom_to_nm(&coords);
                 let n_atoms = coords.len();
                 let mut coord_array = Array2::<f64>::zeros((n_atoms, 3));
                 for (i, &[x, y, z]) in coords.iter().enumerate() {
@@ -658,7 +639,7 @@ impl PyDcdReader {
                     coord_array[[i, 2]] = z;
                 }
 
-                let box_list = box_info.map(|b| unit_cell_angstrom_to_nm(&b).to_vec());
+                let box_list = box_info.map(|b| b.to_vec());
 
                 Ok(Some((coord_array.to_pyarray(py), box_list)))
             }
@@ -667,6 +648,7 @@ impl PyDcdReader {
         }
     }
 
+    /// Seek to `frame_index` and read `(positions, unit_cell)` in Å and degrees.
     fn read_frame_at<'py>(
         &mut self,
         py: Python<'py>,
@@ -676,6 +658,8 @@ impl PyDcdReader {
         self.read_frame(py)
     }
 
+    /// Read all frames as `(trajectory, unit_cells)` with coordinates and box lengths in Å
+    /// and box angles in degrees.
     fn read_all<'py>(
         &mut self,
         py: Python<'py>,
@@ -695,7 +679,6 @@ impl PyDcdReader {
         let mut box_array = Array2::<f64>::zeros((n_frames, 6));
 
         for (frame_idx, coords) in all_positions.iter().enumerate() {
-            let coords = coords_angstrom_to_nm(coords);
             for (atom_idx, &[x, y, z]) in coords.iter().enumerate() {
                 traj_array[[frame_idx, atom_idx, 0]] = x;
                 traj_array[[frame_idx, atom_idx, 1]] = y;
@@ -704,7 +687,7 @@ impl PyDcdReader {
 
             if let Some(box_dims) = &all_boxes[frame_idx] {
                 has_box = true;
-                for (i, &val) in unit_cell_angstrom_to_nm(box_dims).iter().enumerate() {
+                for (i, &val) in box_dims.iter().enumerate() {
                     box_array[[frame_idx, i]] = val;
                 }
             }
@@ -778,6 +761,8 @@ fn session_err(e: SessionError) -> PyErr {
     }
 }
 
+/// Stateful interaction-fingerprint calculator streaming per-residue `(vdw, elec)`
+/// energies in kcal/mol over a DCD trajectory.
 #[pyclass(name = "FingerprintSession")]
 struct PyFingerprintSession {
     inner: FingerprintSession,
@@ -934,6 +919,8 @@ impl PyGbModel {
     }
 }
 
+/// Generalized Born solvation parameters (lengths `offset`, `rgbmax`, `cutoff` in Å;
+/// `salt_concentration` in mol/L; `temperature` in K).
 #[pyclass(name = "GbParams")]
 #[derive(Clone)]
 struct PyGbParams {
@@ -1004,6 +991,8 @@ impl PyGbParams {
     }
 }
 
+/// Poisson-Boltzmann solver parameters (`grid_spacing`, `grid_buffer`, `probe_radius`,
+/// `ion_radius` in Å; `salt_concentration` in mol/L; `temperature` in K).
 #[pyclass(name = "PbParams")]
 #[derive(Clone)]
 struct PyPbParams {
@@ -1090,6 +1079,8 @@ impl PyPbParams {
     }
 }
 
+/// Non-polar surface-area solvation parameters (`surface_tension` in kcal/(mol·Å²),
+/// `offset` in kcal/mol, `probe_radius` in Å).
 #[pyclass(name = "SaParams")]
 #[derive(Clone)]
 struct PySaParams {
@@ -1144,6 +1135,7 @@ impl PySaParams {
 // MM-PBSA: Result types
 // ============================================================================
 
+/// Molecular mechanics energy breakdown in kcal/mol.
 #[pyclass(name = "MmEnergy")]
 struct PyMmEnergy {
     inner: rst_mm::MmEnergy,
@@ -1189,6 +1181,7 @@ impl PyMmEnergy {
     }
 }
 
+/// Generalized Born solvation energy (`total` in kcal/mol; `born_radii()` in Å).
 #[pyclass(name = "GbEnergy")]
 struct PyGbEnergy {
     inner: gb_energy::GbEnergy,
@@ -1206,6 +1199,8 @@ impl PyGbEnergy {
     }
 }
 
+/// Non-polar surface-area solvation result (`total` in kcal/mol; `total_sasa` and
+/// `per_atom_sasa()` in Å²).
 #[pyclass(name = "SaEnergy")]
 struct PySaEnergy {
     inner: sa_energy::SaEnergy,
@@ -1227,6 +1222,7 @@ impl PySaEnergy {
     }
 }
 
+/// Single-frame MM-PBSA/GBSA binding energy terms in kcal/mol.
 #[pyclass(name = "FrameEnergy")]
 struct PyFrameEnergy {
     inner: binding::FrameEnergy,
@@ -1320,6 +1316,7 @@ impl PyFrameEnergy {
     }
 }
 
+/// Trajectory-averaged MM-PBSA/GBSA binding free energy summary (energies in kcal/mol).
 #[pyclass(name = "BindingResult")]
 struct PyBindingResult {
     inner: binding::BindingResult,
@@ -1381,6 +1378,7 @@ impl PyBindingResult {
             .collect()
     }
 
+    /// Stripped complex coordinates `(n_complex_atoms, 3)` of the last analyzed frame in Å.
     fn last_frame_coords<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
         let n = self.inner.last_frame_coords.len();
         let mut arr = Array2::<f64>::zeros((n, 3));
@@ -1393,6 +1391,7 @@ impl PyBindingResult {
     }
 }
 
+/// Per-residue binding energy contribution in kcal/mol.
 #[pyclass(name = "ResidueContribution")]
 struct PyResidueContribution {
     inner: decomposition::ResidueContribution,
@@ -1434,6 +1433,7 @@ impl PyResidueContribution {
     }
 }
 
+/// Per-residue binding energy decomposition (receptor and ligand contributions in kcal/mol).
 #[pyclass(name = "DecompositionResult")]
 struct PyDecompositionResult {
     inner: decomposition::DecompositionResult,
@@ -1459,6 +1459,7 @@ impl PyDecompositionResult {
     }
 }
 
+/// Configurational/interaction entropy estimate (`minus_tds` = `-TΔS` in kcal/mol).
 #[pyclass(name = "EntropyEstimate")]
 struct PyEntropyEstimate {
     inner: entropy::EntropyEstimate,
@@ -1483,6 +1484,7 @@ impl PyEntropyEstimate {
 // MM-PBSA: MdcrdReader
 // ============================================================================
 
+/// AMBER ASCII trajectory (`.mdcrd` / `.crd`) reader returning frame coordinates in Å.
 #[pyclass(name = "MdcrdReader")]
 struct PyMdcrdReader {
     reader: MdcrdReader,
@@ -1496,6 +1498,7 @@ impl PyMdcrdReader {
         Ok(PyMdcrdReader { reader })
     }
 
+    /// Read the next frame as an `(n_atoms, 3)` coordinate array in Å, or `None` at EOF.
     fn read_frame<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
         match self.reader.read_frame() {
             Ok(Some((coords, _box_dims))) => {
@@ -1531,18 +1534,19 @@ impl PyMdcrdReader {
 // MM-PBSA: Functions
 // ============================================================================
 
+/// Compute molecular mechanics energy (kcal/mol) for `coords` `(n_atoms, 3)` in Å.
 #[pyfunction]
 #[pyo3(name = "compute_mm_energy")]
 fn compute_mm_energy_py(
     topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
 ) -> PyResult<PyMmEnergy> {
-    let coords_nm = array2_to_coords(&coords.as_array());
-    let coords_vec = coords_nm_to_angstrom(&coords_nm);
+    let coords_vec = array2_to_coords(&coords.as_array());
     let inner = rst_mm::MmModel::new(&topology.inner).energy(&topology.inner, &coords_vec);
     Ok(PyMmEnergy { inner })
 }
 
+/// Compute Generalized Born solvation energy (kcal/mol) for `coords` `(n_atoms, 3)` in Å.
 #[pyfunction]
 #[pyo3(name = "compute_gb_energy", signature = (topology, coords, gb_params=None))]
 fn compute_gb_energy_py(
@@ -1550,13 +1554,13 @@ fn compute_gb_energy_py(
     coords: PyReadonlyArray2<f64>,
     gb_params: Option<&PyGbParams>,
 ) -> PyResult<PyGbEnergy> {
-    let coords_nm = array2_to_coords(&coords.as_array());
-    let coords_vec = coords_nm_to_angstrom(&coords_nm);
+    let coords_vec = array2_to_coords(&coords.as_array());
     let params = gb_params.map(|p| p.inner.clone()).unwrap_or_default();
     let inner = gb_energy::compute_gb_energy(&topology.inner, &coords_vec, &params);
     Ok(PyGbEnergy { inner })
 }
 
+/// Compute non-polar surface-area solvation energy (kcal/mol; SASA in Å²) for `coords` in Å.
 #[pyfunction]
 #[pyo3(name = "compute_sa_energy", signature = (topology, coords, sa_params=None))]
 fn compute_sa_energy_py(
@@ -1564,8 +1568,7 @@ fn compute_sa_energy_py(
     coords: PyReadonlyArray2<f64>,
     sa_params: Option<&PySaParams>,
 ) -> PyResult<PySaEnergy> {
-    let coords_nm = array2_to_coords(&coords.as_array());
-    let coords_vec = coords_nm_to_angstrom(&coords_nm);
+    let coords_vec = array2_to_coords(&coords.as_array());
     let params = sa_params.map(|p| p.inner.clone()).unwrap_or_default();
     let inner = sa_energy::compute_sa_energy(&topology.inner, &coords_vec, &params);
     Ok(PySaEnergy { inner })
@@ -1583,6 +1586,7 @@ fn build_solvation_method(
     }
 }
 
+/// Compute trajectory-averaged MM-PBSA/GBSA binding energy (kcal/mol) from a DCD or MDCRD file.
 #[pyfunction]
 #[pyo3(name = "compute_binding_energy", signature = (topology, trajectory_path, receptor_residues, ligand_residues, gb_params=None, pb_params=None, sa_params=None, trajectory_format=None, has_box=false, stride=1, start_frame=0, end_frame=usize::MAX))]
 fn compute_binding_energy_py(
@@ -1628,6 +1632,7 @@ fn compute_binding_energy_py(
     Ok(PyBindingResult { inner })
 }
 
+/// Compute single-frame MM-PBSA/GBSA binding energy (kcal/mol) for `coords` `(n_atoms, 3)` in Å.
 #[pyfunction]
 #[pyo3(name = "compute_binding_energy_single_frame", signature = (topology, coords, receptor_residues, ligand_residues, gb_params=None, pb_params=None, sa_params=None))]
 fn compute_binding_energy_single_frame_py(
@@ -1639,8 +1644,7 @@ fn compute_binding_energy_single_frame_py(
     pb_params: Option<&PyPbParams>,
     sa_params: Option<&PySaParams>,
 ) -> PyResult<PyFrameEnergy> {
-    let coords_nm = array2_to_coords(&coords.as_array());
-    let coords_vec = coords_nm_to_angstrom(&coords_nm);
+    let coords_vec = array2_to_coords(&coords.as_array());
     let config = BindingConfig {
         receptor_residues,
         ligand_residues,
@@ -1656,6 +1660,7 @@ fn compute_binding_energy_single_frame_py(
     Ok(PyFrameEnergy { inner })
 }
 
+/// Decompose single-frame MM-GBSA binding energy (kcal/mol) per residue for `coords` in Å.
 #[pyfunction]
 #[pyo3(name = "decompose_binding_energy", signature = (topology, coords, receptor_residues, ligand_residues, gb_params=None, sa_params=None))]
 fn decompose_binding_energy_py(
@@ -1666,8 +1671,7 @@ fn decompose_binding_energy_py(
     gb_params: Option<&PyGbParams>,
     sa_params: Option<&PySaParams>,
 ) -> PyResult<PyDecompositionResult> {
-    let coords_nm = array2_to_coords(&coords.as_array());
-    let coords_vec = coords_nm_to_angstrom(&coords_nm);
+    let coords_vec = array2_to_coords(&coords.as_array());
     let gb = gb_params.map(|p| p.inner.clone()).unwrap_or_default();
     let sa = sa_params.map(|p| p.inner.clone()).unwrap_or_default();
     let inner = decomposition::decompose_binding_energy(
@@ -1682,6 +1686,7 @@ fn decompose_binding_energy_py(
     Ok(PyDecompositionResult { inner })
 }
 
+/// Estimate `-TΔS` (kcal/mol) via interaction entropy from `FrameEnergy` samples at `temperature` (K).
 #[pyfunction]
 #[pyo3(name = "interaction_entropy", signature = (frames, temperature=298.15))]
 fn interaction_entropy_py(
@@ -1692,6 +1697,10 @@ fn interaction_entropy_py(
     entropy::interaction_entropy(&frame_refs, temperature).map(|inner| PyEntropyEstimate { inner })
 }
 
+/// Estimate `-TΔS` (kcal/mol) via Schlitter/Andricioaei-Karplus quasi-harmonic analysis.
+///
+/// `trajectory_3d` has shape `(n_frames, n_atoms, 3)` in Å, `masses` `(n_atoms,)` in amu,
+/// and `temperature` in K.
 #[pyfunction]
 #[pyo3(name = "quasi_harmonic_entropy", signature = (trajectory_3d, masses, temperature=298.15))]
 fn quasi_harmonic_entropy_py(
@@ -1705,6 +1714,7 @@ fn quasi_harmonic_entropy_py(
         .map(|inner| PyEntropyEstimate { inner })
 }
 
+/// Poisson-Boltzmann polar solvation energy (`total` in kcal/mol).
 #[pyclass(name = "PbEnergy")]
 struct PyPbEnergy {
     inner: pb_energy::PbEnergy,
@@ -1718,6 +1728,7 @@ impl PyPbEnergy {
     }
 }
 
+/// Compute Poisson-Boltzmann polar solvation energy (kcal/mol) for `coords` `(n_atoms, 3)` in Å.
 #[pyfunction]
 #[pyo3(name = "compute_pb_energy", signature = (topology, coords, pb_params=None, solute_residues=None))]
 fn compute_pb_energy_py(
@@ -1726,8 +1737,7 @@ fn compute_pb_energy_py(
     pb_params: Option<&PyPbParams>,
     solute_residues: Option<Vec<usize>>,
 ) -> PyResult<PyPbEnergy> {
-    let coords_nm = array2_to_coords(&coords.as_array());
-    let coords_vec = coords_nm_to_angstrom(&coords_nm);
+    let coords_vec = array2_to_coords(&coords.as_array());
     let params = pb_params.map(|p| p.inner.clone()).unwrap_or_default();
     let inner = pb_energy::compute_pb_energy_solvated(
         &topology.inner,
@@ -1789,6 +1799,8 @@ fn ipsae_result_to_dict<'py>(
     Ok(out)
 }
 
+/// Compute ipSAE/pDockQ/LIS/ipTM interface scores from a PDB or mmCIF file
+/// (`pdockq_cutoff` and `pae_cutoff` in Å).
 #[pyfunction]
 #[pyo3(name = "compute_ipsae", signature = (structure_path, plddt, pae, pdockq_cutoff=8.0, pae_cutoff=12.0))]
 fn compute_ipsae_py<'py>(
@@ -1817,6 +1829,8 @@ fn compute_ipsae_py<'py>(
     ipsae_result_to_dict(py, &result)
 }
 
+/// Compute ipSAE/pDockQ/LIS/ipTM interface scores from in-memory CA/C1' `coords` `(n, 3)`,
+/// `pdockq_cutoff`, and `pae_cutoff` in Å.
 #[pyfunction]
 #[pyo3(name = "compute_ipsae_from_arrays", signature = (coords, chains, chain_types, plddt, pae, pdockq_cutoff=8.0, pae_cutoff=12.0))]
 fn compute_ipsae_from_arrays_py<'py>(

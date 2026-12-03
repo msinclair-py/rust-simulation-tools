@@ -56,10 +56,10 @@ def dcd_path():
 
 @pytest.fixture
 def first_frame_angstrom(full_topology, dcd_path):
-    """First frame coordinates in Angstroms (DcdReader returns nm)."""
+    """First frame coordinates in Angstroms (returned directly by DcdReader)."""
     reader = DcdReader(dcd_path)
-    frame_nm, _box = reader.read_frame()
-    return frame_nm * 10.0
+    frame, _box = reader.read_frame()
+    return frame
 
 
 @pytest.fixture
@@ -467,23 +467,23 @@ class TestSolvatedTopology:
     def test_broad_ranges_strip_water_and_mobile_ions(self):
         """Ranges spanning water and Na+/Cl- match solute-only binding and decomposition."""
         topo = read_prmtop(str(SOLVATED_PEPTIDE_PRMTOP))
-        # Deterministic well-separated coordinates in nm (avoids atom clashes).
+        # Deterministic well-separated coordinates in Angstroms (avoids atom clashes).
         idx = np.arange(topo.n_atoms, dtype=np.float64)
-        coords_nm = np.column_stack([
-            (idx % 14) * 0.35,
-            ((idx // 14) % 14) * 0.35,
-            (idx // 196) * 0.35,
+        coords = np.column_stack([
+            (idx % 14) * 3.5,
+            ((idx // 14) % 14) * 3.5,
+            (idx // 196) * 3.5,
         ])
 
         expected_frame = compute_binding_energy_single_frame(
             topo,
-            coords_nm,
+            coords,
             receptor_residues=[0, 1, 2, 3],
             ligand_residues=[4, 5, 6, 7],
         )
         got_frame = compute_binding_energy_single_frame(
             topo,
-            coords_nm,
+            coords,
             receptor_residues=[0, 1, 2, 3, 8, 12],
             ligand_residues=list(range(4, topo.n_residues)),
         )
@@ -494,13 +494,13 @@ class TestSolvatedTopology:
 
         expected_decomp = decompose_binding_energy(
             topo,
-            coords_nm,
+            coords,
             receptor_residues=[0, 1, 2, 3],
             ligand_residues=[4, 5, 6, 7],
         )
         got_decomp = decompose_binding_energy(
             topo,
-            coords_nm,
+            coords,
             receptor_residues=[0, 1, 2, 3, 8, 12],
             ligand_residues=list(range(4, topo.n_residues)),
         )
@@ -515,13 +515,13 @@ class TestSolvatedTopology:
     def test_empty_after_solvent_strip_raises_value_error(self):
         """Passing only water/mobile-ion residues raises ValueError."""
         topo = read_prmtop(str(SOLVATED_PEPTIDE_PRMTOP))
-        coords_nm = np.zeros((topo.n_atoms, 3), dtype=np.float64)
-        coords_nm[:, 0] = np.arange(topo.n_atoms, dtype=np.float64) * 0.3
+        coords = np.zeros((topo.n_atoms, 3), dtype=np.float64)
+        coords[:, 0] = np.arange(topo.n_atoms, dtype=np.float64) * 3.0
 
         with pytest.raises(ValueError, match="ligand"):
             compute_binding_energy_single_frame(
                 topo,
-                coords_nm,
+                coords,
                 receptor_residues=list(range(0, 8)),
                 ligand_residues=list(range(8, topo.n_residues)),
             )
@@ -529,7 +529,7 @@ class TestSolvatedTopology:
         with pytest.raises(ValueError, match="ligand"):
             decompose_binding_energy(
                 topo,
-                coords_nm,
+                coords,
                 receptor_residues=list(range(0, 8)),
                 ligand_residues=list(range(8, topo.n_residues)),
             )

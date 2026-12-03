@@ -363,6 +363,20 @@ impl Topology {
         self.lj.sigma_epsilon(self.lj_types[atom])
     }
 
+    /// Per-atom Lennard-Jones σ in Å.
+    pub fn sigmas(&self) -> Vec<f64> {
+        (0..self.n_atoms())
+            .map(|i| self.lj_sigma_epsilon(i).0)
+            .collect()
+    }
+
+    /// Per-atom Lennard-Jones ε in kcal/mol.
+    pub fn epsilons(&self) -> Vec<f64> {
+        (0..self.n_atoms())
+            .map(|i| self.lj_sigma_epsilon(i).1)
+            .collect()
+    }
+
     /// Atoms excluded from the regular nonbonded interaction with atom `i`
     /// that have a higher index: every atom within three bonds, so 1-4
     /// pairs are excluded here and handled by [`Self::pairs_14`].

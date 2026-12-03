@@ -185,16 +185,16 @@ class TestDcdReader:
         assert positions.shape == (reader.n_atoms, 3)
         assert positions.dtype == np.float64
 
-    def test_read_frame_coordinates_in_nm(self, working_dcd_path):
-        """Test that coordinates are converted to nm."""
+    def test_read_frame_coordinates_in_angstroms(self, working_dcd_path):
+        """Test that coordinates are returned in Angstroms."""
         reader = DcdReader(working_dcd_path)
 
         positions, _ = reader.read_frame()
 
-        # Coordinates should be in nm (reasonable molecular distances)
-        # Most MD systems have coordinates in the range of 0-100 nm
-        assert np.all(np.abs(positions) < 1000), \
-            "Coordinates seem too large - may not be converted to nm"
+        # Solvated MD systems have coordinates spanning tens to hundreds of Angstroms
+        span = np.ptp(positions, axis=0)
+        assert np.all(span > 10.0), "Coordinate span should be in Angstroms (> 10 A)"
+        assert np.all(np.abs(positions) < 10000), "Coordinates should be finite Angstrom values"
 
     def test_read_frame_advances_position(self, working_dcd_path):
         """Test that reading a frame advances the current frame."""
@@ -346,16 +346,16 @@ class TestDcdReaderBoxInfo:
         assert box_info is not None
         assert len(box_info) == 6, "Box info should have 6 values (a, b, c, alpha, beta, gamma)"
 
-    def test_box_dimensions_in_nm(self, dcd_with_box):
-        """Test that box dimensions are in nm."""
+    def test_box_dimensions_in_angstroms(self, dcd_with_box):
+        """Test that box dimensions are returned in Angstroms."""
         reader = DcdReader(dcd_with_box)
 
         _, box_info = reader.read_frame()
 
-        # Box lengths (first 3 values) should be in nm
+        # Box lengths (first 3 values) should be in Angstroms (typically > 20 A for solvated MD)
         box_lengths = box_info[:3]
-        assert all(0 < length < 1000 for length in box_lengths), \
-            "Box dimensions should be reasonable values in nm"
+        assert all(10.0 < length < 10000.0 for length in box_lengths), \
+            "Box dimensions should be reasonable values in Angstroms"
 
     def test_box_angles_in_degrees(self, dcd_with_box):
         """Test that box angles are in degrees."""

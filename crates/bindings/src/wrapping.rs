@@ -9,10 +9,7 @@ use pyo3::prelude::*;
 use rst_core::trajectory::dcd::FrameRange;
 use rst_core::wrapping::{unwrap_dcd, unwrap_system, UnwrapDcdError};
 
-use crate::{
-    array2_to_coords, array3_to_trajectory, box_lengths_angstrom_to_nm, coords_angstrom_to_nm,
-    trajectory_to_array3,
-};
+use crate::{array2_to_coords, array3_to_trajectory, trajectory_to_array3};
 
 fn extract_f32_or_f64<'py, D: ndarray::Dimension>(
     py: Python<'py>,
@@ -28,6 +25,10 @@ fn extract_f32_or_f64<'py, D: ndarray::Dimension>(
     Ok((extracted, is_f32))
 }
 
+/// Remove periodic boundary jumps from an in-memory trajectory.
+///
+/// `trajectory` `(n_frames, n_atoms, 3)` and `box_dimensions` `(n_frames, 3)`
+/// use Å and return unwrapped coordinates in Å (preserving float32/float64 dtype).
 #[pyfunction]
 #[pyo3(name = "unwrap_system", signature = (trajectory, box_dimensions, fragment_indices=None))]
 fn unwrap_system_py<'py>(
@@ -77,7 +78,8 @@ fn unwrap_system_py<'py>(
 /// * `stride` - Read every Nth frame (default 1)
 ///
 /// # Returns
-/// Tuple of (unwrapped_trajectory, box_dimensions) as numpy arrays
+/// Tuple of `(unwrapped_trajectory, box_dimensions)` in Å with shapes
+/// `(n_frames, n_atoms, 3)` and `(n_frames, 3)`.
 #[pyfunction]
 #[pyo3(name = "unwrap_dcd", signature = (dcd_path, start_frame=0, end_frame=None, stride=1))]
 fn unwrap_dcd_py<'py>(
@@ -97,20 +99,9 @@ fn unwrap_dcd_py<'py>(
         UnwrapDcdError::Invalid(m) => PyValueError::new_err(m),
     })?;
 
-    let unwrapped_nm: Vec<Vec<[f64; 3]>> = out
-        .positions
-        .iter()
-        .map(|f| coords_angstrom_to_nm(f))
-        .collect();
-    let box_nm: Vec<[f64; 3]> = out
-        .box_lengths
-        .iter()
-        .map(box_lengths_angstrom_to_nm)
-        .collect();
-
     Ok((
-        trajectory_to_array3(&unwrapped_nm).to_pyarray(py),
-        Array2::from(box_nm).to_pyarray(py),
+        trajectory_to_array3(&out.positions).to_pyarray(py),
+        Array2::from(out.box_lengths).to_pyarray(py),
     ))
 }
 

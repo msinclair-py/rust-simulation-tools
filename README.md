@@ -38,6 +38,8 @@ maturin develop --release
 
 ## Quick Start
 
+> **Units:** All Python and Rust APIs use AMBER units uniformly — lengths in **Å**, surface areas in **Å²**, energies in **kcal/mol**, and partial charges in **elementary charge units (`e`)**.
+
 ### Load a System
 
 ```python
@@ -182,7 +184,7 @@ session.set_binder_residues(range(10, 100))      # interaction partner
 
 # Iterate over frames
 for lj_fp, es_fp in session:
-    print(f"LJ: {lj_fp.sum():.2f}, ES: {es_fp.sum():.2f} kJ/mol")
+    print(f"LJ: {lj_fp.sum():.2f}, ES: {es_fp.sum():.2f} kcal/mol")
 
 # Switch perspective: fingerprint binder residues instead
 session.set_fingerprint_mode(FingerprintMode.Binder)
