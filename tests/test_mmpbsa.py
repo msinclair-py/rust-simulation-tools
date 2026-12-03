@@ -23,6 +23,15 @@ from rust_simulation_tools import (
 
 
 DATA_DIR = Path(__file__).parent.parent / "data"
+SOLVATED_PEPTIDE_PRMTOP = (
+    Path(__file__).parent.parent
+    / "crates"
+    / "tleap"
+    / "tests"
+    / "fixtures"
+    / "solvated_peptide"
+    / "reference.prmtop"
+)
 # Number of residues to extract for fast tests
 N_TEST_RESIDUES = 20
 
@@ -320,18 +329,15 @@ class TestDecomposition:
 
 
 class TestTrajectoryBinding:
-    """Tests for multi-frame trajectory binding energy.
-
-    These tests use the full topology + DCD and may be slow.
-    """
+    """Tests for multi-frame trajectory binding energy on solvated inputs."""
 
     @pytest.mark.slow
     def test_trajectory_binding_dcd(self, full_topology, dcd_path):
-        """Trajectory binding energy from DCD file with stride to limit frames."""
-        n_res = full_topology.n_residues
-        mid = n_res // 2
+        """Trajectory binding energy strips solvent/ions from broad residue ranges."""
+        solute = full_topology.select("protein")
+        mid = solute.n_residues // 2
         receptor_res = list(range(0, mid))
-        ligand_res = list(range(mid, n_res))
+        ligand_res = list(range(mid, full_topology.n_residues))
 
         result = compute_binding_energy(
             full_topology,
@@ -350,21 +356,21 @@ class TestTrajectoryBinding:
 
     @pytest.mark.slow
     def test_trajectory_last_frame_coords(self, full_topology, dcd_path):
-        """Last frame coordinates have the correct shape."""
-        n_res = full_topology.n_residues
-        mid = n_res // 2
+        """Last frame coordinates have the stripped complex shape."""
+        solute = full_topology.select("protein")
+        mid = solute.n_residues // 2
 
         result = compute_binding_energy(
             full_topology,
             trajectory_path=dcd_path,
             receptor_residues=list(range(0, mid)),
-            ligand_residues=list(range(mid, n_res)),
+            ligand_residues=list(range(mid, full_topology.n_residues)),
             trajectory_format="dcd",
             stride=500,
         )
 
         last_coords = result.last_frame_coords()
-        assert last_coords.shape == (full_topology.n_atoms, 3)
+        assert last_coords.shape == (solute.n_atoms, 3)
 
 
 class TestEntropy:
@@ -457,6 +463,76 @@ class TestSolvatedTopology:
         np.testing.assert_allclose(frame_solvated.delta_mm, frame_stripped.delta_mm, atol=1e-4)
         np.testing.assert_allclose(frame_solvated.delta_gb, frame_stripped.delta_gb, atol=1e-4)
         np.testing.assert_allclose(frame_solvated.delta_sa, frame_stripped.delta_sa, atol=1e-4)
+
+    def test_broad_ranges_strip_water_and_mobile_ions(self):
+        """Ranges spanning water and Na+/Cl- match solute-only binding and decomposition."""
+        topo = read_prmtop(str(SOLVATED_PEPTIDE_PRMTOP))
+        # Deterministic well-separated coordinates in nm (avoids atom clashes).
+        idx = np.arange(topo.n_atoms, dtype=np.float64)
+        coords_nm = np.column_stack([
+            (idx % 14) * 0.35,
+            ((idx // 14) % 14) * 0.35,
+            (idx // 196) * 0.35,
+        ])
+
+        expected_frame = compute_binding_energy_single_frame(
+            topo,
+            coords_nm,
+            receptor_residues=[0, 1, 2, 3],
+            ligand_residues=[4, 5, 6, 7],
+        )
+        got_frame = compute_binding_energy_single_frame(
+            topo,
+            coords_nm,
+            receptor_residues=[0, 1, 2, 3, 8, 12],
+            ligand_residues=list(range(4, topo.n_residues)),
+        )
+        np.testing.assert_allclose(got_frame.delta_total, expected_frame.delta_total, atol=1e-8)
+        np.testing.assert_allclose(got_frame.delta_mm, expected_frame.delta_mm, atol=1e-8)
+        np.testing.assert_allclose(got_frame.delta_gb, expected_frame.delta_gb, atol=1e-8)
+        np.testing.assert_allclose(got_frame.delta_sa, expected_frame.delta_sa, atol=1e-8)
+
+        expected_decomp = decompose_binding_energy(
+            topo,
+            coords_nm,
+            receptor_residues=[0, 1, 2, 3],
+            ligand_residues=[4, 5, 6, 7],
+        )
+        got_decomp = decompose_binding_energy(
+            topo,
+            coords_nm,
+            receptor_residues=[0, 1, 2, 3, 8, 12],
+            ligand_residues=list(range(4, topo.n_residues)),
+        )
+        assert [r.residue_index for r in got_decomp.receptor_residues] == [0, 1, 2, 3]
+        assert [r.residue_index for r in got_decomp.ligand_residues] == [4, 5, 6, 7]
+        np.testing.assert_allclose(
+            [r.total() for r in got_decomp.ligand_residues],
+            [r.total() for r in expected_decomp.ligand_residues],
+            atol=1e-8,
+        )
+
+    def test_empty_after_solvent_strip_raises_value_error(self):
+        """Passing only water/mobile-ion residues raises ValueError."""
+        topo = read_prmtop(str(SOLVATED_PEPTIDE_PRMTOP))
+        coords_nm = np.zeros((topo.n_atoms, 3), dtype=np.float64)
+        coords_nm[:, 0] = np.arange(topo.n_atoms, dtype=np.float64) * 0.3
+
+        with pytest.raises(ValueError, match="ligand"):
+            compute_binding_energy_single_frame(
+                topo,
+                coords_nm,
+                receptor_residues=list(range(0, 8)),
+                ligand_residues=list(range(8, topo.n_residues)),
+            )
+
+        with pytest.raises(ValueError, match="ligand"):
+            decompose_binding_energy(
+                topo,
+                coords_nm,
+                receptor_residues=list(range(0, 8)),
+                ligand_residues=list(range(8, topo.n_residues)),
+            )
 
 
 class TestGbParamsConfig:

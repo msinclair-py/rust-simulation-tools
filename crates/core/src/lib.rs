@@ -18,6 +18,7 @@ pub mod mmcif;
 pub mod mol2;
 pub mod pdb;
 pub mod pdb_writer;
+pub mod residues;
 pub mod sasa;
 pub mod sdf;
 pub mod selection;

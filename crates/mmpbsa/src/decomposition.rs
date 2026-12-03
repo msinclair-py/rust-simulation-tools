@@ -7,7 +7,7 @@
 
 use crate::gb_energy::{GbEnergy, GbParams};
 use crate::sa_energy::{SaEnergy, SaParams};
-use crate::subsystem::extract_coords;
+use crate::subsystem::{build_complex_subsystem, extract_coords, slice_frame_to_complex};
 use rst_core::topology::Topology;
 use rst_mm::{nonbonded, MmModel};
 use std::collections::HashMap;
@@ -114,99 +114,6 @@ pub fn decompose_binding_energy_with_precomputed(
     )
 }
 
-/// Build the effective complex subsystem from receptor + ligand residues.
-///
-/// If the union of receptor and ligand residues covers all atoms in the
-/// topology, this is a no-op (returns cloned topology and coordinates).
-/// Otherwise, it extracts a complex sub-topology and remaps receptor/ligand
-/// selections to be relative to that sub-topology.
-///
-/// Returns `(effective_complex_top, effective_coords, receptor_sel, ligand_sel, remapped_receptor_residues, remapped_ligand_residues)`.
-fn build_effective_complex(
-    topology: &Topology,
-    coords: &[[f64; 3]],
-    receptor_residues: &[usize],
-    ligand_residues: &[usize],
-) -> Result<
-    (
-        Topology,
-        Vec<[f64; 3]>,
-        rst_core::topology::AtomSelection,
-        rst_core::topology::AtomSelection,
-        Vec<usize>,
-        Vec<usize>,
-    ),
-    String,
-> {
-    use std::collections::BTreeSet;
-
-    // Combine receptor + ligand residues into a sorted, deduplicated list.
-    let complex_residues: Vec<usize> = {
-        let mut set = BTreeSet::new();
-        set.extend(receptor_residues.iter().copied());
-        set.extend(ligand_residues.iter().copied());
-        set.into_iter().collect()
-    };
-
-    // Build complex atom selection on the original topology.
-    let complex_sel = topology.build_selection(&complex_residues)?;
-
-    // Fast path: complex covers all atoms — no extraction needed.
-    if complex_sel.atom_indices.len() == topology.n_atoms() {
-        let receptor_sel = topology.build_selection(receptor_residues)?;
-        let ligand_sel = topology.build_selection(ligand_residues)?;
-        return Ok((
-            topology.clone(),
-            coords.to_vec(),
-            receptor_sel,
-            ligand_sel,
-            receptor_residues.to_vec(),
-            ligand_residues.to_vec(),
-        ));
-    }
-
-    // Solvated path: extract a complex sub-topology.
-    log::info!(
-        "Decomposition: solvated topology detected ({} total atoms). Extracting complex sub-topology ({} atoms from {} residues).",
-        topology.n_atoms(),
-        complex_sel.atom_indices.len(),
-        complex_residues.len(),
-    );
-
-    let complex_top = topology.subset(&complex_sel.atom_indices)?;
-    let complex_coords = extract_coords(coords, &complex_sel.atom_indices);
-
-    // Re-map receptor/ligand residue indices from original to complex-local.
-    // The complex sub-topology has residues numbered 0..N corresponding to
-    // the sorted complex_residues list.
-    let orig_to_complex_res: std::collections::HashMap<usize, usize> = complex_residues
-        .iter()
-        .enumerate()
-        .map(|(new, &orig)| (orig, new))
-        .collect();
-
-    let remapped_receptor: Vec<usize> = receptor_residues
-        .iter()
-        .map(|r| orig_to_complex_res[r])
-        .collect();
-    let remapped_ligand: Vec<usize> = ligand_residues
-        .iter()
-        .map(|r| orig_to_complex_res[r])
-        .collect();
-
-    let receptor_sel = complex_top.build_selection(&remapped_receptor)?;
-    let ligand_sel = complex_top.build_selection(&remapped_ligand)?;
-
-    Ok((
-        complex_top,
-        complex_coords,
-        receptor_sel,
-        ligand_sel,
-        remapped_receptor,
-        remapped_ligand,
-    ))
-}
-
 fn decompose_binding_energy_impl(
     complex_top: &Topology,
     coords: &[[f64; 3]],
@@ -216,15 +123,11 @@ fn decompose_binding_energy_impl(
     sa_params: &SaParams,
     precomputed: Option<PrecomputedEnergies>,
 ) -> Result<DecompositionResult, String> {
-    // Handle solvated topologies: extract complex sub-topology if needed
-    let (
-        effective_complex_top,
-        complex_coords,
-        rec_sel,
-        lig_sel,
-        orig_receptor_residues,
-        orig_ligand_residues,
-    ) = build_effective_complex(complex_top, coords, receptor_residues, ligand_residues)?;
+    let sub = build_complex_subsystem(complex_top, receptor_residues, ligand_residues)?;
+    let complex_coords = slice_frame_to_complex(coords, &sub.complex_atom_indices);
+    let effective_complex_top = sub.topology;
+    let rec_sel = sub.receptor_sel;
+    let lig_sel = sub.ligand_sel;
 
     let atom_res = effective_complex_top.atom_residue_indices();
     // Exclusions and 1-4 scaling of the effective complex (not the original
@@ -351,12 +254,13 @@ fn decompose_binding_energy_impl(
         *res_sa.entry(res).or_default() += sa_params.surface_tension * delta_sasa;
     }
 
-    // Assemble results - use original residue indices for output, but remapped
-    // indices for HashMap lookups (since the internal computations used the
-    // effective complex topology with remapped residue numbering)
-    let receptor_contributions: Vec<ResidueContribution> = receptor_residues
+    // Assemble results - use kept original residue indices for output, and
+    // remapped indices for HashMap lookups (since the internal computations
+    // used the effective complex topology with remapped residue numbering)
+    let receptor_contributions: Vec<ResidueContribution> = sub
+        .kept_receptor_residues
         .iter()
-        .zip(orig_receptor_residues.iter())
+        .zip(sub.remapped_receptor_residues.iter())
         .map(|(&orig_r, &remapped_r)| ResidueContribution {
             residue_index: orig_r,
             residue_label: complex_top.residue_labels()[orig_r].clone(),
@@ -367,9 +271,10 @@ fn decompose_binding_energy_impl(
         })
         .collect();
 
-    let ligand_contributions: Vec<ResidueContribution> = ligand_residues
+    let ligand_contributions: Vec<ResidueContribution> = sub
+        .kept_ligand_residues
         .iter()
-        .zip(orig_ligand_residues.iter())
+        .zip(sub.remapped_ligand_residues.iter())
         .map(|(&orig_r, &remapped_r)| ResidueContribution {
             residue_index: orig_r,
             residue_label: complex_top.residue_labels()[orig_r].clone(),
