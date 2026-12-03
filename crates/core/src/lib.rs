@@ -1,7 +1,7 @@
 //! Core library for rust-simulation-tools.
 //!
 //! Pure Rust implementations with no Python dependencies.
-//! Provides AMBER file parsers, trajectory readers, SASA calculations,
+//! Provides AMBER file parsers, trajectory readers,
 //! alignment, unwrapping, and fingerprinting engines.
 
 #![allow(clippy::needless_range_loop)]
@@ -18,7 +18,6 @@ pub mod mmcif;
 pub mod mol2;
 pub mod pdb;
 pub mod pdb_writer;
-pub mod sasa;
 pub mod sdf;
 pub mod selection;
 pub mod topology;

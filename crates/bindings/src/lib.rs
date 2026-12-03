@@ -19,7 +19,6 @@ use rst_core::fingerprint::{
     Session as FingerprintSession, SessionError,
 };
 use rst_core::kabsch::kabsch_align;
-use rst_core::sasa::{get_vdw_radius, SASAEngine};
 use rst_core::selection::Selection;
 use rst_core::topology::Topology;
 use rst_core::trajectory::dcd::{read_dcd_header, DcdReader, FrameRange};
@@ -27,6 +26,8 @@ use rst_core::units::{scale_coords, ANGSTROM_TO_NM, NM_TO_ANGSTROM};
 use rst_core::wrapping::{unwrap_dcd, unwrap_system, UnwrapDcdError};
 
 use rst_ipsae::{ChainType, ScoringParams};
+
+use rst_sasa::{get_vdw_radius, FrameSasa, SasaConfig, SasaModel};
 
 use rst_tleap::IonCount;
 
@@ -143,7 +144,7 @@ fn kabsch_align_py<'py>(
 // UNWRAPPING
 // ============================================================================
 
-fn extract_as_f64<'py, D: ndarray::Dimension>(
+fn extract_f32_or_f64<'py, D: ndarray::Dimension>(
     py: Python<'py>,
     arr: &Bound<'py, numpy::PyUntypedArray>,
 ) -> PyResult<numpy::PyReadonlyArray<'py, f64, D>> {
@@ -165,8 +166,8 @@ fn unwrap_system_py<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let is_f32 = trajectory.dtype().is_equiv_to(&numpy::dtype::<f32>(py));
 
-    let traj_f64: PyReadonlyArray3<'py, f64> = extract_as_f64(py, trajectory)?;
-    let box_f64: PyReadonlyArray2<'py, f64> = extract_as_f64(py, box_dimensions)?;
+    let traj_f64: PyReadonlyArray3<'py, f64> = extract_f32_or_f64(py, trajectory)?;
+    let box_f64: PyReadonlyArray2<'py, f64> = extract_f32_or_f64(py, box_dimensions)?;
 
     let traj_arr = traj_f64.as_array();
     let box_arr = box_f64.as_array();
@@ -242,48 +243,60 @@ fn unwrap_dcd_py<'py>(
 // ============================================================================
 // SASA
 // ============================================================================
+// Historical unit exception (cf. ADR-0002): the standalone Python SASA entry
+// points (`calculate_sasa*`, `compute_sasa*_from_topology`, `get_vdw_radius`)
+// take coordinates, radii, and `probe_radius=1.4` in Å and return Å² so
+// existing callers are not silently broken.
 
-fn run_sasa_single<'py>(
-    py: Python<'py>,
-    coordinates: PyReadonlyArray2<'py, f64>,
-    radii: &[f64],
-    residue_indices: &[usize],
-    probe_radius: f64,
-    n_sphere_points: usize,
-) -> PyResult<Bound<'py, PyDict>> {
-    let coords_vec = array2_to_coords(&coordinates.as_array());
-    let engine = SASAEngine::new(
-        &coords_vec,
-        radii,
-        residue_indices,
-        probe_radius,
-        n_sphere_points,
-    );
-
-    let per_atom = engine.calculate_per_atom_sasa();
-    let per_residue_map = engine.calculate_per_residue_sasa();
-    let per_residue = hashmap_to_sorted_vec(&per_residue_map);
-    let total: f64 = per_atom.iter().sum();
-
-    let result = PyDict::new(py);
-    result.set_item("per_atom", PyArray1::from_vec(py, per_atom))?;
-    result.set_item("per_residue", PyArray1::from_vec(py, per_residue))?;
-    result.set_item("total", total)?;
-
-    Ok(result)
-}
-
-fn extract_radii_and_residues(
+fn sasa_model_from_arrays(
     radii: PyReadonlyArray1<'_, f64>,
     residue_indices: PyReadonlyArray1<'_, i64>,
-) -> (Vec<f64>, Vec<usize>) {
-    let radii_vec = radii.as_array().iter().copied().collect();
-    let res_idx = residue_indices
+    config: SasaConfig,
+) -> SasaModel {
+    let radii_vec: Vec<f64> = radii.as_array().iter().copied().collect();
+    let res_idx: Vec<usize> = residue_indices
         .as_array()
         .iter()
         .map(|&x| x as usize)
         .collect();
-    (radii_vec, res_idx)
+    SasaModel::new(&radii_vec, &res_idx, config)
+}
+
+fn frame_sasa_to_pydict<'py>(py: Python<'py>, sasa: FrameSasa) -> PyResult<Bound<'py, PyDict>> {
+    let per_residue = sasa.dense_per_residue();
+    let result = PyDict::new(py);
+    result.set_item("per_atom", PyArray1::from_vec(py, sasa.per_atom))?;
+    result.set_item("per_residue", PyArray1::from_vec(py, per_residue))?;
+    result.set_item("total", sasa.total)?;
+    Ok(result)
+}
+
+fn trajectory_sasa_to_pydict<'py>(
+    py: Python<'py>,
+    frames: Vec<FrameSasa>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let n_frames = frames.len();
+    let n_atoms = frames.first().map_or(0, |f| f.per_atom.len());
+
+    let mut all_per_atom = Vec::with_capacity(n_frames * n_atoms);
+    let mut per_residue_list = Vec::with_capacity(n_frames);
+    let mut totals = Vec::with_capacity(n_frames);
+
+    for frame in frames {
+        all_per_atom.extend_from_slice(&frame.per_atom);
+        totals.push(frame.total);
+        let frame_dict = PyDict::new(py);
+        for (k, v) in frame.per_residue {
+            frame_dict.set_item(k, v)?;
+        }
+        per_residue_list.push(frame_dict);
+    }
+
+    let result = PyDict::new(py);
+    result.set_item("per_atom", PyArray1::from_vec(py, all_per_atom))?;
+    result.set_item("per_residue", PyList::new(py, &per_residue_list)?)?;
+    result.set_item("total", PyArray1::from_vec(py, totals))?;
+    Ok(result)
 }
 
 #[pyfunction]
@@ -296,84 +309,16 @@ fn calculate_sasa<'py>(
     probe_radius: f64,
     n_sphere_points: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (radii_vec, res_idx) = extract_radii_and_residues(radii, residue_indices);
-
-    run_sasa_single(
-        py,
-        coordinates,
-        &radii_vec,
-        &res_idx,
-        probe_radius,
-        n_sphere_points,
-    )
-}
-
-fn hashmap_to_sorted_vec(map: &std::collections::HashMap<usize, f64>) -> Vec<f64> {
-    if map.is_empty() {
-        return Vec::new();
-    }
-    let max_key = *map.keys().max().unwrap();
-    let mut vec = vec![0.0; max_key + 1];
-    for (&k, &v) in map {
-        vec[k] = v;
-    }
-    vec
-}
-
-fn run_sasa_trajectory<'py>(
-    py: Python<'py>,
-    trajectory: PyReadonlyArray3<'py, f64>,
-    radii: &[f64],
-    residue_indices: &[usize],
-    probe_radius: f64,
-    n_sphere_points: usize,
-) -> PyResult<Bound<'py, PyDict>> {
-    let traj = trajectory.as_array();
-    let n_frames = traj.shape()[0];
-    let n_atoms = traj.shape()[1];
-
-    let mut all_per_atom: Vec<f64> = Vec::with_capacity(n_frames * n_atoms);
-    let mut totals: Vec<f64> = Vec::with_capacity(n_frames);
-    let mut per_residue_list: Vec<Bound<'py, PyDict>> = Vec::with_capacity(n_frames);
-
-    for frame_idx in 0..n_frames {
-        let coords: Vec<[f64; 3]> = (0..n_atoms)
-            .map(|i| {
-                [
-                    traj[[frame_idx, i, 0]],
-                    traj[[frame_idx, i, 1]],
-                    traj[[frame_idx, i, 2]],
-                ]
-            })
-            .collect();
-
-        let engine = SASAEngine::new(
-            &coords,
-            radii,
-            residue_indices,
+    let coords = array2_to_coords(&coordinates.as_array());
+    let model = sasa_model_from_arrays(
+        radii,
+        residue_indices,
+        SasaConfig {
             probe_radius,
             n_sphere_points,
-        );
-        let per_atom = engine.calculate_per_atom_sasa();
-        let per_residue_map = engine.calculate_per_residue_sasa();
-
-        let total: f64 = per_atom.iter().sum();
-        totals.push(total);
-        all_per_atom.extend_from_slice(&per_atom);
-
-        let frame_dict = PyDict::new(py);
-        for (&k, &v) in &per_residue_map {
-            frame_dict.set_item(k, v)?;
-        }
-        per_residue_list.push(frame_dict);
-    }
-
-    let result = PyDict::new(py);
-    result.set_item("per_atom", PyArray1::from_vec(py, all_per_atom))?;
-    result.set_item("per_residue", PyList::new(py, &per_residue_list)?)?;
-    result.set_item("total", PyArray1::from_vec(py, totals))?;
-
-    Ok(result)
+        },
+    );
+    frame_sasa_to_pydict(py, model.evaluate(&coords))
 }
 
 #[pyfunction]
@@ -386,16 +331,16 @@ fn calculate_sasa_trajectory<'py>(
     probe_radius: f64,
     n_sphere_points: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (radii_vec, res_idx) = extract_radii_and_residues(radii, residue_indices);
-
-    run_sasa_trajectory(
-        py,
-        trajectory,
-        &radii_vec,
-        &res_idx,
-        probe_radius,
-        n_sphere_points,
-    )
+    let traj = array3_to_trajectory(&trajectory.as_array());
+    let model = sasa_model_from_arrays(
+        radii,
+        residue_indices,
+        SasaConfig {
+            probe_radius,
+            n_sphere_points,
+        },
+    );
+    trajectory_sasa_to_pydict(py, model.evaluate_trajectory(&traj))
 }
 
 #[pyfunction]
@@ -408,20 +353,16 @@ fn calculate_residue_sasa<'py>(
     probe_radius: f64,
     n_sphere_points: usize,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let coords_vec = array2_to_coords(&coordinates.as_array());
-    let (radii_vec, res_idx) = extract_radii_and_residues(radii, residue_indices);
-
-    let engine = SASAEngine::new(
-        &coords_vec,
-        &radii_vec,
-        &res_idx,
-        probe_radius,
-        n_sphere_points,
+    let coords = array2_to_coords(&coordinates.as_array());
+    let model = sasa_model_from_arrays(
+        radii,
+        residue_indices,
+        SasaConfig {
+            probe_radius,
+            n_sphere_points,
+        },
     );
-    let per_residue_map = engine.calculate_per_residue_sasa();
-    let per_residue = hashmap_to_sorted_vec(&per_residue_map);
-
-    Ok(PyArray1::from_vec(py, per_residue))
+    Ok(PyArray1::from_vec(py, model.per_residue(&coords)))
 }
 
 #[pyfunction]
@@ -432,18 +373,16 @@ fn calculate_total_sasa(
     probe_radius: f64,
     n_sphere_points: usize,
 ) -> PyResult<f64> {
-    let coords_vec = array2_to_coords(&coordinates.as_array());
+    let coords = array2_to_coords(&coordinates.as_array());
     let radii_vec: Vec<f64> = radii.as_array().iter().copied().collect();
-    let res_idx: Vec<usize> = (0..coords_vec.len()).collect();
-
-    let engine = SASAEngine::new(
-        &coords_vec,
+    let model = SasaModel::from_radii(
         &radii_vec,
-        &res_idx,
-        probe_radius,
-        n_sphere_points,
+        SasaConfig {
+            probe_radius,
+            n_sphere_points,
+        },
     );
-    Ok(engine.calculate_total_sasa())
+    Ok(model.total(&coords))
 }
 
 /// Calculate SASA using topology for radii and residue mapping.
@@ -459,15 +398,15 @@ fn compute_sasa_from_topology_py<'py>(
     probe_radius: f64,
     n_sphere_points: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let residue_indices = topology.inner.atom_residue_indices();
-    run_sasa_single(
-        py,
-        coordinates,
-        topology.inner.radii(),
-        &residue_indices,
-        probe_radius,
-        n_sphere_points,
-    )
+    let coords = array2_to_coords(&coordinates.as_array());
+    let model = SasaModel::from_topology(
+        &topology.inner,
+        SasaConfig {
+            probe_radius,
+            n_sphere_points,
+        },
+    );
+    frame_sasa_to_pydict(py, model.evaluate(&coords))
 }
 
 /// Calculate SASA over a trajectory using topology for radii and residue mapping.
@@ -483,15 +422,15 @@ fn compute_sasa_trajectory_from_topology_py<'py>(
     probe_radius: f64,
     n_sphere_points: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let residue_indices = topology.inner.atom_residue_indices();
-    run_sasa_trajectory(
-        py,
-        trajectory,
-        topology.inner.radii(),
-        &residue_indices,
-        probe_radius,
-        n_sphere_points,
-    )
+    let traj = array3_to_trajectory(&trajectory.as_array());
+    let model = SasaModel::from_topology(
+        &topology.inner,
+        SasaConfig {
+            probe_radius,
+            n_sphere_points,
+        },
+    );
+    trajectory_sasa_to_pydict(py, model.evaluate_trajectory(&traj))
 }
 
 #[pyfunction]

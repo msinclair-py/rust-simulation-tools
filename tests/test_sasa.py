@@ -431,8 +431,8 @@ class TestTopologySasa:
         )
         direct = calculate_sasa(
             occluded_coords,
-            three_atom_topology.select("all").radii,
-            three_atom_topology.atom_residue_indices(),
+            np.array([1.7, 1.5, 1.7]),
+            np.array([0, 0, 1]),
             probe_radius=1.2,
             n_sphere_points=480,
         )
@@ -472,8 +472,8 @@ class TestTopologySasa:
 
         direct = calculate_sasa_trajectory(
             traj,
-            three_atom_topology.select("all").radii,
-            three_atom_topology.atom_residue_indices(),
+            np.array([1.7, 1.5, 1.7]),
+            np.array([0, 0, 1]),
             probe_radius=1.4,
             n_sphere_points=960,
         )
