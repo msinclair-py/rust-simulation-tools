@@ -10,7 +10,7 @@ use crate::gb_energy::{compute_gb_energy, GbParams};
 use crate::mdcrd::MdcrdReader;
 use crate::pb_energy::{compute_pb_energy, PbParams};
 use crate::sa_energy::{compute_sa_energy, SaParams};
-use crate::subsystem::{build_complex_subsystem, extract_coords, slice_frame_to_complex};
+use crate::subsystem::{build_complex_subsystem, extract_coords};
 use rayon::prelude::*;
 use rst_core::topology::{Bond, Topology};
 use rst_core::trajectory::dcd::DcdReader;
@@ -356,28 +356,21 @@ pub fn compute_binding_energy(
         &config.receptor_residues,
         &config.ligand_residues,
     )?;
-    let effective_complex_top = sub.topology;
-    let complex_atom_indices = sub.complex_atom_indices;
-    let receptor_sel = sub.receptor_sel;
-    let ligand_sel = sub.ligand_sel;
-
-    // Build sub-topologies relative to the (possibly extracted) complex topology.
-    let receptor_top = effective_complex_top.subset(&receptor_sel.atom_indices)?;
-    let ligand_top = effective_complex_top.subset(&ligand_sel.atom_indices)?;
+    let (receptor_top, ligand_top) = sub.partner_topologies()?;
 
     log::info!(
         "Complex: {} atoms, Receptor: {} atoms ({} residues), Ligand: {} atoms ({} residues)",
-        effective_complex_top.n_atoms(),
+        sub.topology.n_atoms(),
         receptor_top.n_atoms(),
-        sub.kept_receptor_residues.len(),
+        sub.receptor.residues.len(),
         ligand_top.n_atoms(),
-        sub.kept_ligand_residues.len(),
+        sub.ligand.residues.len(),
     );
 
     // Pre-build topology-invariant MM models (exclusions, 1-4 scaling) once,
     // rather than rebuilding them for every frame and subsystem.
     let models = PrebuiltModels {
-        complex: MmModel::new(&effective_complex_top),
+        complex: MmModel::new(&sub.topology),
         receptor: MmModel::new(&receptor_top),
         ligand: MmModel::new(&ligand_top),
     };
@@ -456,9 +449,9 @@ pub fn compute_binding_energy(
                     break;
                 }
                 if frame_idx >= start_frame && (frame_idx - start_frame).is_multiple_of(stride) {
-                    let mut coords = slice_frame_to_complex(&coords, &complex_atom_indices);
+                    let mut coords = sub.extract_frame_coords(&coords)?;
                     if let Some(box_dims) = box_dims {
-                        reimage_complex(&mut coords, effective_complex_top.bonds(), box_dims);
+                        reimage_complex(&mut coords, sub.topology.bonds(), box_dims);
                     }
                     last_frame_coords = coords.clone();
                     batch.push(coords);
@@ -467,11 +460,11 @@ pub fn compute_binding_energy(
                         let batch_results = process_batch(
                             &batch,
                             global_frame_idx,
-                            &effective_complex_top,
+                            &sub.topology,
                             &receptor_top,
                             &ligand_top,
-                            &receptor_sel,
-                            &ligand_sel,
+                            &sub.receptor.sel,
+                            &sub.ligand.sel,
                             &config.solvation_method,
                             &config.sa_params,
                             &models,
@@ -488,11 +481,11 @@ pub fn compute_binding_energy(
                 let batch_results = process_batch(
                     &batch,
                     global_frame_idx,
-                    &effective_complex_top,
+                    &sub.topology,
                     &receptor_top,
                     &ligand_top,
-                    &receptor_sel,
-                    &ligand_sel,
+                    &sub.receptor.sel,
+                    &sub.ligand.sel,
                     &config.solvation_method,
                     &config.sa_params,
                     &models,
@@ -509,11 +502,11 @@ pub fn compute_binding_energy(
                     break;
                 }
                 if frame_idx >= start_frame && (frame_idx - start_frame).is_multiple_of(stride) {
-                    let mut coords = slice_frame_to_complex(&coords, &complex_atom_indices);
+                    let mut coords = sub.extract_frame_coords(&coords)?;
                     // box_info is [a, b, c, alpha, beta, gamma]; lengths in Å
                     if let Some(box_info) = box_info {
                         let box_dims = [box_info[0], box_info[1], box_info[2]];
-                        reimage_complex(&mut coords, effective_complex_top.bonds(), box_dims);
+                        reimage_complex(&mut coords, sub.topology.bonds(), box_dims);
                     }
                     last_frame_coords = coords.clone();
                     batch.push(coords);
@@ -522,11 +515,11 @@ pub fn compute_binding_energy(
                         let batch_results = process_batch(
                             &batch,
                             global_frame_idx,
-                            &effective_complex_top,
+                            &sub.topology,
                             &receptor_top,
                             &ligand_top,
-                            &receptor_sel,
-                            &ligand_sel,
+                            &sub.receptor.sel,
+                            &sub.ligand.sel,
                             &config.solvation_method,
                             &config.sa_params,
                             &models,
@@ -543,11 +536,11 @@ pub fn compute_binding_energy(
                 let batch_results = process_batch(
                     &batch,
                     global_frame_idx,
-                    &effective_complex_top,
+                    &sub.topology,
                     &receptor_top,
                     &ligand_top,
-                    &receptor_sel,
-                    &ligand_sel,
+                    &sub.receptor.sel,
+                    &sub.ligand.sel,
                     &config.solvation_method,
                     &config.sa_params,
                     &models,
@@ -625,28 +618,21 @@ pub fn compute_binding_energy_single_frame(
         &config.receptor_residues,
         &config.ligand_residues,
     )?;
-    let effective_complex_top = sub.topology;
-    let complex_atom_indices = sub.complex_atom_indices;
-    let receptor_sel = sub.receptor_sel;
-    let ligand_sel = sub.ligand_sel;
-
-    let complex_coords = slice_frame_to_complex(coords, &complex_atom_indices);
-
-    let receptor_top = effective_complex_top.subset(&receptor_sel.atom_indices)?;
-    let ligand_top = effective_complex_top.subset(&ligand_sel.atom_indices)?;
+    let complex_coords = sub.extract_frame_coords(coords)?;
+    let (receptor_top, ligand_top) = sub.partner_topologies()?;
 
     let models = PrebuiltModels {
-        complex: MmModel::new(&effective_complex_top),
+        complex: MmModel::new(&sub.topology),
         receptor: MmModel::new(&receptor_top),
         ligand: MmModel::new(&ligand_top),
     };
 
     Ok(compute_frame_energy(
-        &effective_complex_top,
+        &sub.topology,
         &receptor_top,
         &ligand_top,
-        &receptor_sel.atom_indices,
-        &ligand_sel.atom_indices,
+        &sub.receptor.sel.atom_indices,
+        &sub.ligand.sel.atom_indices,
         &complex_coords,
         &config.solvation_method,
         &config.sa_params,

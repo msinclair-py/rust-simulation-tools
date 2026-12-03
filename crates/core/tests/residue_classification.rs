@@ -60,7 +60,9 @@ fn mobile_ions_match_mmpbsa_default_strip_mask_while_preserving_structural_ions(
         );
     }
 
-    for structural in ["ZN", "Zn+", "Zn2+", "CA", "Ca+", "Ca2+"] {
+    for structural in [
+        "ZN", "Zn+", "Zn2+", "CA", "Ca+", "Ca2+", "AG", "Ag", "PB", "HG", "V2+", "Ra",
+    ] {
         assert!(
             !is_mobile_ion_residue(structural),
             "{structural} should be preserved as a structural ion, not stripped as mobile"
@@ -71,7 +73,7 @@ fn mobile_ions_match_mmpbsa_default_strip_mask_while_preserving_structural_ions(
         );
     }
 
-    for solute_or_water in ["ALA", "WAT", "OPC", "PA", "PC", "PE", "PS"] {
+    for solute_or_water in ["ALA", "WAT", "OPC", "PA", "PC", "PE", "PS", "RA", "DA"] {
         assert!(!is_mobile_ion_residue(solute_or_water));
         assert!(!is_ion_residue(solute_or_water));
     }

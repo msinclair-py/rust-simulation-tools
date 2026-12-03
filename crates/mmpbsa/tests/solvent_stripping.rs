@@ -300,3 +300,66 @@ fn decomposition_strips_water_and_mobile_ions_preserving_original_residue_indice
         "expected error mentioning ligand, got: {err}"
     );
 }
+
+#[test]
+fn last_frame_coords_from_trajectory_works_directly_in_decomposition() {
+    let (top, coords) = solvated_complex_fixture();
+    let mdcrd_path = std::env::temp_dir().join(format!(
+        "rst_mmpbsa_last_frame_decomp_{}.mdcrd",
+        std::process::id()
+    ));
+    write_mdcrd(&mdcrd_path, &coords);
+
+    // Omit residue 1 (ZN, atom 2) and strip residues 3..=6 so complex_atom_indices
+    // is [0, 1, 3, 4] (non-contiguous!) while last_frame_coords has length 4.
+    let cfg = BindingConfig {
+        receptor_residues: vec![3, 0, 5],
+        ligand_residues: vec![4, 2, 6],
+        solvation_method: SolvationMethod::GB(GbParams::default()),
+        sa_params: SaParams::default(),
+        trajectory_format: TrajectoryFormat::Mdcrd { has_box: false },
+        stride: 1,
+        start_frame: 0,
+        end_frame: usize::MAX,
+    };
+    let traj = compute_binding_energy(&top, &mdcrd_path, &cfg).unwrap();
+    let _ = std::fs::remove_file(&mdcrd_path);
+    assert_eq!(traj.last_frame_coords.len(), 4);
+
+    let from_full = decompose_binding_energy(
+        &top,
+        &coords,
+        &cfg.receptor_residues,
+        &cfg.ligand_residues,
+        &GbParams::default(),
+        &SaParams::default(),
+    )
+    .unwrap();
+    let from_last_frame = decompose_binding_energy(
+        &top,
+        &traj.last_frame_coords,
+        &cfg.receptor_residues,
+        &cfg.ligand_residues,
+        &GbParams::default(),
+        &SaParams::default(),
+    )
+    .unwrap();
+
+    assert_eq!(from_last_frame.ligand_residues[0].residue_index, 2);
+    assert!(
+        (from_last_frame.ligand_residues[0].total() - from_full.ligand_residues[0].total()).abs()
+            < 1e-10
+    );
+
+    // Mismatched coordinate counts must return Err rather than panicking.
+    let bad_err = decompose_binding_energy(
+        &top,
+        &coords[..2],
+        &cfg.receptor_residues,
+        &cfg.ligand_residues,
+        &GbParams::default(),
+        &SaParams::default(),
+    )
+    .expect_err("wrong coordinate count must return Err");
+    assert!(bad_err.contains("coordinate"), "got: {bad_err}");
+}

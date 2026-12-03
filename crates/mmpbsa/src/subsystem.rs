@@ -21,34 +21,62 @@ pub fn extract_coords_into(coords: &[[f64; 3]], atom_indices: &[usize], buf: &mu
     buf.extend(atom_indices.iter().map(|&i| coords[i]));
 }
 
-/// Slice frame coordinates to only the complex atoms.
-/// If `complex_atom_indices` is `None`, returns the coordinates as-is.
-pub fn slice_frame_to_complex(
-    coords: &[[f64; 3]],
-    complex_atom_indices: &Option<Vec<usize>>,
-) -> Vec<[f64; 3]> {
-    match complex_atom_indices {
-        Some(indices) => extract_coords(coords, indices),
-        None => coords.to_vec(),
-    }
+/// One solute residue's 0-based index in the original [`Topology`] paired with
+/// its 0-based index in the extracted complex [`Topology`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MappedResidue {
+    pub original: usize,
+    pub complex: usize,
+}
+
+/// Atom selection and residue-index mapping for one binding partner
+/// (receptor or ligand) after stripping explicit water and mobile ions.
+pub(crate) struct PartnerSubsystem {
+    pub sel: AtomSelection,
+    pub residues: Vec<MappedResidue>,
 }
 
 /// Extracted complex sub-topology and remapped receptor/ligand selections
 /// after stripping explicit water and mobile ions.
 pub(crate) struct ComplexSubsystem {
     pub topology: Topology,
+    source_n_atoms: usize,
     /// `None` when the stripped complex covers all atoms in the input topology.
     pub complex_atom_indices: Option<Vec<usize>>,
-    pub receptor_sel: AtomSelection,
-    pub ligand_sel: AtomSelection,
-    /// Kept (non-water, non-mobile-ion) receptor residue indices in the original topology.
-    pub kept_receptor_residues: Vec<usize>,
-    /// Kept (non-water, non-mobile-ion) ligand residue indices in the original topology.
-    pub kept_ligand_residues: Vec<usize>,
-    /// Receptor residue indices numbered relative to `self.topology`.
-    pub remapped_receptor_residues: Vec<usize>,
-    /// Ligand residue indices numbered relative to `self.topology`.
-    pub remapped_ligand_residues: Vec<usize>,
+    pub receptor: PartnerSubsystem,
+    pub ligand: PartnerSubsystem,
+}
+
+impl ComplexSubsystem {
+    /// Sub-topologies `(receptor_top, ligand_top)` relative to `self.topology`.
+    pub fn partner_topologies(&self) -> Result<(Topology, Topology), String> {
+        let receptor_top = self.topology.subset(&self.receptor.sel.atom_indices)?;
+        let ligand_top = self.topology.subset(&self.ligand.sel.atom_indices)?;
+        Ok((receptor_top, ligand_top))
+    }
+
+    /// Extract complex coordinates from `coords`.
+    ///
+    /// Accepts either full-topology coordinates (`coords.len() == source_n_atoms`)
+    /// or pre-sliced complex coordinates (`coords.len() == self.topology.n_atoms()`,
+    /// such as [`crate::binding::BindingResult::last_frame_coords`]).
+    pub fn extract_frame_coords(&self, coords: &[[f64; 3]]) -> Result<Vec<[f64; 3]>, String> {
+        if coords.len() == self.source_n_atoms {
+            Ok(match &self.complex_atom_indices {
+                Some(indices) => extract_coords(coords, indices),
+                None => coords.to_vec(),
+            })
+        } else if coords.len() == self.topology.n_atoms() {
+            Ok(coords.to_vec())
+        } else {
+            Err(format!(
+                "coordinate count ({}) does not match topology atoms ({}) or stripped complex atoms ({})",
+                coords.len(),
+                self.source_n_atoms,
+                self.topology.n_atoms(),
+            ))
+        }
+    }
 }
 
 fn filter_solute_residues(
@@ -82,43 +110,56 @@ fn filter_solute_residues(
     Ok(kept)
 }
 
+fn build_partner(
+    complex_top: &Topology,
+    kept_residues: &[usize],
+    orig_to_complex_res: Option<&HashMap<usize, usize>>,
+) -> Result<PartnerSubsystem, String> {
+    let residues: Vec<MappedResidue> = kept_residues
+        .iter()
+        .map(|&original| MappedResidue {
+            original,
+            complex: orig_to_complex_res.map_or(original, |m| m[&original]),
+        })
+        .collect();
+    let complex_indices: Vec<usize> = residues.iter().map(|r| r.complex).collect();
+    let sel = complex_top.build_selection(&complex_indices)?;
+    Ok(PartnerSubsystem { sel, residues })
+}
+
 pub(crate) fn build_complex_subsystem(
     topology: &Topology,
     receptor_residues: &[usize],
     ligand_residues: &[usize],
 ) -> Result<ComplexSubsystem, String> {
-    let kept_receptor_residues = filter_solute_residues(topology, receptor_residues, "receptor")?;
-    let kept_ligand_residues = filter_solute_residues(topology, ligand_residues, "ligand")?;
+    let source_n_atoms = topology.n_atoms();
+    let kept_receptor = filter_solute_residues(topology, receptor_residues, "receptor")?;
+    let kept_ligand = filter_solute_residues(topology, ligand_residues, "ligand")?;
 
     let complex_residues: Vec<usize> = {
         let mut set = BTreeSet::new();
-        set.extend(kept_receptor_residues.iter().copied());
-        set.extend(kept_ligand_residues.iter().copied());
+        set.extend(kept_receptor.iter().copied());
+        set.extend(kept_ligand.iter().copied());
         set.into_iter().collect()
     };
 
     let complex_sel = topology.build_selection(&complex_residues)?;
 
-    if complex_sel.atom_indices.len() == topology.n_atoms() {
-        let receptor_sel = topology.build_selection(&kept_receptor_residues)?;
-        let ligand_sel = topology.build_selection(&kept_ligand_residues)?;
-        let remapped_receptor_residues = kept_receptor_residues.clone();
-        let remapped_ligand_residues = kept_ligand_residues.clone();
+    if complex_sel.atom_indices.len() == source_n_atoms {
+        let receptor = build_partner(topology, &kept_receptor, None)?;
+        let ligand = build_partner(topology, &kept_ligand, None)?;
         return Ok(ComplexSubsystem {
             topology: topology.clone(),
+            source_n_atoms,
             complex_atom_indices: None,
-            receptor_sel,
-            ligand_sel,
-            kept_receptor_residues,
-            kept_ligand_residues,
-            remapped_receptor_residues,
-            remapped_ligand_residues,
+            receptor,
+            ligand,
         });
     }
 
     log::info!(
         "Solvated topology detected ({} total atoms). Extracting complex sub-topology ({} atoms from {} solute residues).",
-        topology.n_atoms(),
+        source_n_atoms,
         complex_sel.atom_indices.len(),
         complex_residues.len(),
     );
@@ -130,26 +171,14 @@ pub(crate) fn build_complex_subsystem(
         .map(|(new, &orig)| (orig, new))
         .collect();
 
-    let remapped_receptor_residues: Vec<usize> = kept_receptor_residues
-        .iter()
-        .map(|r| orig_to_complex_res[r])
-        .collect();
-    let remapped_ligand_residues: Vec<usize> = kept_ligand_residues
-        .iter()
-        .map(|r| orig_to_complex_res[r])
-        .collect();
-
-    let receptor_sel = complex_top.build_selection(&remapped_receptor_residues)?;
-    let ligand_sel = complex_top.build_selection(&remapped_ligand_residues)?;
+    let receptor = build_partner(&complex_top, &kept_receptor, Some(&orig_to_complex_res))?;
+    let ligand = build_partner(&complex_top, &kept_ligand, Some(&orig_to_complex_res))?;
 
     Ok(ComplexSubsystem {
         topology: complex_top,
+        source_n_atoms,
         complex_atom_indices: Some(complex_sel.atom_indices),
-        receptor_sel,
-        ligand_sel,
-        kept_receptor_residues,
-        kept_ligand_residues,
-        remapped_receptor_residues,
-        remapped_ligand_residues,
+        receptor,
+        ligand,
     })
 }

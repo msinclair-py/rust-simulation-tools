@@ -7,7 +7,7 @@
 
 use crate::gb_energy::{GbEnergy, GbParams};
 use crate::sa_energy::{SaEnergy, SaParams};
-use crate::subsystem::{build_complex_subsystem, extract_coords, slice_frame_to_complex};
+use crate::subsystem::{build_complex_subsystem, extract_coords, PartnerSubsystem};
 use rst_core::topology::Topology;
 use rst_mm::{nonbonded, MmModel};
 use std::collections::HashMap;
@@ -114,6 +114,28 @@ pub fn decompose_binding_energy_with_precomputed(
     )
 }
 
+fn assemble_contributions(
+    partner: &PartnerSubsystem,
+    source_top: &Topology,
+    res_vdw: &HashMap<usize, f64>,
+    res_elec: &HashMap<usize, f64>,
+    res_gb: &HashMap<usize, f64>,
+    res_sa: &HashMap<usize, f64>,
+) -> Vec<ResidueContribution> {
+    partner
+        .residues
+        .iter()
+        .map(|mapped| ResidueContribution {
+            residue_index: mapped.original,
+            residue_label: source_top.residue_labels()[mapped.original].clone(),
+            vdw: *res_vdw.get(&mapped.complex).unwrap_or(&0.0),
+            elec: *res_elec.get(&mapped.complex).unwrap_or(&0.0),
+            polar: *res_gb.get(&mapped.complex).unwrap_or(&0.0),
+            sa: *res_sa.get(&mapped.complex).unwrap_or(&0.0),
+        })
+        .collect()
+}
+
 fn decompose_binding_energy_impl(
     complex_top: &Topology,
     coords: &[[f64; 3]],
@@ -124,15 +146,16 @@ fn decompose_binding_energy_impl(
     precomputed: Option<PrecomputedEnergies>,
 ) -> Result<DecompositionResult, String> {
     let sub = build_complex_subsystem(complex_top, receptor_residues, ligand_residues)?;
-    let complex_coords = slice_frame_to_complex(coords, &sub.complex_atom_indices);
-    let effective_complex_top = sub.topology;
-    let rec_sel = sub.receptor_sel;
-    let lig_sel = sub.ligand_sel;
+    let complex_coords = sub.extract_frame_coords(coords)?;
+    let (rec_sub_top, lig_sub_top) = sub.partner_topologies()?;
+    let effective_complex_top = &sub.topology;
+    let rec_sel = &sub.receptor.sel;
+    let lig_sel = &sub.ligand.sel;
 
     let atom_res = effective_complex_top.atom_residue_indices();
     // Exclusions and 1-4 scaling of the effective complex (not the original
     // solvated topology).
-    let mm = MmModel::new(&effective_complex_top);
+    let mm = MmModel::new(effective_complex_top);
     let q = effective_complex_top.charges();
 
     // Accumulate pairwise vdW + elec per residue (receptor↔ligand only)
@@ -150,7 +173,7 @@ fn decompose_binding_energy_impl(
                 continue;
             }
             let (vdw_e, elec_e, _) =
-                nonbonded::pair(&effective_complex_top, &mm, ri, li, r2, scaling);
+                nonbonded::pair(effective_complex_top, &mm, ri, li, r2, scaling);
 
             // Split equally between the two residues
             let res_ri = atom_res[ri];
@@ -162,12 +185,10 @@ fn decompose_binding_energy_impl(
         }
     }
 
-    // Extract subtopologies and coordinates for receptor and ligand (needed
-    // for both GB and SA when not using precomputed values, and also used
-    // later for SA per-atom distribution even with precomputed values).
-    let rec_sub_top = effective_complex_top.subset(&rec_sel.atom_indices)?;
+    // Extract coordinates for receptor and ligand (needed for both GB and SA
+    // when not using precomputed values, and also used later for SA per-atom
+    // distribution even with precomputed values).
     let rec_coords = extract_coords(&complex_coords, &rec_sel.atom_indices);
-    let lig_sub_top = effective_complex_top.subset(&lig_sel.atom_indices)?;
     let lig_coords = extract_coords(&complex_coords, &lig_sel.atom_indices);
 
     // GB decomposition: per-atom ΔGB = GB(complex) - GB(receptor/ligand)
@@ -180,7 +201,7 @@ fn decompose_binding_energy_impl(
         )
     } else {
         let complex_gb =
-            crate::gb_energy::compute_gb_energy(&effective_complex_top, &complex_coords, gb_params);
+            crate::gb_energy::compute_gb_energy(effective_complex_top, &complex_coords, gb_params);
         let rec_gb = crate::gb_energy::compute_gb_energy(&rec_sub_top, &rec_coords, gb_params);
         let lig_gb = crate::gb_energy::compute_gb_energy(&lig_sub_top, &lig_coords, gb_params);
         (complex_gb, rec_gb, lig_gb)
@@ -236,7 +257,7 @@ fn decompose_binding_energy_impl(
         (pre.complex_sa, pre.receptor_sa, pre.ligand_sa)
     } else {
         let complex_sa =
-            crate::sa_energy::compute_sa_energy(&effective_complex_top, &complex_coords, sa_params);
+            crate::sa_energy::compute_sa_energy(effective_complex_top, &complex_coords, sa_params);
         let rec_sa = crate::sa_energy::compute_sa_energy(&rec_sub_top, &rec_coords, sa_params);
         let lig_sa = crate::sa_energy::compute_sa_energy(&lig_sub_top, &lig_coords, sa_params);
         (complex_sa, rec_sa, lig_sa)
@@ -254,40 +275,23 @@ fn decompose_binding_energy_impl(
         *res_sa.entry(res).or_default() += sa_params.surface_tension * delta_sasa;
     }
 
-    // Assemble results - use kept original residue indices for output, and
-    // remapped indices for HashMap lookups (since the internal computations
-    // used the effective complex topology with remapped residue numbering)
-    let receptor_contributions: Vec<ResidueContribution> = sub
-        .kept_receptor_residues
-        .iter()
-        .zip(sub.remapped_receptor_residues.iter())
-        .map(|(&orig_r, &remapped_r)| ResidueContribution {
-            residue_index: orig_r,
-            residue_label: complex_top.residue_labels()[orig_r].clone(),
-            vdw: *res_vdw.get(&remapped_r).unwrap_or(&0.0),
-            elec: *res_elec.get(&remapped_r).unwrap_or(&0.0),
-            polar: *res_gb.get(&remapped_r).unwrap_or(&0.0),
-            sa: *res_sa.get(&remapped_r).unwrap_or(&0.0),
-        })
-        .collect();
-
-    let ligand_contributions: Vec<ResidueContribution> = sub
-        .kept_ligand_residues
-        .iter()
-        .zip(sub.remapped_ligand_residues.iter())
-        .map(|(&orig_r, &remapped_r)| ResidueContribution {
-            residue_index: orig_r,
-            residue_label: complex_top.residue_labels()[orig_r].clone(),
-            vdw: *res_vdw.get(&remapped_r).unwrap_or(&0.0),
-            elec: *res_elec.get(&remapped_r).unwrap_or(&0.0),
-            polar: *res_gb.get(&remapped_r).unwrap_or(&0.0),
-            sa: *res_sa.get(&remapped_r).unwrap_or(&0.0),
-        })
-        .collect();
-
     Ok(DecompositionResult {
-        receptor_residues: receptor_contributions,
-        ligand_residues: ligand_contributions,
+        receptor_residues: assemble_contributions(
+            &sub.receptor,
+            complex_top,
+            &res_vdw,
+            &res_elec,
+            &res_gb,
+            &res_sa,
+        ),
+        ligand_residues: assemble_contributions(
+            &sub.ligand,
+            complex_top,
+            &res_vdw,
+            &res_elec,
+            &res_gb,
+            &res_sa,
+        ),
     })
 }
 
