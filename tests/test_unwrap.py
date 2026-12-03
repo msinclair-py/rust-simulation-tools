@@ -166,6 +166,29 @@ class TestUnwrapSystem:
         assert np.allclose(unwrapped[0], trajectory[0]), \
             "Float32 coordinates should be handled correctly"
 
+    def test_mixed_float32_and_float64_dtypes(self):
+        """Test unwrapping across a boundary when trajectory and box have mixed f32/f64 dtypes."""
+        frames = [
+            [[9.0, 5.0, 5.0]],
+            [[0.2, 5.0, 5.0]],
+        ]
+        boxes = [[10.0, 10.0, 10.0], [10.0, 10.0, 10.0]]
+        expected_frame1 = np.array([[10.2, 5.0, 5.0]])
+
+        unwrapped_f64 = unwrap_system(
+            np.array(frames, dtype=np.float64),
+            np.array(boxes, dtype=np.float32),
+        )
+        assert unwrapped_f64.dtype == np.float64
+        np.testing.assert_allclose(unwrapped_f64[1], expected_frame1, atol=1e-5)
+
+        unwrapped_f32 = unwrap_system(
+            np.array(frames, dtype=np.float32),
+            np.array(boxes, dtype=np.float64),
+        )
+        assert unwrapped_f32.dtype == np.float32
+        np.testing.assert_allclose(unwrapped_f32[1], expected_frame1, atol=1e-5)
+
 
 if __name__ == '__main__':
     pytest.main([__file__, '-v', '--tb=short'])
