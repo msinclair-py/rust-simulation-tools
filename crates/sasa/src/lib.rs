@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use rayon::prelude::*;
+use rst_core::element::Element;
 use rst_core::topology::Topology;
 use rst_core::util::distance_squared;
 
@@ -311,33 +312,36 @@ impl SasaModel {
     }
 }
 
-/// Van der Waals radius in Å for a chemical element symbol.
-pub fn get_vdw_radius(element: &str) -> f64 {
-    match element.to_uppercase().as_str() {
-        "H" => 1.20,
-        "C" => 1.70,
-        "N" => 1.55,
-        "O" => 1.52,
-        "S" => 1.80,
-        "P" => 1.80,
-        "F" => 1.47,
-        "CL" => 1.75,
-        "BR" => 1.85,
-        "I" => 1.98,
-        "SE" => 1.90,
-        "B" => 1.92,
-        "SI" => 2.10,
-        "AS" => 1.85,
-        "HG" => 1.55,
-        "CU" => 1.40,
-        "ZN" => 1.39,
-        "MG" => 1.73,
-        "CA" => 2.31,
-        "FE" => 1.32,
-        "MN" => 1.61,
-        "K" => 2.75,
-        "NA" => 2.27,
-        _ => 1.70,
+/// Default van der Waals radius in Å (carbon, 1.70 Å) used when an element has no tabulated entry.
+pub const DEFAULT_VDW_RADIUS: f64 = 1.70;
+
+/// Tabulated Bondi van der Waals radius in Å for a known [`Element`], if present.
+pub fn vdw_radius(element: &Element) -> Option<f64> {
+    match element.atomic_number {
+        1 => Some(1.20),  // H
+        5 => Some(1.92),  // B
+        6 => Some(1.70),  // C
+        7 => Some(1.55),  // N
+        8 => Some(1.52),  // O
+        9 => Some(1.47),  // F
+        11 => Some(2.27), // Na
+        12 => Some(1.73), // Mg
+        14 => Some(2.10), // Si
+        15 => Some(1.80), // P
+        16 => Some(1.80), // S
+        17 => Some(1.75), // Cl
+        19 => Some(2.75), // K
+        20 => Some(2.31), // Ca
+        25 => Some(1.61), // Mn
+        26 => Some(1.32), // Fe
+        29 => Some(1.40), // Cu
+        30 => Some(1.39), // Zn
+        33 => Some(1.85), // As
+        34 => Some(1.90), // Se
+        35 => Some(1.85), // Br
+        53 => Some(1.98), // I
+        80 => Some(1.55), // Hg
+        _ => None,
     }
 }
 
@@ -435,13 +439,18 @@ mod tests {
 
     #[test]
     fn vdw_radii_and_fibonacci_sphere_match_expected_properties() {
-        assert_eq!(get_vdw_radius("C"), 1.70);
-        assert_eq!(get_vdw_radius("c"), 1.70);
-        assert_eq!(get_vdw_radius("N"), 1.55);
-        assert_eq!(get_vdw_radius("O"), 1.52);
-        assert_eq!(get_vdw_radius("H"), 1.20);
-        assert_eq!(get_vdw_radius("S"), 1.80);
-        assert_eq!(get_vdw_radius("UNKNOWN"), 1.70);
+        use rst_core::element::from_symbol;
+
+        assert_eq!(vdw_radius(from_symbol("C").unwrap()), Some(1.70));
+        assert_eq!(vdw_radius(from_symbol("c").unwrap()), Some(1.70));
+        assert_eq!(vdw_radius(from_symbol("N").unwrap()), Some(1.55));
+        assert_eq!(vdw_radius(from_symbol("O").unwrap()), Some(1.52));
+        assert_eq!(vdw_radius(from_symbol("H").unwrap()), Some(1.20));
+        assert_eq!(vdw_radius(from_symbol("S").unwrap()), Some(1.80));
+        assert_eq!(vdw_radius(from_symbol("As").unwrap()), Some(1.85));
+        assert_eq!(vdw_radius(from_symbol("Hg").unwrap()), Some(1.55));
+        assert_eq!(vdw_radius(from_symbol("He").unwrap()), None);
+        assert_eq!(DEFAULT_VDW_RADIUS, 1.70);
 
         let points = generate_fibonacci_sphere(100);
         assert_eq!(points.len(), 100);
