@@ -685,6 +685,7 @@ dependencies = [
  "rst-minimize",
  "rst-mm",
  "rst-mmpbsa",
+ "rst-sasa",
  "rst-tleap",
  "rustc-hash",
 ]
@@ -737,7 +738,17 @@ dependencies = [
  "rayon",
  "rst-core",
  "rst-mm",
+ "rst-sasa",
  "thiserror",
+]
+
+[[package]]
+name = "rst-sasa"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "rayon",
+ "rst-core",
 ]
 
 [[package]]

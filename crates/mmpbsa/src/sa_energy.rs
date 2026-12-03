@@ -2,10 +2,10 @@
 //!
 //! ΔG_nonpolar = γ · SASA + β
 //!
-//! Uses the Shrake-Rupley SASA engine from `rst_core::sasa`.
+//! Uses the Shrake-Rupley SASA evaluator from `rst_sasa`.
 
-use rst_core::sasa::SASAEngine;
 use rst_core::topology::Topology;
+use rst_sasa::{SasaConfig, SasaModel};
 
 /// Parameters for the SA non-polar solvation calculation.
 #[derive(Debug, Clone)]
@@ -31,6 +31,16 @@ impl Default for SaParams {
     }
 }
 
+impl SaParams {
+    /// SASA probe configuration for this non-polar solvation term.
+    pub fn sasa_config(&self) -> SasaConfig {
+        SasaConfig {
+            probe_radius: self.probe_radius,
+            n_sphere_points: self.n_sphere_points,
+        }
+    }
+}
+
 /// Result of SA energy calculation.
 #[derive(Debug, Clone)]
 pub struct SaEnergy {
@@ -49,17 +59,9 @@ pub struct SaEnergy {
 /// * `coords` - Atomic coordinates in Angstroms
 /// * `params` - SA calculation parameters
 pub fn compute_sa_energy(topology: &Topology, coords: &[[f64; 3]], params: &SaParams) -> SaEnergy {
-    let residue_indices = topology.atom_residue_indices();
+    let model = SasaModel::from_radii(topology.radii(), params.sasa_config());
 
-    let engine = SASAEngine::new(
-        coords,
-        topology.radii(),
-        &residue_indices,
-        params.probe_radius,
-        params.n_sphere_points,
-    );
-
-    let per_atom_sasa = engine.calculate_per_atom_sasa();
+    let per_atom_sasa = model.per_atom(coords);
     let total_sasa: f64 = per_atom_sasa.iter().sum();
     let total = params.surface_tension * total_sasa + params.offset;
 

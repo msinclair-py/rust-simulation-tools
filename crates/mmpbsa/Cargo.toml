@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 rst-core = { path = "../core" }
 rst-mm = { path = "../mm" }
+rst-sasa = { path = "../sasa" }
 rayon = "1.11.0"
 thiserror = "2"
 log = "0.4"

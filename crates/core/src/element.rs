@@ -52,11 +52,13 @@ static ELEMENTS: &[Element] = &[
     el("Ni", 28, 58.693),
     el("Cu", 29, 63.546),
     el("Zn", 30, 65.380),
+    el("As", 33, 74.922),
     el("Se", 34, 78.971),
     el("Br", 35, 79.904),
     el("Rb", 37, 85.468),
     el("I", 53, 126.904),
     el("Cs", 55, 132.905),
+    el("Hg", 80, 200.592),
 ];
 
 /// Look up an element by symbol.
@@ -124,5 +126,7 @@ mod tests {
         assert!((mass("C") - 12.011).abs() < 1e-9);
         assert!((mass("H") - 1.008).abs() < 1e-9);
         assert!((mass("Na") - 22.990).abs() < 1e-9);
+        assert_eq!(atomic_number("As"), 33);
+        assert_eq!(atomic_number("Hg"), 80);
     }
 }
