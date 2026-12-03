@@ -155,27 +155,36 @@ fn assert_system_matches_reference(name: &str, builder: &SystemBuilder, system: 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Parameterize the fixture's `pdb` with ff19SB (+ OPC when `water`) and compare
-/// sander's energies with the fixture's.
-fn assert_ff19sb_pdb_matches_reference(name: &str, pdb: &str, water: bool) {
+/// Parameterize the fixture's `pdb` using the force field configured by `load_ff`
+/// and compare sander's energies with the fixture's.
+fn assert_pdb_matches_reference(name: &str, pdb: &str, load_ff: impl FnOnce(&mut SystemBuilder)) {
     let fx = fixture(name);
     let mut builder = SystemBuilder::new();
-    builder.load_protein_ff19sb().unwrap();
-    if water {
-        builder.load_water_opc().unwrap();
-    }
+    load_ff(&mut builder);
     let system = builder.load_pdb(&fx.join(pdb)).unwrap();
     assert_system_matches_reference(name, &builder, &system);
 }
 
 #[test]
 fn ff19sb_peptide_energies_match_sander() {
-    assert_ff19sb_pdb_matches_reference("ff19sb_peptide", "peptide.pdb", false);
+    assert_pdb_matches_reference("ff19sb_peptide", "peptide.pdb", |b| {
+        b.load_protein_ff19sb().unwrap();
+    });
 }
 
 #[test]
 fn solvated_peptide_energies_match_sander() {
-    assert_ff19sb_pdb_matches_reference("solvated_peptide", "solvated.pdb", true);
+    assert_pdb_matches_reference("solvated_peptide", "solvated.pdb", |b| {
+        b.load_protein_ff19sb().unwrap();
+        b.load_water_opc().unwrap();
+    });
+}
+
+#[test]
+fn lipid21_popc_energies_match_sander() {
+    assert_pdb_matches_reference("lipid21_popc", "popc.pdb", |b| {
+        b.load_lipid21().unwrap();
+    });
 }
 
 #[test]

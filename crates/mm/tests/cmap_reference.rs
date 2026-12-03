@@ -63,7 +63,6 @@ fn cmap_energy_matches_sander_on_every_tleap_reference_fixture() {
     for dir in dirs {
         let name = dir.file_name().unwrap().to_string_lossy();
         let (top, coords, want_cmap) = load_fixture(&dir);
-        assert!(!top.cmaps().is_empty(), "{name} has no CMAP terms");
         let got_cmap = MmModel::new(&top).energy(&top, &coords).cmap;
         assert!(
             (got_cmap - want_cmap).abs() <= 1e-4,
