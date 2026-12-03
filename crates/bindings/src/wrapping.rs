@@ -10,19 +10,22 @@ use rst_core::trajectory::dcd::FrameRange;
 use rst_core::wrapping::{unwrap_dcd, unwrap_system, UnwrapDcdError};
 
 use crate::{
-    array3_to_trajectory, box_lengths_angstrom_to_nm, coords_angstrom_to_nm, trajectory_to_array3,
+    array2_to_coords, array3_to_trajectory, box_lengths_angstrom_to_nm, coords_angstrom_to_nm,
+    trajectory_to_array3,
 };
 
 fn extract_f32_or_f64<'py, D: ndarray::Dimension>(
     py: Python<'py>,
     arr: &Bound<'py, numpy::PyUntypedArray>,
-) -> PyResult<numpy::PyReadonlyArray<'py, f64, D>> {
-    if arr.dtype().is_equiv_to(&numpy::dtype::<f32>(py)) {
+) -> PyResult<(numpy::PyReadonlyArray<'py, f64, D>, bool)> {
+    let is_f32 = arr.dtype().is_equiv_to(&numpy::dtype::<f32>(py));
+    let extracted = if is_f32 {
         arr.call_method1("astype", (numpy::dtype::<f64>(py),))?
-            .extract()
+            .extract()?
     } else {
-        arr.extract()
-    }
+        arr.extract()?
+    };
+    Ok((extracted, is_f32))
 }
 
 #[pyfunction]
@@ -33,20 +36,22 @@ fn unwrap_system_py<'py>(
     box_dimensions: &Bound<'py, numpy::PyUntypedArray>,
     #[allow(unused_variables)] fragment_indices: Option<PyReadonlyArray1<'py, i64>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let is_f32 = trajectory.dtype().is_equiv_to(&numpy::dtype::<f32>(py));
-
-    let traj_f64: PyReadonlyArray3<'py, f64> = extract_f32_or_f64(py, trajectory)?;
-    let box_f64: PyReadonlyArray2<'py, f64> = extract_f32_or_f64(py, box_dimensions)?;
+    let (traj_f64, is_f32): (PyReadonlyArray3<'py, f64>, bool) =
+        extract_f32_or_f64(py, trajectory)?;
+    let (box_f64, _): (PyReadonlyArray2<'py, f64>, bool) = extract_f32_or_f64(py, box_dimensions)?;
 
     let traj_arr = traj_f64.as_array();
     let box_arr = box_f64.as_array();
-    let n_frames = traj_arr.shape()[0];
+    if box_arr.shape()[1] != 3 {
+        return Err(PyValueError::new_err(format!(
+            "Expected box_dimensions shape (n_frames, 3), got ({}, {})",
+            box_arr.shape()[0],
+            box_arr.shape()[1]
+        )));
+    }
 
     let traj_vec = array3_to_trajectory(&traj_arr);
-
-    let box_vec: Vec<[f64; 3]> = (0..n_frames)
-        .map(|i| [box_arr[[i, 0]], box_arr[[i, 1]], box_arr[[i, 2]]])
-        .collect();
+    let box_vec = array2_to_coords(&box_arr);
 
     let unwrapped = unwrap_system(&traj_vec, &box_vec).map_err(PyValueError::new_err)?;
 

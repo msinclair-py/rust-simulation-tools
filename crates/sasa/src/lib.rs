@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use rayon::prelude::*;
-use rst_core::element::Element;
+use rst_core::element::{self, Element};
 use rst_core::topology::Topology;
 use rst_core::util::distance_squared;
 
@@ -20,6 +20,15 @@ pub struct SasaConfig {
     pub probe_radius: f64,
     /// Number of Fibonacci sphere test points per atom (default: 960).
     pub n_sphere_points: usize,
+}
+
+impl SasaConfig {
+    pub fn new(probe_radius: f64, n_sphere_points: usize) -> Self {
+        Self {
+            probe_radius,
+            n_sphere_points,
+        }
+    }
 }
 
 impl Default for SasaConfig {
@@ -345,6 +354,14 @@ pub fn vdw_radius(element: &Element) -> Option<f64> {
     }
 }
 
+/// Van der Waals radius in Å for an element symbol (case-insensitive),
+/// falling back to [`DEFAULT_VDW_RADIUS`] when unknown or untabulated.
+pub fn vdw_radius_from_symbol(symbol: &str) -> f64 {
+    element::from_symbol(symbol)
+        .and_then(vdw_radius)
+        .unwrap_or(DEFAULT_VDW_RADIUS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,6 +467,9 @@ mod tests {
         assert_eq!(vdw_radius(from_symbol("As").unwrap()), Some(1.85));
         assert_eq!(vdw_radius(from_symbol("Hg").unwrap()), Some(1.55));
         assert_eq!(vdw_radius(from_symbol("He").unwrap()), None);
+        assert_eq!(vdw_radius_from_symbol("c"), 1.70);
+        assert_eq!(vdw_radius_from_symbol("He"), DEFAULT_VDW_RADIUS);
+        assert_eq!(vdw_radius_from_symbol("UNKNOWN"), DEFAULT_VDW_RADIUS);
         assert_eq!(DEFAULT_VDW_RADIUS, 1.70);
 
         let points = generate_fibonacci_sphere(100);

@@ -1,23 +1,21 @@
-// Historical unit exception (cf. ADR-0002): the standalone Python SASA entry
-// points (`calculate_sasa*`, `compute_sasa*_from_topology`, `get_vdw_radius`)
-// take coordinates, radii, and `probe_radius=1.4` in Å and return Å² so
-// existing callers are not silently broken.
-
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use rst_core::element;
-use rst_sasa::{vdw_radius, FrameSasa, SasaConfig, SasaModel, DEFAULT_VDW_RADIUS};
+use rst_sasa::{vdw_radius_from_symbol, FrameSasa, SasaConfig, SasaModel};
 
 use crate::{array2_to_coords, array3_to_trajectory, PyTopology};
+
+fn to_f64_vec(arr: PyReadonlyArray1<'_, f64>) -> Vec<f64> {
+    arr.as_array().iter().copied().collect()
+}
 
 fn sasa_model_from_arrays(
     radii: PyReadonlyArray1<'_, f64>,
     residue_indices: PyReadonlyArray1<'_, i64>,
     config: SasaConfig,
 ) -> SasaModel {
-    let radii_vec: Vec<f64> = radii.as_array().iter().copied().collect();
+    let radii_vec = to_f64_vec(radii);
     let res_idx: Vec<usize> = residue_indices
         .as_array()
         .iter()
@@ -63,12 +61,6 @@ fn trajectory_sasa_to_pydict<'py>(
     Ok(result)
 }
 
-fn vdw_radius_from_symbol(symbol: &str) -> f64 {
-    element::from_symbol(symbol)
-        .and_then(vdw_radius)
-        .unwrap_or(DEFAULT_VDW_RADIUS)
-}
-
 #[pyfunction]
 #[pyo3(signature = (coordinates, radii, residue_indices, probe_radius=1.4, n_sphere_points=960))]
 fn calculate_sasa<'py>(
@@ -83,10 +75,7 @@ fn calculate_sasa<'py>(
     let model = sasa_model_from_arrays(
         radii,
         residue_indices,
-        SasaConfig {
-            probe_radius,
-            n_sphere_points,
-        },
+        SasaConfig::new(probe_radius, n_sphere_points),
     );
     frame_sasa_to_pydict(py, model.evaluate(&coords))
 }
@@ -105,10 +94,7 @@ fn calculate_sasa_trajectory<'py>(
     let model = sasa_model_from_arrays(
         radii,
         residue_indices,
-        SasaConfig {
-            probe_radius,
-            n_sphere_points,
-        },
+        SasaConfig::new(probe_radius, n_sphere_points),
     );
     trajectory_sasa_to_pydict(py, model.evaluate_trajectory(&traj))
 }
@@ -127,10 +113,7 @@ fn calculate_residue_sasa<'py>(
     let model = sasa_model_from_arrays(
         radii,
         residue_indices,
-        SasaConfig {
-            probe_radius,
-            n_sphere_points,
-        },
+        SasaConfig::new(probe_radius, n_sphere_points),
     );
     Ok(PyArray1::from_vec(py, model.per_residue(&coords)))
 }
@@ -144,14 +127,8 @@ fn calculate_total_sasa(
     n_sphere_points: usize,
 ) -> PyResult<f64> {
     let coords = array2_to_coords(&coordinates.as_array());
-    let radii_vec: Vec<f64> = radii.as_array().iter().copied().collect();
-    let model = SasaModel::from_radii(
-        &radii_vec,
-        SasaConfig {
-            probe_radius,
-            n_sphere_points,
-        },
-    );
+    let radii_vec = to_f64_vec(radii);
+    let model = SasaModel::from_radii(&radii_vec, SasaConfig::new(probe_radius, n_sphere_points));
     Ok(model.total(&coords))
 }
 
@@ -171,10 +148,7 @@ fn compute_sasa_from_topology_py<'py>(
     let coords = array2_to_coords(&coordinates.as_array());
     let model = SasaModel::from_topology(
         &topology.inner,
-        SasaConfig {
-            probe_radius,
-            n_sphere_points,
-        },
+        SasaConfig::new(probe_radius, n_sphere_points),
     );
     frame_sasa_to_pydict(py, model.evaluate(&coords))
 }
@@ -195,10 +169,7 @@ fn compute_sasa_trajectory_from_topology_py<'py>(
     let traj = array3_to_trajectory(&trajectory.as_array());
     let model = SasaModel::from_topology(
         &topology.inner,
-        SasaConfig {
-            probe_radius,
-            n_sphere_points,
-        },
+        SasaConfig::new(probe_radius, n_sphere_points),
     );
     trajectory_sasa_to_pydict(py, model.evaluate_trajectory(&traj))
 }
