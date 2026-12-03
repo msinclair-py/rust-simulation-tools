@@ -31,12 +31,6 @@ fn in_rigid_water(system: &System, atom: usize) -> bool {
     system.residues[system.atoms[atom].residue_idx].is_water()
 }
 
-/// Residue names recognized as monatomic ions.
-const ION_RESIDUES: &[&str] = &[
-    "Na+", "Cl-", "K+", "Mg+", "Ca+", "Zn+", "Li+", "Rb+", "Cs+", "F-", "Br-", "I-", "NA", "CL",
-    "MG", "ZN", "CA", "LI", "RB", "CS",
-];
-
 // ---------------------------------------------------------------------------
 // Helper types for parameter deduplication
 // ---------------------------------------------------------------------------
@@ -862,7 +856,7 @@ fn find_first_solvent_molecule(system: &System, molecules: &[crate::system::Mole
 
 /// Check whether a residue name corresponds to solvent or an ion.
 fn is_solvent_or_ion(res: &crate::system::Residue) -> bool {
-    res.is_water() || ION_RESIDUES.contains(&res.name.as_str())
+    res.is_water() || rst_core::residues::is_ion_residue(&res.name)
 }
 
 // ===========================================================================
