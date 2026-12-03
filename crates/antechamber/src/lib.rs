@@ -141,6 +141,8 @@ pub enum LigandFileError {
     Empty,
     /// The antechamber pipeline rejected the molecule.
     Parameterize(String),
+    /// The output mol2 file could not be written.
+    Write(String),
 }
 
 impl std::fmt::Display for LigandFileError {
@@ -150,7 +152,7 @@ impl std::fmt::Display for LigandFileError {
                 f,
                 "Unsupported ligand format '{ext}'. Use .sdf, .mol, or .mol2"
             ),
-            Self::Read(msg) | Self::Parameterize(msg) => f.write_str(msg),
+            Self::Read(msg) | Self::Parameterize(msg) | Self::Write(msg) => f.write_str(msg),
             Self::Empty => f.write_str("No molecules found in ligand file"),
         }
     }
@@ -187,6 +189,18 @@ pub fn parameterize_file(
 ) -> Result<AntechamberResult, LigandFileError> {
     let mol = read_ligand(path)?;
     run_antechamber(mol, config).map_err(LigandFileError::Parameterize)
+}
+
+/// Read a ligand file, run the antechamber pipeline, and write the result as a mol2 file.
+pub fn parameterize_file_to_mol2(
+    input_path: &std::path::Path,
+    output_path: &std::path::Path,
+    config: &AntechamberConfig,
+) -> Result<rst_core::mol2::Mol2Molecule, LigandFileError> {
+    let result = parameterize_file(input_path, config)?;
+    let mol2 = to_mol2(&result);
+    rst_core::mol2::write_mol2_file(&mol2, output_path).map_err(LigandFileError::Write)?;
+    Ok(mol2)
 }
 
 /// Convert an antechamber result to a mol2 molecule for output.

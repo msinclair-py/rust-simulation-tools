@@ -186,3 +186,12 @@ fn lipid21_popc_energies_match_sander() {
         b.load_lipid21().unwrap();
     });
 }
+
+#[test]
+fn gaff2_ligand_energies_match_sander() {
+    let fx = fixture("gaff2_ligand");
+    let mut builder = SystemBuilder::new();
+    builder.load_gaff2().unwrap();
+    let system = builder.load_mol2(&fx.join("aspirin.mol2")).unwrap();
+    assert_system_matches_reference("gaff2_ligand", &builder, &system);
+}

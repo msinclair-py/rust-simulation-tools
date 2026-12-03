@@ -13,7 +13,20 @@ fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../tleap/tests/fixtures")
 }
 
-fn load_fixture_with_top(dir: &Path, top: Topology) -> (Topology, Vec<[f64; 3]>, f64) {
+fn read_reference_cmap(dir: &Path) -> Option<f64> {
+    let energies =
+        std::fs::read_to_string(dir.join("reference.energies")).expect("read reference.energies");
+    energies
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .find_map(|l| {
+            let (name, val) = l.split_once('=')?;
+            (name.trim() == "CMAP").then(|| val.trim().parse().expect("numeric CMAP"))
+        })
+}
+
+fn load_fixture(dir: &Path) -> (Topology, Vec<[f64; 3]>, f64) {
+    let top = parse_prmtop(dir.join("reference.prmtop")).expect("parse reference.prmtop");
     let pdb_path = std::fs::read_dir(dir)
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -29,22 +42,9 @@ fn load_fixture_with_top(dir: &Path, top: Topology) -> (Topology, Vec<[f64; 3]>,
         dir.display()
     );
 
-    let energies =
-        std::fs::read_to_string(dir.join("reference.energies")).expect("read reference.energies");
-    let want_cmap: f64 = energies
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .find_map(|l| {
-            let (name, val) = l.split_once('=')?;
-            (name.trim() == "CMAP").then(|| val.trim().parse().expect("numeric CMAP"))
-        })
+    let want_cmap = read_reference_cmap(dir)
         .unwrap_or_else(|| panic!("no CMAP line in {}/reference.energies", dir.display()));
     (top, coords, want_cmap)
-}
-
-fn load_fixture(dir: &Path) -> (Topology, Vec<[f64; 3]>, f64) {
-    let top = parse_prmtop(dir.join("reference.prmtop")).expect("parse reference.prmtop");
-    load_fixture_with_top(dir, top)
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn cmap_energy_matches_sander_on_every_tleap_reference_fixture() {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(fixtures_dir())
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.join("reference.energies").is_file())
+        .filter(|p| p.join("reference.energies").is_file() && read_reference_cmap(p).is_some())
         .collect();
     dirs.sort();
     assert!(
@@ -60,25 +60,15 @@ fn cmap_energy_matches_sander_on_every_tleap_reference_fixture() {
         "expected at least ff19sb_peptide and solvated_peptide, found {dirs:?}"
     );
 
-    let mut tested = 0;
     for dir in dirs {
-        let top = parse_prmtop(dir.join("reference.prmtop")).expect("parse reference.prmtop");
-        if top.cmaps().is_empty() {
-            continue;
-        }
-        tested += 1;
         let name = dir.file_name().unwrap().to_string_lossy();
-        let (top, coords, want_cmap) = load_fixture_with_top(&dir, top);
+        let (top, coords, want_cmap) = load_fixture(&dir);
         let got_cmap = MmModel::new(&top).energy(&top, &coords).cmap;
         assert!(
             (got_cmap - want_cmap).abs() <= 1e-4,
             "{name}: got CMAP {got_cmap:.6}, sander reference {want_cmap:.6}"
         );
     }
-    assert!(
-        tested >= 2,
-        "expected at least 2 CMAP fixtures, tested {tested}"
-    );
 }
 
 #[test]
