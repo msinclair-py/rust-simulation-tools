@@ -58,6 +58,41 @@ pub(crate) fn parse_four_types(line: &str) -> Option<(String, String, String, St
     Some((t1, t2, t3, t4))
 }
 
+/// Extract optional `SCEE=<f64>` and `SCNB=<f64>` tokens from trailing fields
+/// of a dihedral or improper parameter line, falling back to the provided defaults.
+pub(crate) fn parse_scaling_factors(
+    tokens: &[&str],
+    default_scee: f64,
+    default_scnb: f64,
+) -> (f64, f64) {
+    let mut scee = default_scee;
+    let mut scnb = default_scnb;
+    let mut iter = tokens.iter().copied();
+    while let Some(tok) = iter.next() {
+        let Some((key, val)) = tok.split_once('=') else {
+            continue;
+        };
+        let raw = if val.is_empty() {
+            match iter.next() {
+                Some(next) => next,
+                None => continue,
+            }
+        } else {
+            val
+        };
+        if key.eq_ignore_ascii_case("SCEE") {
+            if let Ok(v) = raw.parse::<f64>() {
+                scee = v;
+            }
+        } else if key.eq_ignore_ascii_case("SCNB") {
+            if let Ok(v) = raw.parse::<f64>() {
+                scnb = v;
+            }
+        }
+    }
+    (scee, scnb)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

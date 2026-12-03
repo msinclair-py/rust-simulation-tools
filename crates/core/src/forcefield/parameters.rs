@@ -65,6 +65,10 @@ pub struct DihedralTerm {
     pub periodicity: f64,
     /// Phase angle gamma in degrees
     pub phase: f64,
+    /// 1-4 electrostatic scaling factor (divide by this).
+    pub scee: f64,
+    /// 1-4 van der Waals scaling factor (divide by this).
+    pub scnb: f64,
 }
 
 /// Dihedral (torsion) parameters.
@@ -107,6 +111,10 @@ pub struct ImproperParam {
     pub periodicity: f64,
     /// Phase angle in degrees
     pub phase: f64,
+    /// 1-4 electrostatic scaling factor (divide by this).
+    pub scee: f64,
+    /// 1-4 van der Waals scaling factor (divide by this).
+    pub scnb: f64,
 }
 
 /// Lennard-Jones (van der Waals) parameters for a single atom type.
@@ -403,6 +411,8 @@ mod tests {
                     force_constant: k,
                     periodicity: n,
                     phase: 0.0,
+                    scee: 1.2,
+                    scnb: 2.0,
                 })
                 .collect(),
         }
@@ -417,6 +427,8 @@ mod tests {
             force_constant: k,
             periodicity: 2.0,
             phase: 180.0,
+            scee: 1.2,
+            scnb: 2.0,
         }
     }
 

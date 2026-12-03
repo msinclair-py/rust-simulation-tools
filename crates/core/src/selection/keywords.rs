@@ -14,10 +14,7 @@ pub const PROTEIN_RESIDUES: &[&str] = &[
     "ACE", "NME", "NHE",
 ];
 
-/// Water residue names.
-pub const WATER_RESIDUES: &[&str] = &[
-    "WAT", "HOH", "TIP3", "T3P", "SPC", "TIP4", "TP4", "TIP5", "T5P",
-];
+pub use crate::residues::{is_water_residue, WATER_RESIDUES};
 
 /// Backbone atom names.
 pub const BACKBONE_ATOMS: &[&str] = &["N", "CA", "C", "O", "H", "HA"];
@@ -26,14 +23,6 @@ pub const BACKBONE_ATOMS: &[&str] = &["N", "CA", "C", "O", "H", "HA"];
 pub fn is_protein_residue(name: &str) -> bool {
     let trimmed = name.trim();
     PROTEIN_RESIDUES
-        .iter()
-        .any(|&r| r.eq_ignore_ascii_case(trimmed))
-}
-
-/// Check if a residue name is a water residue.
-pub fn is_water_residue(name: &str) -> bool {
-    let trimmed = name.trim();
-    WATER_RESIDUES
         .iter()
         .any(|&r| r.eq_ignore_ascii_case(trimmed))
 }

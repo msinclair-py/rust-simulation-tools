@@ -66,13 +66,10 @@ pub struct Residue {
     pub atom_range: std::ops::Range<usize>,
 }
 
-/// Residue names of water models; water is rigid and kept last.
-const WATER_RESIDUES: &[&str] = &["WAT", "HOH", "TIP", "TP3", "TP4", "TP5", "OPC", "SPC"];
-
 impl Residue {
     /// Whether this residue is a water molecule.
     pub fn is_water(&self) -> bool {
-        WATER_RESIDUES.contains(&self.name.as_str())
+        rst_core::residues::is_water_residue(&self.name)
     }
 }
 

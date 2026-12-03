@@ -25,23 +25,11 @@ use rst_core::topology::{
 /// Degrees-to-radians conversion factor.
 const DEG_TO_RAD: f64 = std::f64::consts::PI / 180.0;
 
-/// Default 1-4 electrostatic scaling factor for ff19SB.
-const DEFAULT_SCEE: f64 = 1.2;
-
-/// Default 1-4 van der Waals scaling factor for ff19SB.
-const DEFAULT_SCNB: f64 = 2.0;
-
 /// Whether an atom belongs to a (rigid) water residue. Angles and torsions
 /// never leave a water molecule, so checking one atom is enough.
 fn in_rigid_water(system: &System, atom: usize) -> bool {
     system.residues[system.atoms[atom].residue_idx].is_water()
 }
-
-/// Residue names recognized as monatomic ions.
-const ION_RESIDUES: &[&str] = &[
-    "Na+", "Cl-", "K+", "Mg+", "Ca+", "Zn+", "Li+", "Rb+", "Cs+", "F-", "Br-", "I-", "NA", "CL",
-    "MG", "ZN", "CA", "LI", "RB", "CS",
-];
 
 // ---------------------------------------------------------------------------
 // Helper types for parameter deduplication
@@ -559,17 +547,6 @@ fn resolve_dihedral_params(
     let mut dihedral_type_map: HashMap<String, usize> = HashMap::new();
     let mut resolved: Vec<ResolvedDihedral> = Vec::new();
 
-    let global_scee = if ff_params.scee > 0.0 {
-        ff_params.scee
-    } else {
-        DEFAULT_SCEE
-    };
-    let global_scnb = if ff_params.scnb > 0.0 {
-        ff_params.scnb
-    } else {
-        DEFAULT_SCNB
-    };
-
     for &(i, j, k, l) in dihedrals {
         let t1 = &system.atoms[i].atom_type;
         let t2 = &system.atoms[j].atom_type;
@@ -590,7 +567,7 @@ fn resolve_dihedral_params(
                 let effective_fc = term.force_constant / divider;
                 let key = format!(
                     "{:.6}_{:.1}_{:.6}_{:.4}_{:.4}",
-                    effective_fc, term.periodicity, term.phase, global_scee, global_scnb,
+                    effective_fc, term.periodicity, term.phase, term.scee, term.scnb,
                 );
                 let type_idx = *dihedral_type_map.entry(key).or_insert_with(|| {
                     let idx = dihedral_types.len();
@@ -598,8 +575,8 @@ fn resolve_dihedral_params(
                         force_constant: effective_fc,
                         periodicity: term.periodicity,
                         phase: term.phase * DEG_TO_RAD,
-                        scee: global_scee,
-                        scnb: global_scnb,
+                        scee: term.scee,
+                        scnb: term.scnb,
                     });
                     idx
                 });
@@ -633,17 +610,6 @@ fn resolve_improper_params(
     let mut imp_type_map: HashMap<String, usize> = HashMap::new();
     let mut resolved: Vec<ResolvedImproper> = Vec::new();
 
-    let global_scee = if ff_params.scee > 0.0 {
-        ff_params.scee
-    } else {
-        DEFAULT_SCEE
-    };
-    let global_scnb = if ff_params.scnb > 0.0 {
-        ff_params.scnb
-    } else {
-        DEFAULT_SCNB
-    };
-
     for &(i, j, k, l) in impropers {
         let t1 = &system.atoms[i].atom_type;
         let t2 = &system.atoms[j].atom_type;
@@ -658,7 +624,7 @@ fn resolve_improper_params(
 
         let key = format!(
             "{:.6}_{:.1}_{:.6}_{:.4}_{:.4}",
-            param.force_constant, param.periodicity, param.phase, global_scee, global_scnb,
+            param.force_constant, param.periodicity, param.phase, param.scee, param.scnb,
         );
         let type_idx = *imp_type_map.entry(key).or_insert_with(|| {
             let idx = imp_types.len();
@@ -666,8 +632,8 @@ fn resolve_improper_params(
                 force_constant: param.force_constant,
                 periodicity: param.periodicity,
                 phase: param.phase * DEG_TO_RAD,
-                scee: global_scee,
-                scnb: global_scnb,
+                scee: param.scee,
+                scnb: param.scnb,
             });
             idx
         });
@@ -890,7 +856,7 @@ fn find_first_solvent_molecule(system: &System, molecules: &[crate::system::Mole
 
 /// Check whether a residue name corresponds to solvent or an ion.
 fn is_solvent_or_ion(res: &crate::system::Residue) -> bool {
-    res.is_water() || ION_RESIDUES.contains(&res.name.as_str())
+    res.is_water() || rst_core::residues::is_ion_residue(&res.name)
 }
 
 // ===========================================================================
@@ -1134,5 +1100,64 @@ HA  1.4590  0.0150
                 ["CG2", "CE2", "CD2", "HD2"].map(str::to_string),
             ]
         );
+    }
+
+    #[test]
+    fn build_topology_carries_per_dihedral_scee_scnb_onto_types_and_14_pairs() {
+        let frcmod = "\
+test per-dihedral scaling
+MASS
+cD  12.01
+cA  12.01
+
+BOND
+cD-cD  300.0  1.52
+cD-cA  300.0  1.52
+
+ANGLE
+cD-cD-cD  60.0  109.5
+cD-cD-cA  60.0  109.5
+
+DIHE
+cD-cD-cD-cD    1    0.100    0.000   3.0    SCEE=1.2 SCNB=6.0
+cD-cD-cD-cA    1    0.100    0.000   3.0
+
+NONBON
+cD  1.9080  0.1094
+cA  1.9080  0.1094
+";
+        let params = parse_frcmod(frcmod).expect("parse frcmod");
+
+        let mut sys = System::new();
+        sys.add_residue(
+            "LIP",
+            'A',
+            1,
+            vec![
+                make_atom("C1", "cD", "C"),
+                make_atom("C2", "cD", "C"),
+                make_atom("C3", "cD", "C"),
+                make_atom("C4", "cD", "C"),
+                make_atom("C5", "cA", "C"),
+            ],
+            vec![(0, 1), (1, 2), (2, 3), (3, 4)],
+        );
+
+        let top = build_topology(&sys, &params, "test").expect("build topology");
+        assert_eq!(top.dihedral_types().len(), 2);
+
+        let pair_03 = top
+            .pairs_14()
+            .iter()
+            .find(|p| (p.i, p.j) == (0, 3))
+            .expect("1-4 pair (0, 3)");
+        assert_eq!((pair_03.scee, pair_03.scnb), (1.2, 6.0));
+
+        let pair_14 = top
+            .pairs_14()
+            .iter()
+            .find(|p| (p.i, p.j) == (1, 4))
+            .expect("1-4 pair (1, 4)");
+        assert_eq!((pair_14.scee, pair_14.scnb), (1.2, 2.0));
     }
 }
