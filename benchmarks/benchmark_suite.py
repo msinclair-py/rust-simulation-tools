@@ -450,7 +450,7 @@ def benchmark_fingerprint(bench: Benchmark) -> BenchmarkGroup:
         return group
 
     traj = md.load(str(dcd_path), top=str(top_path))
-    coords = (traj.xyz * 10.0).astype(np.float64)  # nm to Angstrom
+    coords = traj.xyz  # Keep in nm for fingerprints
 
     # Get residue info (simplified - use last residue as ligand)
     n_residues = traj.n_residues

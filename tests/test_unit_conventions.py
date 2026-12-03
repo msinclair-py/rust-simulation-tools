@@ -30,6 +30,7 @@ from rust_simulation_tools import (
     compute_sasa_trajectory_from_topology,
     decompose_binding_energy,
     get_radii_array,
+    interaction_entropy,
     kabsch_align,
     minimize,
     quasi_harmonic_entropy,
@@ -183,75 +184,124 @@ class TestReaderUnitsSeam:
         np.testing.assert_allclose(unwrapped, via_unwrap_system, atol=1e-5)
 
 
+def read_single_frame_all_readers(
+    tmp_path: Path, stem: str, coords: np.ndarray
+) -> tuple[tuple[Path, Path, Path], tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Write `coords` (Å) to inpcrd, dcd, and mdcrd and read one frame back from each."""
+    inpcrd_path = write_inpcrd(tmp_path / f"{stem}.inpcrd", coords)
+    dcd_path = write_dcd(tmp_path / f"{stem}.dcd", [coords])
+    mdcrd_path = write_mdcrd(tmp_path / f"{stem}.mdcrd", [coords])
+    frames = (
+        read_inpcrd(str(inpcrd_path))[0],
+        DcdReader(str(dcd_path)).read_frame()[0],
+        next(MdcrdReader(str(mdcrd_path), n_atoms=len(coords), has_box=False)),
+    )
+    return (inpcrd_path, dcd_path, mdcrd_path), frames
+
+
+def write_prmtop_sections(
+    path: Path,
+    title: str,
+    pointers: dict[int, int],
+    sections: list[tuple[str, str, str]],
+) -> Path:
+    """Write a minimal AMBER prmtop from pointer overrides and `(flag, fmt, body)` tuples."""
+    ptr = [0] * 28
+    for idx, val in pointers.items():
+        ptr[idx] = val
+    ptr_lines = "\n".join(
+        "".join(f"{x:8d}" for x in ptr[i : i + 10]) for i in range(0, 28, 10)
+    )
+    blocks = [
+        "%VERSION  VERSION_STAMP = V0001.000",
+        f"%FLAG TITLE\n%FORMAT(20a4)\n{title}",
+        f"%FLAG POINTERS\n%FORMAT(10I8)\n{ptr_lines}",
+    ]
+    for flag, fmt, body in sections:
+        blocks.append(f"%FLAG {flag}\n%FORMAT({fmt})\n{body}")
+    path.write_text("\n".join(blocks) + "\n")
+    return path
+
+
 def write_two_ion_prmtop(path: Path) -> Path:
     """Write a 2-atom, 2-residue prmtop (+1e receptor, -1e ligand, LJ σ=3.0 Å, ε=0.2 kcal/mol)."""
-    pointers = [0] * 28
-    pointers[0] = 2   # NATOM
-    pointers[1] = 1   # NTYPES
-    pointers[10] = 2  # NEXT (each atom has 1 entry in EXCLUDED_ATOMS_LIST: 0 = none)
-    pointers[11] = 2  # NRES
-    pointers_str = "".join(f"{x:8d}" for x in pointers[:10]) + "\n"
-    pointers_str += "".join(f"{x:8d}" for x in pointers[10:20]) + "\n"
-    pointers_str += "".join(f"{x:8d}" for x in pointers[20:])
-
-    # AMBER charge units: q_amber = q_e * 18.2223
     q_amber = 18.2223
-    # LJ: sigma = 3.0 Å, epsilon = 0.2 kcal/mol -> A = 4*eps*sigma^12, B = 4*eps*sigma^6
     acoef = 4.0 * 0.2 * (3.0**12)
     bcoef = 4.0 * 0.2 * (3.0**6)
+    return write_prmtop_sections(
+        path,
+        "two_ion_unit_test",
+        {0: 2, 1: 1, 10: 2, 11: 2},
+        [
+            ("ATOM_NAME", "20a4", "CA  C1  "),
+            ("CHARGE", "5E16.8", f"{q_amber:16.8E}{-q_amber:16.8E}"),
+            ("ATOMIC_NUMBER", "10I8", "       6       6"),
+            ("MASS", "5E16.8", "  1.20100000E+01  1.20100000E+01"),
+            ("ATOM_TYPE_INDEX", "10I8", "       1       1"),
+            ("NUMBER_EXCLUDED_ATOMS", "10I8", "       1       1"),
+            ("NONBONDED_PARM_INDEX", "10I8", "       1"),
+            ("RESIDUE_LABEL", "20a4", "ALA LIG "),
+            ("RESIDUE_POINTER", "10I8", "       1       2"),
+            ("LENNARD_JONES_ACOEF", "5E16.8", f"{acoef:16.8E}"),
+            ("LENNARD_JONES_BCOEF", "5E16.8", f"{bcoef:16.8E}"),
+            ("EXCLUDED_ATOMS_LIST", "10I8", "       0       0"),
+            ("RADII", "5E16.8", "  1.70000000E+00  1.50000000E+00"),
+            ("SCREEN", "5E16.8", "  7.20000000E-01  7.20000000E-01"),
+        ],
+    )
 
-    text = f"""%VERSION  VERSION_STAMP = V0001.000
-%FLAG TITLE
-%FORMAT(20a4)
-two_ion_unit_test
-%FLAG POINTERS
-%FORMAT(10I8)
-{pointers_str}
-%FLAG ATOM_NAME
-%FORMAT(20a4)
-CA  C1  
-%FLAG CHARGE
-%FORMAT(5E16.8)
-{q_amber:16.8E}{-q_amber:16.8E}
-%FLAG ATOMIC_NUMBER
-%FORMAT(10I8)
-       6       6
-%FLAG MASS
-%FORMAT(5E16.8)
-  1.20100000E+01  1.20100000E+01
-%FLAG ATOM_TYPE_INDEX
-%FORMAT(10I8)
-       1       1
-%FLAG NUMBER_EXCLUDED_ATOMS
-%FORMAT(10I8)
-       1       1
-%FLAG NONBONDED_PARM_INDEX
-%FORMAT(10I8)
-       1
-%FLAG RESIDUE_LABEL
-%FORMAT(20a4)
-ALA LIG 
-%FLAG RESIDUE_POINTER
-%FORMAT(10I8)
-       1       2
-%FLAG LENNARD_JONES_ACOEF
-%FORMAT(5E16.8)
-{acoef:16.8E}
-%FLAG LENNARD_JONES_BCOEF
-%FORMAT(5E16.8)
-{bcoef:16.8E}
-%FLAG EXCLUDED_ATOMS_LIST
-%FORMAT(10I8)
-       0       0
-%FLAG RADII
-%FORMAT(5E16.8)
-  1.70000000E+00  1.50000000E+00
-%FLAG SCREEN
-%FORMAT(5E16.8)
-  7.20000000E-01  7.20000000E-01
-"""
-    path.write_text(text)
-    return path
+
+def write_three_residue_prmtop(path: Path) -> Path:
+    """Write a 3-atom, 3-residue prmtop (ALA, GLY, LIG) with radii [1.7, 1.7, 1.5] Å."""
+    return write_prmtop_sections(
+        path,
+        "three_residue_test",
+        {0: 3, 1: 1, 11: 3},
+        [
+            ("ATOM_NAME", "20a4", "CA  CA  C1  "),
+            ("CHARGE", "5E16.8", "  0.0  0.0  0.0"),
+            ("MASS", "5E16.8", "  12.01  12.01  12.01"),
+            ("ATOM_TYPE_INDEX", "10I8", "  1  1  1"),
+            ("RADII", "5E16.8", "  1.7  1.7  1.5"),
+            ("RESIDUE_LABEL", "20a4", "ALA GLY LIG "),
+            ("RESIDUE_POINTER", "10I8", "  1  2  3"),
+            ("NONBONDED_PARM_INDEX", "10I8", "  1"),
+            ("LENNARD_JONES_ACOEF", "5E16.8", "  0.0"),
+            ("LENNARD_JONES_BCOEF", "5E16.8", "  0.0"),
+        ],
+    )
+
+
+def write_bonded_dimer_prmtop(path: Path) -> Path:
+    """Write a 2-atom harmonic-bond prmtop (k=300 kcal/(mol·Å²), r0=1.50 Å, zero nonbonded)."""
+    return write_prmtop_sections(
+        path,
+        "bonded_dimer_test",
+        {0: 2, 1: 1, 3: 1, 10: 2, 11: 1, 12: 1, 15: 1},
+        [
+            ("ATOM_NAME", "20a4", "C1  C2  "),
+            ("CHARGE", "5E16.8", "  0.00000000E+00  0.00000000E+00"),
+            ("MASS", "5E16.8", "  1.20100000E+01  1.20100000E+01"),
+            ("ATOM_TYPE_INDEX", "10I8", "       1       1"),
+            ("NUMBER_EXCLUDED_ATOMS", "10I8", "       1       1"),
+            ("NONBONDED_PARM_INDEX", "10I8", "       1"),
+            ("RESIDUE_LABEL", "20a4", "DIM "),
+            ("RESIDUE_POINTER", "10I8", "       1"),
+            ("BOND_FORCE_CONSTANT", "5E16.8", "  3.00000000E+02"),
+            ("BOND_EQUIL_VALUE", "5E16.8", "  1.50000000E+00"),
+            ("BONDS_INC_HYDROGEN", "10I8", ""),
+            ("BONDS_WITHOUT_HYDROGEN", "10I8", "       0       3       1"),
+            ("ANGLES_INC_HYDROGEN", "10I8", ""),
+            ("ANGLES_WITHOUT_HYDROGEN", "10I8", ""),
+            ("DIHEDRALS_INC_HYDROGEN", "10I8", ""),
+            ("DIHEDRALS_WITHOUT_HYDROGEN", "10I8", ""),
+            ("LENNARD_JONES_ACOEF", "5E16.8", "  0.00000000E+00"),
+            ("LENNARD_JONES_BCOEF", "5E16.8", "  0.00000000E+00"),
+            ("EXCLUDED_ATOMS_LIST", "10I8", "       2       0"),
+            ("RADII", "5E16.8", "  1.70000000E+00  1.70000000E+00"),
+            ("SCREEN", "5E16.8", "  7.20000000E-01  7.20000000E-01"),
+        ],
+    )
 
 
 class TestMmpbsaAndEntropySeam:
@@ -262,21 +312,19 @@ class TestMmpbsaAndEntropySeam:
     ):
         topo = read_prmtop(str(write_two_ion_prmtop(tmp_path / "two_ion.prmtop")))
         coords = np.array([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]], dtype=np.float64)
-
-        inpcrd_path = write_inpcrd(tmp_path / "two_ion.inpcrd", coords)
-        dcd_path = write_dcd(tmp_path / "two_ion.dcd", [coords])
-        mdcrd_path = write_mdcrd(tmp_path / "two_ion.mdcrd", [coords])
-
-        inpcrd_coords, _ = read_inpcrd(str(inpcrd_path))
-        dcd_coords, _ = DcdReader(str(dcd_path)).read_frame()
-        mdcrd_coords = next(MdcrdReader(str(mdcrd_path), n_atoms=2, has_box=False))
+        (_inpcrd_path, dcd_path, mdcrd_path), reader_frames = read_single_frame_all_readers(
+            tmp_path, "two_ion", coords
+        )
+        inpcrd_coords = reader_frames[0]
 
         # Analytical nonbonded values at r = 4.0 Å (kcal/mol):
-        expected_elec = -332.05221729 / 4.0
-        expected_vdw = 4.0 * 0.2 * ((3.0 / 4.0) ** 12 - (3.0 / 4.0) ** 6)
+        #   elec = -332.05221729 / 4.0 = -83.0130543225 kcal/mol
+        #   vdw  = 4 * 0.2 * ((3/4)^12 - (3/4)^6) = -0.11704173088073731 kcal/mol
+        expected_elec = -83.0130543225
+        expected_vdw = -0.11704173088073731
         expected_delta_mm = expected_elec + expected_vdw
 
-        for reader_coords in (inpcrd_coords, dcd_coords, mdcrd_coords):
+        for reader_coords in reader_frames:
             mm = compute_mm_energy(topo, reader_coords)
             assert mm.elec == pytest.approx(expected_elec, rel=1e-5)
             assert mm.vdw == pytest.approx(expected_vdw, rel=1e-5)
@@ -292,14 +340,32 @@ class TestMmpbsaAndEntropySeam:
         assert 0.5 * isolated_sasa < sa.total_sasa < 0.9 * isolated_sasa
         assert sa.total == pytest.approx(0.0072 * sa.total_sasa, rel=1e-6)
 
-        # GB and PB: Born radii in Å (~1.5-3.0 Å) and negative solvation energy in kcal/mol.
-        gb = compute_gb_energy(topo, inpcrd_coords, GbParams(salt_concentration=0.15))
-        born_radii = np.asarray(gb.born_radii())
-        assert np.all((born_radii > 1.0) & (born_radii < 5.0))
-        assert gb.total < -10.0
+        # GB and PB at salt=0, eps_in=1, eps_out=80: verify Born radii in Å and Still's
+        # dipole-screened solvation formula at r = 4.0 Å (rules out 10x r = 40 Å, which gives ~-208 kcal/mol).
+        gb = compute_gb_energy(
+            topo,
+            inpcrd_coords,
+            GbParams(solute_dielectric=1.0, solvent_dielectric=80.0, salt_concentration=0.0),
+        )
+        b1, b2 = np.asarray(gb.born_radii())
+        assert 1.4 < b1 < 2.5 and 1.3 < b2 < 2.5
+        f_gb = np.sqrt(16.0 + b1 * b2 * np.exp(-16.0 / (4.0 * b1 * b2)))
+        expected_still_gb = -0.5 * (1.0 - 1.0 / 80.0) * 332.05221729 * (
+            1.0 / b1 + 1.0 / b2 - 2.0 / f_gb
+        )
+        assert gb.total == pytest.approx(expected_still_gb, rel=1e-4)
 
-        pb = compute_pb_energy(topo, inpcrd_coords, PbParams(grid_spacing=0.5))
-        assert pb.total < -10.0
+        pb = compute_pb_energy(
+            topo,
+            inpcrd_coords,
+            PbParams(
+                grid_spacing=0.5,
+                solute_dielectric=1.0,
+                solvent_dielectric=80.0,
+                salt_concentration=0.0,
+            ),
+        )
+        assert pb.total == pytest.approx(expected_still_gb, rel=0.20)
 
         # Single-frame vs DCD trajectory vs MDCRD trajectory binding energy must all match.
         single = compute_binding_energy_single_frame(
@@ -334,29 +400,55 @@ class TestMmpbsaAndEntropySeam:
         )
         assert decomp_mm_sum == pytest.approx(expected_delta_mm, rel=1e-5)
 
-    def test_dcd_trajectory_pipes_into_quasi_harmonic_entropy_in_angstroms(
+    def test_dcd_and_mdcrd_trajectories_pipe_into_quasi_harmonic_and_interaction_entropy(
         self, tmp_path: Path
     ):
-        rng = np.random.default_rng(7)
-        base = np.array(
-            [[0.0, 0.0, 0.0], [3.8, 0.0, 0.0], [1.9, 3.2, 0.0], [1.9, 1.1, 3.0]],
-            dtype=np.float64,
-        )
-        frames = [base + rng.normal(0.0, 0.15, size=base.shape) for _ in range(40)]
-        dcd_path = write_dcd(tmp_path / "qh.dcd", frames)
+        # 1. Quasi-harmonic entropy against analytical 1D QHO value in kcal/mol:
+        #    12.0 amu atom oscillating between x = +1.0 Å and x = -1.0 Å at T = 298.15 K
+        #    -> eigenvalue λ = 12.0 Å²·amu, α = ħ / sqrt(kB*T * λ_SI) = 0.11643984,
+        #       S/kB = 3.150939, -T*S = -298.15 * 0.00198688 * 3.150939 = -1.866583 kcal/mol.
+        osc_frames = [
+            np.array([[1.0, 0.0, 0.0]], dtype=np.float64),
+            np.array([[-1.0, 0.0, 0.0]], dtype=np.float64),
+        ]
+        qh_dcd_path = write_dcd(tmp_path / "qh.dcd", osc_frames)
+        qh_mdcrd_path = write_mdcrd(tmp_path / "qh.mdcrd", osc_frames)
 
-        dcd_traj, _ = DcdReader(str(dcd_path)).read_all()
-        masses = np.full(4, 12.01, dtype=np.float64)
-
-        qh_from_dcd = quasi_harmonic_entropy(dcd_traj, masses, temperature=298.15)
-        qh_from_angstrom = quasi_harmonic_entropy(
-            np.asarray(frames, dtype=np.float32).astype(np.float64),
-            masses,
-            temperature=298.15,
+        dcd_traj, _ = DcdReader(str(qh_dcd_path)).read_all()
+        mdcrd_traj = np.stack(
+            list(MdcrdReader(str(qh_mdcrd_path), n_atoms=1, has_box=False))
         )
-        assert qh_from_dcd is not None
-        assert qh_from_angstrom is not None
-        assert qh_from_dcd.minus_tds == pytest.approx(qh_from_angstrom.minus_tds, rel=1e-6)
+        masses = np.array([12.0], dtype=np.float64)
+
+        for traj in (dcd_traj, mdcrd_traj):
+            qh = quasi_harmonic_entropy(traj, masses, temperature=298.15)
+            assert qh is not None
+            assert qh.minus_tds == pytest.approx(-1.866583, rel=1e-5)
+
+        # 2. Interaction entropy from 2-frame DCD and MDCRD binding runs:
+        #    Frame 0 (r = 4.0 Å): ΔE_MM = -83.13001331 kcal/mol
+        #    Frame 1 (r = 5.0 Å): ΔE_MM = -332.05221729/5 + 0.8*((3/5)^12 - (3/5)^6) = -66.44602644 kcal/mol
+        #    Half-gap δ = 8.34199344 kcal/mol, kT = 0.00198688 * 298.15 = 0.59238827 kcal/mol
+        #    -> -TΔS_IE = kT * ln(cosh(δ / kT)) = 7.931485 kcal/mol.
+        topo = read_prmtop(str(write_two_ion_prmtop(tmp_path / "ie.prmtop")))
+        ie_frames = [
+            np.array([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]], dtype=np.float64),
+            np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]], dtype=np.float64),
+        ]
+        ie_dcd = write_dcd(tmp_path / "ie.dcd", ie_frames)
+        ie_mdcrd = write_mdcrd(tmp_path / "ie.mdcrd", ie_frames)
+
+        for fmt, path in (("dcd", ie_dcd), ("mdcrd", ie_mdcrd)):
+            res = compute_binding_energy(
+                topo,
+                str(path),
+                receptor_residues=[0],
+                ligand_residues=[1],
+                trajectory_format=fmt,
+            )
+            ie = interaction_entropy(res.frames, temperature=298.15)
+            assert ie is not None
+            assert ie.minus_tds == pytest.approx(7.931485, rel=1e-3)
 
 
 class TestFingerprintUnitsSeam:
@@ -377,7 +469,7 @@ class TestFingerprintUnitsSeam:
 
         # Analytical LJ (kcal/mol) and Reaction-Field electrostatics (cutoff=10 Å, eps_s=80)
         r = 4.0
-        expected_lj = 4.0 * 0.2 * ((3.0 / r) ** 12 - (3.0 / r) ** 6)
+        expected_lj = -0.11704173088073731
         cutoff = 10.0
         eps_s = 80.0
         krf = (1.0 / cutoff**3) * ((eps_s - 1.0) / (2.0 * eps_s + 1.0))
@@ -404,56 +496,6 @@ class TestFingerprintUnitsSeam:
         assert sess_es[0] == pytest.approx(expected_elec, rel=1e-6)
 
 
-def write_three_residue_prmtop(path: Path) -> Path:
-    """Write a 3-atom, 3-residue prmtop (ALA, GLY, LIG) with radii [1.7, 1.7, 1.5] Å."""
-    pointers = [0] * 28
-    pointers[0] = 3   # NATOM
-    pointers[1] = 1   # NTYPES
-    pointers[11] = 3  # NRES
-    pointers_str = " ".join(str(x) for x in pointers)
-
-    text = f"""%VERSION  VERSION_STAMP = V0001.000
-%FLAG TITLE
-%FORMAT(20a4)
-three_residue_test
-%FLAG POINTERS
-%FORMAT(10I8)
-{pointers_str}
-%FLAG ATOM_NAME
-%FORMAT(20a4)
-CA  CA  C1  
-%FLAG CHARGE
-%FORMAT(5E16.8)
-  0.0  0.0  0.0
-%FLAG MASS
-%FORMAT(5E16.8)
-  12.01  12.01  12.01
-%FLAG ATOM_TYPE_INDEX
-%FORMAT(10I8)
-  1  1  1
-%FLAG RADII
-%FORMAT(5E16.8)
-  1.7  1.7  1.5
-%FLAG RESIDUE_LABEL
-%FORMAT(20a4)
-ALA GLY LIG 
-%FLAG RESIDUE_POINTER
-%FORMAT(10I8)
-  1  2  3
-%FLAG NONBONDED_PARM_INDEX
-%FORMAT(10I8)
-  1
-%FLAG LENNARD_JONES_ACOEF
-%FORMAT(5E16.8)
-  0.0
-%FLAG LENNARD_JONES_BCOEF
-%FORMAT(5E16.8)
-  0.0
-"""
-    path.write_text(text)
-    return path
-
-
 class TestSasaAndSelectionSeam:
     """Seam 2: Reader/unwrap/Kabsch outputs pipe directly into SASA (Å²) and within selections (Å)."""
 
@@ -471,15 +513,9 @@ class TestSasaAndSelectionSeam:
         expected_occluded_total = 54.12 * np.pi
 
         occluded_coords = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]], dtype=np.float64)
-        inpcrd_path = write_inpcrd(tmp_path / "occ.inpcrd", occluded_coords)
-        dcd_path = write_dcd(tmp_path / "occ.dcd", [occluded_coords])
-        mdcrd_path = write_mdcrd(tmp_path / "occ.mdcrd", [occluded_coords])
+        _, reader_frames = read_single_frame_all_readers(tmp_path, "occ", occluded_coords)
 
-        for reader_coords in (
-            read_inpcrd(str(inpcrd_path))[0],
-            DcdReader(str(dcd_path)).read_frame()[0],
-            next(MdcrdReader(str(mdcrd_path), n_atoms=2, has_box=False)),
-        ):
+        for reader_coords in reader_frames:
             sasa = compute_sasa_from_topology(topo, reader_coords)
             np.testing.assert_allclose(
                 sasa["per_atom"], [expected_a1, expected_a2], rtol=0.02
@@ -533,15 +569,9 @@ class TestSasaAndSelectionSeam:
             [[0.0, 0.0, 0.0], [12.0, 0.0, 0.0], [4.0, 0.0, 0.0]],
             dtype=np.float64,
         )
-        inpcrd_path = write_inpcrd(tmp_path / "sel.inpcrd", coords)
-        dcd_path = write_dcd(tmp_path / "sel.dcd", [coords])
-        mdcrd_path = write_mdcrd(tmp_path / "sel.mdcrd", [coords])
+        _, reader_frames = read_single_frame_all_readers(tmp_path, "sel", coords)
 
-        for reader_coords in (
-            read_inpcrd(str(inpcrd_path))[0],
-            DcdReader(str(dcd_path)).read_frame()[0],
-            next(MdcrdReader(str(mdcrd_path), n_atoms=3, has_box=False)),
-        ):
+        for reader_coords in reader_frames:
             sel = topo.select(
                 "protein and within 5.0 of resname LIG", coordinates=reader_coords
             )
@@ -554,95 +584,6 @@ class TestSasaAndSelectionSeam:
                 "protein and within 5.0 of resname LIG", coordinates=reader_coords
             )
             assert atom_indices == [0]
-
-
-def write_bonded_dimer_prmtop(path: Path) -> Path:
-    """Write a 2-atom harmonic-bond prmtop (k=300 kcal/(mol·Å²), r0=1.50 Å, zero nonbonded)."""
-    pointers = [0] * 28
-    pointers[0] = 2   # NATOM
-    pointers[1] = 1   # NTYPES
-    pointers[3] = 1   # MBONA (1 bond without H)
-    pointers[10] = 2  # NEXT
-    pointers[11] = 1  # NRES
-    pointers[12] = 1  # NBONA
-    pointers[15] = 1  # NUMBND
-    pointers_str = "".join(f"{x:8d}" for x in pointers[:10]) + "\n"
-    pointers_str += "".join(f"{x:8d}" for x in pointers[10:20]) + "\n"
-    pointers_str += "".join(f"{x:8d}" for x in pointers[20:])
-
-    text = f"""%VERSION  VERSION_STAMP = V0001.000
-%FLAG TITLE
-%FORMAT(20a4)
-bonded_dimer_test
-%FLAG POINTERS
-%FORMAT(10I8)
-{pointers_str}
-%FLAG ATOM_NAME
-%FORMAT(20a4)
-C1  C2  
-%FLAG CHARGE
-%FORMAT(5E16.8)
-  0.00000000E+00  0.00000000E+00
-%FLAG MASS
-%FORMAT(5E16.8)
-  1.20100000E+01  1.20100000E+01
-%FLAG ATOM_TYPE_INDEX
-%FORMAT(10I8)
-       1       1
-%FLAG NUMBER_EXCLUDED_ATOMS
-%FORMAT(10I8)
-       1       1
-%FLAG NONBONDED_PARM_INDEX
-%FORMAT(10I8)
-       1
-%FLAG RESIDUE_LABEL
-%FORMAT(20a4)
-DIM 
-%FLAG RESIDUE_POINTER
-%FORMAT(10I8)
-       1
-%FLAG BOND_FORCE_CONSTANT
-%FORMAT(5E16.8)
-  3.00000000E+02
-%FLAG BOND_EQUIL_VALUE
-%FORMAT(5E16.8)
-  1.50000000E+00
-%FLAG BONDS_INC_HYDROGEN
-%FORMAT(10I8)
-
-%FLAG BONDS_WITHOUT_HYDROGEN
-%FORMAT(10I8)
-       0       3       1
-%FLAG ANGLES_INC_HYDROGEN
-%FORMAT(10I8)
-
-%FLAG ANGLES_WITHOUT_HYDROGEN
-%FORMAT(10I8)
-
-%FLAG DIHEDRALS_INC_HYDROGEN
-%FORMAT(10I8)
-
-%FLAG DIHEDRALS_WITHOUT_HYDROGEN
-%FORMAT(10I8)
-
-%FLAG LENNARD_JONES_ACOEF
-%FORMAT(5E16.8)
-  0.00000000E+00
-%FLAG LENNARD_JONES_BCOEF
-%FORMAT(5E16.8)
-  0.00000000E+00
-%FLAG EXCLUDED_ATOMS_LIST
-%FORMAT(10I8)
-       2       0
-%FLAG RADII
-%FORMAT(5E16.8)
-  1.70000000E+00  1.70000000E+00
-%FLAG SCREEN
-%FORMAT(5E16.8)
-  7.20000000E-01  7.20000000E-01
-"""
-    path.write_text(text)
-    return path
 
 
 class TestBuilderMinimizeAndScorersSeam:

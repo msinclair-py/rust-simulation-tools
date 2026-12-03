@@ -81,6 +81,10 @@ pub(crate) fn array2_to_coords(arr: &ndarray::ArrayView2<f64>) -> Vec<[f64; 3]> 
         .collect()
 }
 
+pub(crate) fn coords_to_array2(coords: &[[f64; 3]]) -> Array2<f64> {
+    Array2::from(coords.to_vec())
+}
+
 // ============================================================================
 // KABSCH ALIGNMENT
 // ============================================================================
@@ -262,16 +266,9 @@ impl PySelection {
     /// Returns `None` if coordinates were not provided during selection.
     #[getter]
     fn positions<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray2<f64>>> {
-        self.inner.positions().map(|pos| {
-            let n = pos.len();
-            let mut arr = Array2::<f64>::zeros((n, 3));
-            for (i, &[x, y, z]) in pos.iter().enumerate() {
-                arr[[i, 0]] = x;
-                arr[[i, 1]] = y;
-                arr[[i, 2]] = z;
-            }
-            arr.to_pyarray(py)
-        })
+        self.inner
+            .positions()
+            .map(|pos| coords_to_array2(pos).to_pyarray(py))
     }
 
     /// Check if this selection has positions attached.
@@ -567,18 +564,9 @@ fn read_inpcrd_py<'py>(
     path: &str,
 ) -> PyResult<(Bound<'py, PyArray2<f64>>, Option<Vec<f64>>)> {
     let coords = parse_inpcrd(path).map_err(PyIOError::new_err)?;
-
-    let n_atoms = coords.positions.len();
-    let mut coord_array = Array2::<f64>::zeros((n_atoms, 3));
-    for (i, &[x, y, z]) in coords.positions.iter().enumerate() {
-        coord_array[[i, 0]] = x;
-        coord_array[[i, 1]] = y;
-        coord_array[[i, 2]] = z;
-    }
-
     let box_dims = coords.box_dimensions.map(|b| b.to_vec());
 
-    Ok((coord_array.to_pyarray(py), box_dims))
+    Ok((coords_to_array2(&coords.positions).to_pyarray(py), box_dims))
 }
 
 // ============================================================================
@@ -631,17 +619,8 @@ impl PyDcdReader {
     ) -> PyResult<Option<(Bound<'py, PyArray2<f64>>, Option<Vec<f64>>)>> {
         match self.reader.read_frame() {
             Ok(Some((coords, box_info))) => {
-                let n_atoms = coords.len();
-                let mut coord_array = Array2::<f64>::zeros((n_atoms, 3));
-                for (i, &[x, y, z]) in coords.iter().enumerate() {
-                    coord_array[[i, 0]] = x;
-                    coord_array[[i, 1]] = y;
-                    coord_array[[i, 2]] = z;
-                }
-
                 let box_list = box_info.map(|b| b.to_vec());
-
-                Ok(Some((coord_array.to_pyarray(py), box_list)))
+                Ok(Some((coords_to_array2(&coords).to_pyarray(py), box_list)))
             }
             Ok(None) => Ok(None),
             Err(e) => Err(PyIOError::new_err(e)),
@@ -672,20 +651,12 @@ impl PyDcdReader {
         }
 
         let n_frames = all_positions.len();
-        let n_atoms = all_positions[0].len();
-
-        let mut traj_array = Array3::<f64>::zeros((n_frames, n_atoms, 3));
+        let traj_array = trajectory_to_array3(&all_positions);
         let mut has_box = false;
         let mut box_array = Array2::<f64>::zeros((n_frames, 6));
 
-        for (frame_idx, coords) in all_positions.iter().enumerate() {
-            for (atom_idx, &[x, y, z]) in coords.iter().enumerate() {
-                traj_array[[frame_idx, atom_idx, 0]] = x;
-                traj_array[[frame_idx, atom_idx, 1]] = y;
-                traj_array[[frame_idx, atom_idx, 2]] = z;
-            }
-
-            if let Some(box_dims) = &all_boxes[frame_idx] {
+        for (frame_idx, maybe_box) in all_boxes.iter().enumerate() {
+            if let Some(box_dims) = maybe_box {
                 has_box = true;
                 for (i, &val) in box_dims.iter().enumerate() {
                     box_array[[frame_idx, i]] = val;
@@ -703,6 +674,7 @@ impl PyDcdReader {
     }
 }
 
+/// Read metadata from a DCD file header (`timestep` is in CHARMM AKMA time units as stored on disk).
 #[pyfunction]
 #[pyo3(name = "read_dcd_header")]
 fn read_dcd_header_py<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyDict>> {
@@ -1380,14 +1352,7 @@ impl PyBindingResult {
 
     /// Stripped complex coordinates `(n_complex_atoms, 3)` of the last analyzed frame in Å.
     fn last_frame_coords<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
-        let n = self.inner.last_frame_coords.len();
-        let mut arr = Array2::<f64>::zeros((n, 3));
-        for (i, &[x, y, z]) in self.inner.last_frame_coords.iter().enumerate() {
-            arr[[i, 0]] = x;
-            arr[[i, 1]] = y;
-            arr[[i, 2]] = z;
-        }
-        arr.to_pyarray(py)
+        coords_to_array2(&self.inner.last_frame_coords).to_pyarray(py)
     }
 }
 
@@ -1501,16 +1466,7 @@ impl PyMdcrdReader {
     /// Read the next frame as an `(n_atoms, 3)` coordinate array in Å, or `None` at EOF.
     fn read_frame<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
         match self.reader.read_frame() {
-            Ok(Some((coords, _box_dims))) => {
-                let n = coords.len();
-                let mut arr = Array2::<f64>::zeros((n, 3));
-                for (i, &[x, y, z]) in coords.iter().enumerate() {
-                    arr[[i, 0]] = x;
-                    arr[[i, 1]] = y;
-                    arr[[i, 2]] = z;
-                }
-                Ok(Some(arr.to_pyarray(py)))
-            }
+            Ok(Some((coords, _box_dims))) => Ok(Some(coords_to_array2(&coords).to_pyarray(py))),
             Ok(None) => Ok(None),
             Err(e) => Err(PyIOError::new_err(e)),
         }
@@ -1923,7 +1879,7 @@ impl PySystem {
         self.inner.n_residues()
     }
 
-    /// Total charge of the system (sum of all atom partial charges).
+    /// Total charge of the system in elementary charge units (`e`).
     #[getter]
     fn total_charge(&self) -> f64 {
         self.inner.total_charge()
@@ -2232,8 +2188,9 @@ impl PySystemBuilder {
 
 /// Configuration for energy minimization.
 ///
-/// Controls steepest-descent / conjugate-gradient minimization runs.
-/// All length quantities are in Angstroms, energy quantities in kcal/mol.
+/// Controls steepest-descent / conjugate-gradient minimization runs:
+/// `cutoff` and `initial_step_size` are in Å, `convergence_rms` in kcal/(mol·Å),
+/// and `restraint_weight` in kcal/(mol·Å²).
 ///
 /// # Example
 ///
