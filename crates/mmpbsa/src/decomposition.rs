@@ -10,7 +10,6 @@ use crate::sa_energy::{SaEnergy, SaParams};
 use crate::subsystem::{build_complex_subsystem, extract_coords, PartnerSubsystem};
 use rst_core::topology::Topology;
 use rst_mm::{nonbonded, MmModel};
-use std::collections::HashMap;
 
 /// Pre-computed GB and SA energy results that can be reused between
 /// `compute_binding_energy` and `decompose_binding_energy` to avoid
@@ -114,24 +113,32 @@ pub fn decompose_binding_energy_with_precomputed(
     )
 }
 
+#[derive(Default, Clone, Copy)]
+struct ResidueTerms {
+    vdw: f64,
+    elec: f64,
+    polar: f64,
+    sa: f64,
+}
+
 fn assemble_contributions(
     partner: &PartnerSubsystem,
     source_top: &Topology,
-    res_vdw: &HashMap<usize, f64>,
-    res_elec: &HashMap<usize, f64>,
-    res_gb: &HashMap<usize, f64>,
-    res_sa: &HashMap<usize, f64>,
+    terms: &[ResidueTerms],
 ) -> Vec<ResidueContribution> {
     partner
         .residues
         .iter()
-        .map(|mapped| ResidueContribution {
-            residue_index: mapped.original,
-            residue_label: source_top.residue_labels()[mapped.original].clone(),
-            vdw: *res_vdw.get(&mapped.complex).unwrap_or(&0.0),
-            elec: *res_elec.get(&mapped.complex).unwrap_or(&0.0),
-            polar: *res_gb.get(&mapped.complex).unwrap_or(&0.0),
-            sa: *res_sa.get(&mapped.complex).unwrap_or(&0.0),
+        .map(|mapped| {
+            let t = terms[mapped.complex];
+            ResidueContribution {
+                residue_index: mapped.original,
+                residue_label: source_top.residue_labels()[mapped.original].clone(),
+                vdw: t.vdw,
+                elec: t.elec,
+                polar: t.polar,
+                sa: t.sa,
+            }
         })
         .collect()
 }
@@ -158,10 +165,9 @@ fn decompose_binding_energy_impl(
     let mm = MmModel::new(effective_complex_top);
     let q = effective_complex_top.charges();
 
-    // Accumulate pairwise vdW + elec per residue (receptor↔ligand only)
-    let mut res_vdw: HashMap<usize, f64> = HashMap::new();
-    let mut res_elec: HashMap<usize, f64> = HashMap::new();
+    let mut terms = vec![ResidueTerms::default(); effective_complex_top.n_residues()];
 
+    // Accumulate pairwise vdW + elec per residue (receptor↔ligand only)
     for &ri in &rec_sel.atom_indices {
         for &li in &lig_sel.atom_indices {
             let Some(scaling) = mm.pair_scaling(ri, li) else {
@@ -178,10 +184,10 @@ fn decompose_binding_energy_impl(
             // Split equally between the two residues
             let res_ri = atom_res[ri];
             let res_li = atom_res[li];
-            *res_vdw.entry(res_ri).or_default() += vdw_e * 0.5;
-            *res_vdw.entry(res_li).or_default() += vdw_e * 0.5;
-            *res_elec.entry(res_ri).or_default() += elec_e * 0.5;
-            *res_elec.entry(res_li).or_default() += elec_e * 0.5;
+            terms[res_ri].vdw += vdw_e * 0.5;
+            terms[res_li].vdw += vdw_e * 0.5;
+            terms[res_ri].elec += elec_e * 0.5;
+            terms[res_li].elec += elec_e * 0.5;
         }
     }
 
@@ -209,7 +215,6 @@ fn decompose_binding_energy_impl(
 
     // Per-atom GB contribution: distribute total ΔGB proportionally to
     // the change in each atom's self-energy term (q²/R)
-    let mut res_gb: HashMap<usize, f64> = HashMap::new();
     let total_delta_gb = complex_gb.total - rec_gb.total - lig_gb.total;
 
     // Compute per-atom self-energy change as a proxy for distribution
@@ -247,8 +252,7 @@ fn decompose_binding_energy_impl(
             .collect();
         for (idx, &global_i) in all_selected.iter().enumerate() {
             let frac = atom_gb_weights[idx] / total_weight;
-            let res = atom_res[global_i];
-            *res_gb.entry(res).or_default() += total_delta_gb * frac;
+            terms[atom_res[global_i]].polar += total_delta_gb * frac;
         }
     }
 
@@ -263,35 +267,18 @@ fn decompose_binding_energy_impl(
         (complex_sa, rec_sa, lig_sa)
     };
 
-    let mut res_sa: HashMap<usize, f64> = HashMap::new();
     for (local_i, &global_i) in rec_sel.atom_indices.iter().enumerate() {
         let delta_sasa = complex_sa.per_atom_sasa[global_i] - rec_sa.per_atom_sasa[local_i];
-        let res = atom_res[global_i];
-        *res_sa.entry(res).or_default() += sa_params.surface_tension * delta_sasa;
+        terms[atom_res[global_i]].sa += sa_params.surface_tension * delta_sasa;
     }
     for (local_i, &global_i) in lig_sel.atom_indices.iter().enumerate() {
         let delta_sasa = complex_sa.per_atom_sasa[global_i] - lig_sa.per_atom_sasa[local_i];
-        let res = atom_res[global_i];
-        *res_sa.entry(res).or_default() += sa_params.surface_tension * delta_sasa;
+        terms[atom_res[global_i]].sa += sa_params.surface_tension * delta_sasa;
     }
 
     Ok(DecompositionResult {
-        receptor_residues: assemble_contributions(
-            &sub.receptor,
-            complex_top,
-            &res_vdw,
-            &res_elec,
-            &res_gb,
-            &res_sa,
-        ),
-        ligand_residues: assemble_contributions(
-            &sub.ligand,
-            complex_top,
-            &res_vdw,
-            &res_elec,
-            &res_gb,
-            &res_sa,
-        ),
+        receptor_residues: assemble_contributions(&sub.receptor, complex_top, &terms),
+        ligand_residues: assemble_contributions(&sub.ligand, complex_top, &terms),
     })
 }
 
