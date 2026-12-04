@@ -20,7 +20,10 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: Implementation :: CPython",
 ]
-dependencies = ["numpy>=2.0"]
+dependencies = [
+    "numpy>=2.0; python_version < '3.15'",
+    "numpy>=2.5; python_version >= '3.15'",
+]
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
