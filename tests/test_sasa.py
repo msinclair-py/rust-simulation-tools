@@ -581,24 +581,23 @@ ALA LIG WAT Na+
         assert traj_occ["total"][1] == pytest.approx(full_sphere, rel=0.015)
         assert set(traj_occ["per_residue"][0].keys()) == {0}
 
-        # Array-level calculate_sasa / calculate_total_sasa subset modes (Selection, target_residues, context)
+        # Array-level calculate_sasa / calculate_total_sasa subset modes (Selection, atom indices, context)
         arr_iso = calculate_total_sasa(
             coords, np.full(4, 1.7), selection=lig_sel, in_context=False, n_sphere_points=2000
         )
-        arr_total_res = calculate_total_sasa(
+        arr_total_occ = calculate_total_sasa(
             coords,
             np.full(4, 1.7),
-            residue_indices=np.arange(4),
-            target_residues=[0],
+            selection=[0],
             in_context=True,
             context=[1],
             n_sphere_points=2000,
         )
         arr_occ = calculate_sasa(
-            coords, np.full(4, 1.7), np.arange(4), target_residues=[0], in_context=True, context=[1], n_sphere_points=2000
+            coords, np.full(4, 1.7), np.arange(4), selection=[0], in_context=True, context=[1], n_sphere_points=2000
         )
         assert arr_iso == pytest.approx(full_sphere, rel=0.015)
-        assert arr_total_res == pytest.approx(one_cap_occluded, rel=0.015)
+        assert arr_total_occ == pytest.approx(one_cap_occluded, rel=0.015)
         assert arr_occ["total"] == pytest.approx(one_cap_occluded, rel=0.015)
         assert arr_occ["per_residue"].shape == (4,)
 

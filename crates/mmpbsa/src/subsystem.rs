@@ -8,8 +8,49 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rst_core::residues::is_solute_residue;
-use rst_core::selection::SubsetSelection;
+use rst_core::selection::{SubsetSelection, SubsetSelectionError};
 use rst_core::topology::{AtomSelection, Topology};
+
+/// Diagnostic warning emitted when a subset selection severs covalent bonds.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CovalentCutWarning {
+    #[error("MM-PBSA: subset selection severs {severed_bonds} covalent bond(s) to unselected topology atoms; boundary bonded terms and 1-2/1-3/1-4 exclusions are omitted in single-state evaluation.")]
+    SingleStateBoundary { severed_bonds: usize },
+    #[error("MM-PBSA: excising subset severs {severed_bonds} covalent bond(s) to unselected topology atoms; internal bonded terms within the excised subset cancel identically in 1-trajectory ΔG.")]
+    ExcisedComplexBoundary { severed_bonds: usize },
+    #[error("MM-PBSA: severing covalent interactions between receptor and ligand ({severed_bonds} bond(s), {excluded_pairs} 1-2/1-3/1-4 pair(s); allow_covalent_cuts=true); cross-boundary bonded terms do not cancel in 1-trajectory ΔMM.")]
+    PartnerInterface {
+        severed_bonds: usize,
+        excluded_pairs: usize,
+    },
+}
+
+/// Why extracting a single-state or receptor/ligand subsystem failed.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum SubsystemError {
+    #[error("Coordinate count ({got}) does not match topology atom count ({expected})")]
+    CoordinateCountMismatch { got: usize, expected: usize },
+    #[error("coordinate count ({got}) does not match topology atoms ({source_atoms}) or stripped complex atoms ({complex_atoms})")]
+    ComplexCoordinateCountMismatch {
+        got: usize,
+        source_atoms: usize,
+        complex_atoms: usize,
+    },
+    #[error("Subset selection matched 0 atoms")]
+    EmptySelection,
+    #[error("{role} residue selection is empty")]
+    EmptyPartnerSelection { role: &'static str },
+    #[error("{role} has no solute residues remaining after stripping water and mobile ions")]
+    EmptyPartnerAfterSolventStrip { role: &'static str },
+    #[error("Receptor and ligand selections overlap (share atoms)")]
+    OverlappingPartners,
+    #[error("Receptor and ligand selections are connected by covalent interactions ({bonds} bond(s), {excluded_pairs} 1-2/1-3/1-4 pair(s)); set allow_covalent_cuts=true to evaluate across covalent cuts")]
+    PartnerCovalentCut { bonds: usize, excluded_pairs: usize },
+    #[error("{0}")]
+    TopologySubset(String),
+    #[error(transparent)]
+    Selection(#[from] SubsetSelectionError),
+}
 
 /// Extract coordinates for a subset of atoms.
 pub fn extract_coords(coords: &[[f64; 3]], atom_indices: &[usize]) -> Vec<[f64; 3]> {
@@ -26,7 +67,7 @@ pub fn extract_coords_into(coords: &[[f64; 3]], atom_indices: &[usize], buf: &mu
 pub struct SingleSubsystem<'a> {
     pub topology: Cow<'a, Topology>,
     pub coords: Cow<'a, [[f64; 3]]>,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<CovalentCutWarning>,
 }
 
 /// Extract a single subsystem `(sub_topology, sub_coords, warnings)` for optional `selection`.
@@ -39,13 +80,13 @@ pub fn extract_single_subsystem<'a>(
     topology: &'a Topology,
     coords: &'a [[f64; 3]],
     selection: Option<&SubsetSelection>,
-) -> Result<SingleSubsystem<'a>, String> {
+) -> Result<SingleSubsystem<'a>, SubsystemError> {
     let n_atoms = topology.n_atoms();
     if coords.len() != n_atoms {
-        return Err(format!(
-            "Coordinate count ({}) does not match topology atom count ({n_atoms})",
-            coords.len()
-        ));
+        return Err(SubsystemError::CoordinateCountMismatch {
+            got: coords.len(),
+            expected: n_atoms,
+        });
     }
     let Some(target) = selection else {
         return Ok(SingleSubsystem {
@@ -57,7 +98,7 @@ pub fn extract_single_subsystem<'a>(
 
     let canonical_atoms = target.resolve_canonical(topology, Some(coords))?;
     if canonical_atoms.is_empty() {
-        return Err("Subset selection matched 0 atoms".to_string());
+        return Err(SubsystemError::EmptySelection);
     }
 
     let mut in_subset = vec![false; n_atoms];
@@ -71,14 +112,14 @@ pub fn extract_single_subsystem<'a>(
         .count();
     let mut warnings = Vec::new();
     if severed_bonds > 0 {
-        let msg = format!(
-            "MM-PBSA: subset selection severs {severed_bonds} covalent bond(s) to unselected topology atoms; boundary bonded terms and 1-2/1-3/1-4 exclusions are omitted in single-state evaluation."
-        );
-        log::warn!("{msg}");
-        warnings.push(msg);
+        let w = CovalentCutWarning::SingleStateBoundary { severed_bonds };
+        log::warn!("{w}");
+        warnings.push(w);
     }
 
-    let sub_top = topology.subset(&canonical_atoms)?;
+    let sub_top = topology
+        .subset(&canonical_atoms)
+        .map_err(SubsystemError::TopologySubset)?;
     let sub_coords = extract_coords(coords, &canonical_atoms);
 
     Ok(SingleSubsystem {
@@ -112,14 +153,20 @@ pub(crate) struct ComplexSubsystem {
     pub complex_atom_indices: Option<Vec<usize>>,
     pub receptor: PartnerSubsystem,
     pub ligand: PartnerSubsystem,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<CovalentCutWarning>,
 }
 
 impl ComplexSubsystem {
     /// Sub-topologies `(receptor_top, ligand_top)` relative to `self.topology`.
-    pub fn partner_topologies(&self) -> Result<(Topology, Topology), String> {
-        let receptor_top = self.topology.subset(&self.receptor.sel.atom_indices)?;
-        let ligand_top = self.topology.subset(&self.ligand.sel.atom_indices)?;
+    pub fn partner_topologies(&self) -> Result<(Topology, Topology), SubsystemError> {
+        let receptor_top = self
+            .topology
+            .subset(&self.receptor.sel.atom_indices)
+            .map_err(SubsystemError::TopologySubset)?;
+        let ligand_top = self
+            .topology
+            .subset(&self.ligand.sel.atom_indices)
+            .map_err(SubsystemError::TopologySubset)?;
         Ok((receptor_top, ligand_top))
     }
 
@@ -128,7 +175,10 @@ impl ComplexSubsystem {
     /// Accepts either full-topology coordinates (`coords.len() == source_n_atoms`)
     /// or pre-sliced complex coordinates (`coords.len() == self.topology.n_atoms()`,
     /// such as [`crate::binding::BindingResult::last_frame_coords`]).
-    pub fn extract_frame_coords(&self, coords: &[[f64; 3]]) -> Result<Vec<[f64; 3]>, String> {
+    pub fn extract_frame_coords(
+        &self,
+        coords: &[[f64; 3]],
+    ) -> Result<Vec<[f64; 3]>, SubsystemError> {
         if coords.len() == self.source_n_atoms {
             Ok(match &self.complex_atom_indices {
                 Some(indices) => extract_coords(coords, indices),
@@ -137,12 +187,11 @@ impl ComplexSubsystem {
         } else if coords.len() == self.topology.n_atoms() {
             Ok(coords.to_vec())
         } else {
-            Err(format!(
-                "coordinate count ({}) does not match topology atoms ({}) or stripped complex atoms ({})",
-                coords.len(),
-                self.source_n_atoms,
-                self.topology.n_atoms(),
-            ))
+            Err(SubsystemError::ComplexCoordinateCountMismatch {
+                got: coords.len(),
+                source_atoms: self.source_n_atoms,
+                complex_atoms: self.topology.n_atoms(),
+            })
         }
     }
 }
@@ -151,11 +200,11 @@ fn resolve_partner_solute(
     topology: &Topology,
     target: &SubsetSelection,
     ref_coords: Option<&[[f64; 3]]>,
-    role: &str,
-) -> Result<(Vec<usize>, Vec<usize>), String> {
+    role: &'static str,
+) -> Result<(Vec<usize>, Vec<usize>), SubsystemError> {
     let raw_atoms = target.resolve_canonical(topology, ref_coords)?;
     if raw_atoms.is_empty() {
-        return Err(format!("{role} residue selection is empty"));
+        return Err(SubsystemError::EmptyPartnerSelection { role });
     }
     let atom_res = topology.atom_residue_indices();
     let labels = topology.residue_labels();
@@ -164,9 +213,7 @@ fn resolve_partner_solute(
         .filter(|&a| is_solute_residue(&labels[atom_res[a]]))
         .collect();
     if kept_atoms.is_empty() {
-        return Err(format!(
-            "{role} has no solute residues remaining after stripping water and mobile ions"
-        ));
+        return Err(SubsystemError::EmptyPartnerAfterSolventStrip { role });
     }
 
     let ordered_residues: Vec<usize> = match target {
@@ -217,7 +264,7 @@ pub(crate) fn build_complex_subsystem_targets(
     ligand_target: &SubsetSelection,
     ref_coords: Option<&[[f64; 3]]>,
     allow_covalent_cuts: bool,
-) -> Result<ComplexSubsystem, String> {
+) -> Result<ComplexSubsystem, SubsystemError> {
     let source_n_atoms = topology.n_atoms();
     let (rec_atoms, rec_residues) =
         resolve_partner_solute(topology, receptor_target, ref_coords, "receptor")?;
@@ -227,7 +274,7 @@ pub(crate) fn build_complex_subsystem_targets(
     let rec_set: HashSet<usize> = rec_atoms.iter().copied().collect();
     let lig_set: HashSet<usize> = lig_atoms.iter().copied().collect();
     if rec_atoms.iter().any(|a| lig_set.contains(a)) {
-        return Err("Receptor and ligand selections overlap (share atoms)".to_string());
+        return Err(SubsystemError::OverlappingPartners);
     }
 
     let mut partner_bonds = 0usize;
@@ -258,22 +305,24 @@ pub(crate) fn build_complex_subsystem_targets(
     let mut warnings = Vec::new();
     if partner_excluded > 0 {
         if !allow_covalent_cuts {
-            return Err(format!(
-                "Receptor and ligand selections are connected by covalent interactions ({partner_bonds} bond(s), {partner_excluded} 1-2/1-3/1-4 pair(s)); set allow_covalent_cuts=true to evaluate across covalent cuts"
-            ));
+            return Err(SubsystemError::PartnerCovalentCut {
+                bonds: partner_bonds,
+                excluded_pairs: partner_excluded,
+            });
         }
-        let msg = format!(
-            "MM-PBSA: severing covalent interactions between receptor and ligand ({partner_bonds} bond(s), {partner_excluded} 1-2/1-3/1-4 pair(s); allow_covalent_cuts=true); cross-boundary bonded terms do not cancel in 1-trajectory ΔMM."
-        );
-        log::warn!("{msg}");
-        warnings.push(msg);
+        let w = CovalentCutWarning::PartnerInterface {
+            severed_bonds: partner_bonds,
+            excluded_pairs: partner_excluded,
+        };
+        log::warn!("{w}");
+        warnings.push(w);
     }
     if env_cuts > 0 {
-        let msg = format!(
-            "MM-PBSA: excising subset severs {env_cuts} covalent bond(s) to unselected topology atoms; internal bonded terms within the excised subset cancel identically in 1-trajectory ΔG."
-        );
-        log::warn!("{msg}");
-        warnings.push(msg);
+        let w = CovalentCutWarning::ExcisedComplexBoundary {
+            severed_bonds: env_cuts,
+        };
+        log::warn!("{w}");
+        warnings.push(w);
     }
 
     let complex_atoms: Vec<usize> = {
@@ -308,7 +357,9 @@ pub(crate) fn build_complex_subsystem_targets(
         complex_atoms.len(),
         complex_residues.len(),
     );
-    let complex_top = topology.subset(&complex_atoms)?;
+    let complex_top = topology
+        .subset(&complex_atoms)
+        .map_err(SubsystemError::TopologySubset)?;
 
     let orig_to_complex_atom: HashMap<usize, usize> = complex_atoms
         .iter()

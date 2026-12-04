@@ -69,7 +69,7 @@ fn unwrap_system_py<'py>(
         frags.as_deref(),
         topology.map(|t| &t.inner),
     )
-    .map_err(PyValueError::new_err)?;
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     let result_f64 = trajectory_to_array3(&unwrapped).to_pyarray(py);
 

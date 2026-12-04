@@ -441,7 +441,8 @@ pub fn compute_pb_energy_subset(
     coords: &[[f64; 3]],
     params: &PbParams,
     selection: Option<&SubsetSelection>,
-) -> Result<(PbEnergy, Vec<String>), String> {
+) -> Result<(PbEnergy, Vec<crate::subsystem::CovalentCutWarning>), crate::subsystem::SubsystemError>
+{
     let sub = extract_single_subsystem(topology, coords, selection)?;
     Ok((
         compute_pb_energy(&sub.topology, &sub.coords, params),
@@ -459,7 +460,7 @@ pub fn compute_pb_energy_solvated(
     coords: &[[f64; 3]],
     params: &PbParams,
     solute_residues: Option<&[usize]>,
-) -> Result<PbEnergy, String> {
+) -> Result<PbEnergy, crate::subsystem::SubsystemError> {
     let target = solute_residues.map(|r| SubsetSelection::Residues(r.to_vec()));
     Ok(compute_pb_energy_subset(topology, coords, params, target.as_ref())?.0)
 }

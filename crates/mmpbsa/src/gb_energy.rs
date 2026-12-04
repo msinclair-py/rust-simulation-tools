@@ -366,7 +366,8 @@ pub fn compute_gb_energy_subset(
     coords: &[[f64; 3]],
     params: &GbParams,
     selection: Option<&SubsetSelection>,
-) -> Result<(GbEnergy, Vec<String>), String> {
+) -> Result<(GbEnergy, Vec<crate::subsystem::CovalentCutWarning>), crate::subsystem::SubsystemError>
+{
     let sub = extract_single_subsystem(topology, coords, selection)?;
     Ok((
         compute_gb_energy(&sub.topology, &sub.coords, params),

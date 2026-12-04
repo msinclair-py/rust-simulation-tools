@@ -1,6 +1,6 @@
 //! Molecular mechanics energy evaluation for a [`Topology`] or subset selection.
 
-use crate::subsystem::extract_single_subsystem;
+use crate::subsystem::{extract_single_subsystem, CovalentCutWarning, SubsystemError};
 use rst_core::selection::SubsetSelection;
 use rst_core::topology::Topology;
 use rst_mm::{MmEnergy, MmModel};
@@ -16,7 +16,7 @@ pub fn compute_mm_energy_subset(
     topology: &Topology,
     coords: &[[f64; 3]],
     selection: Option<&SubsetSelection>,
-) -> Result<(MmEnergy, Vec<String>), String> {
+) -> Result<(MmEnergy, Vec<CovalentCutWarning>), SubsystemError> {
     let sub = extract_single_subsystem(topology, coords, selection)?;
     Ok((compute_mm_energy(&sub.topology, &sub.coords), sub.warnings))
 }

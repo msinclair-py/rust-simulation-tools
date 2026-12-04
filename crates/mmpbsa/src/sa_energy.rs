@@ -81,7 +81,8 @@ pub fn compute_sa_energy_subset(
     coords: &[[f64; 3]],
     params: &SaParams,
     selection: Option<&SubsetSelection>,
-) -> Result<(SaEnergy, Vec<String>), String> {
+) -> Result<(SaEnergy, Vec<crate::subsystem::CovalentCutWarning>), crate::subsystem::SubsystemError>
+{
     let sub = extract_single_subsystem(topology, coords, selection)?;
     Ok((
         compute_sa_energy(&sub.topology, &sub.coords, params),

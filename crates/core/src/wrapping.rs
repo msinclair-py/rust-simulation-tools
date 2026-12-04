@@ -251,6 +251,123 @@ fn nearest_image_shift(diff: f64, box_len: f64) -> f64 {
     }
 }
 
+fn assemble_components_by_centroid(
+    coords: &mut [[f64; 3]],
+    components: &[Vec<usize>],
+    box_dims: &[f64; 3],
+) {
+    if components.len() <= 1 {
+        return;
+    }
+    let ref_center = geometric_center(coords, &components[0]);
+    for comp in &components[1..] {
+        let comp_center = geometric_center(coords, comp);
+        let mut shift = [0.0; 3];
+        for d in 0..3 {
+            shift[d] = nearest_image_shift(comp_center[d] - ref_center[d], box_dims[d]);
+        }
+        for &atom in comp {
+            coords[atom][0] += shift[0];
+            coords[atom][1] += shift[1];
+            coords[atom][2] += shift[2];
+        }
+    }
+}
+
+/// Re-image a single coordinate frame in place using `bonds` and orthorhombic `box_dims` (Å).
+///
+/// Each bonded component is unwrapped internally via minimum-image shifts, then all secondary
+/// components are shifted by box multiples so their centroids lie in the nearest image of the
+/// first component's centroid.
+pub fn reimage_frame(coords: &mut [[f64; 3]], bonds: &[Bond], box_dims: [f64; 3]) {
+    let n_atoms = coords.len();
+    if n_atoms <= 1 || box_dims.iter().any(|&l| !l.is_finite() || l <= 0.0) {
+        return;
+    }
+    let adj = bond_adjacency(n_atoms, bonds);
+    let mut visited = vec![false; n_atoms];
+    let mut components = Vec::new();
+
+    for start in 0..n_atoms {
+        if visited[start] {
+            continue;
+        }
+        let mut comp = vec![start];
+        bfs_component(
+            start,
+            &adj,
+            &mut visited,
+            |_| true,
+            |u, v| {
+                for d in 0..3 {
+                    let diff = coords[v][d] - coords[u][d];
+                    coords[v][d] += nearest_image_shift(diff, box_dims[d]);
+                }
+                comp.push(v);
+            },
+        );
+        components.push(comp);
+    }
+
+    assemble_components_by_centroid(coords, &components, &box_dims);
+}
+
+/// Why [`unwrap_system`] failed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UnwrapError {
+    BoxFrameMismatch {
+        boxes: usize,
+        frames: usize,
+    },
+    AtomCountMismatch {
+        frame: usize,
+        got: usize,
+        expected: usize,
+    },
+    InvalidBoxDimensions {
+        frame: usize,
+        dims: [f64; 3],
+    },
+    FragmentIndicesLengthMismatch {
+        got: usize,
+        expected: usize,
+    },
+    TopologyAtomMismatch {
+        got: usize,
+        expected: usize,
+    },
+}
+
+impl std::fmt::Display for UnwrapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BoxFrameMismatch { boxes, frames } => write!(
+                f,
+                "Number of box dimensions ({boxes}) must match number of frames ({frames})"
+            ),
+            Self::AtomCountMismatch {
+                frame,
+                got,
+                expected,
+            } => write!(f, "Frame {frame} has {got} atoms, expected {expected}"),
+            Self::InvalidBoxDimensions { frame, dims } => write!(
+                f,
+                "Frame {frame} has invalid box dimensions {dims:?}; lengths must be positive"
+            ),
+            Self::FragmentIndicesLengthMismatch { got, expected } => write!(
+                f,
+                "fragment_indices length ({got}) must match number of atoms ({expected})"
+            ),
+            Self::TopologyAtomMismatch { got, expected } => write!(
+                f,
+                "topology atom count ({got}) must match trajectory atom count ({expected})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for UnwrapError {}
+
 /// Unwrap a trajectory to remove periodic boundary artifacts.
 ///
 /// When `fragment_indices` and/or `topology` is supplied, fragments are made whole in frame 0
@@ -260,10 +377,13 @@ pub fn unwrap_system(
     box_dimensions: &[[f64; 3]],
     fragment_indices: Option<&[usize]>,
     topology: Option<&Topology>,
-) -> Result<Vec<Vec<[f64; 3]>>, String> {
+) -> Result<Vec<Vec<[f64; 3]>>, UnwrapError> {
     let num_frames = trajectory.len();
     if box_dimensions.len() != num_frames {
-        return Err("Number of box dimensions must match number of frames".to_string());
+        return Err(UnwrapError::BoxFrameMismatch {
+            boxes: box_dimensions.len(),
+            frames: num_frames,
+        });
     }
     if num_frames == 0 {
         return Ok(Vec::new());
@@ -272,37 +392,37 @@ pub fn unwrap_system(
     let num_atoms = trajectory[0].len();
     for (idx, frame) in trajectory.iter().enumerate() {
         if frame.len() != num_atoms {
-            return Err(format!(
-                "Frame {idx} has {} atoms, expected {num_atoms}",
-                frame.len()
-            ));
+            return Err(UnwrapError::AtomCountMismatch {
+                frame: idx,
+                got: frame.len(),
+                expected: num_atoms,
+            });
         }
     }
     if num_atoms > 0 {
         for (idx, b) in box_dimensions.iter().enumerate() {
             if b.iter().any(|&len| !len.is_finite() || len <= 0.0) {
-                return Err(format!(
-                    "Frame {idx} has invalid box dimensions {b:?}; lengths must be positive"
-                ));
+                return Err(UnwrapError::InvalidBoxDimensions {
+                    frame: idx,
+                    dims: *b,
+                });
             }
         }
     }
     if let Some(frags) = fragment_indices {
         if frags.len() != num_atoms {
-            return Err(format!(
-                "fragment_indices length ({}) must match number of atoms ({})",
-                frags.len(),
-                num_atoms
-            ));
+            return Err(UnwrapError::FragmentIndicesLengthMismatch {
+                got: frags.len(),
+                expected: num_atoms,
+            });
         }
     }
     if let Some(topo) = topology {
         if topo.n_atoms() != num_atoms {
-            return Err(format!(
-                "topology atom count ({}) must match trajectory atom count ({})",
-                topo.n_atoms(),
-                num_atoms
-            ));
+            return Err(UnwrapError::TopologyAtomMismatch {
+                got: topo.n_atoms(),
+                expected: num_atoms,
+            });
         }
     }
 
@@ -320,19 +440,7 @@ pub fn unwrap_system(
         }
     }
     for components in &forest.complex_groups {
-        let ref_center = geometric_center(&frame0, &components[0]);
-        for comp in &components[1..] {
-            let comp_center = geometric_center(&frame0, comp);
-            let mut shift = [0.0; 3];
-            for d in 0..3 {
-                shift[d] = nearest_image_shift(comp_center[d] - ref_center[d], box0[d]);
-            }
-            for &atom in comp {
-                frame0[atom][0] += shift[0];
-                frame0[atom][1] += shift[1];
-                frame0[atom][2] += shift[2];
-            }
-        }
+        assemble_components_by_centroid(&mut frame0, components, box0);
     }
     result.push(frame0);
 

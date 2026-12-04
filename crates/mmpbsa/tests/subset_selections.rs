@@ -269,8 +269,10 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
         ..BindingConfig::default()
     };
     let pocket_e = compute_binding_energy_single_frame(&top, &coords, &pocket_cfg).unwrap();
-    assert_eq!(pocket_e.warnings.len(), 1);
-    assert!(pocket_e.warnings[0].contains("2 covalent bond"));
+    assert_eq!(
+        pocket_e.warnings,
+        vec![rst_mmpbsa::CovalentCutWarning::ExcisedComplexBoundary { severed_bonds: 2 }]
+    );
 
     let decomp_pocket = decompose_binding_energy_selections(
         &top,
@@ -302,7 +304,7 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
     let cut_err = compute_binding_energy_single_frame(&top, &coords, &partner_cut_default)
         .expect_err("receptor-ligand covalent cut should error by default");
     assert!(
-        cut_err.to_lowercase().contains("covalent"),
+        cut_err.to_string().to_lowercase().contains("covalent"),
         "got: {cut_err}"
     );
 
@@ -389,8 +391,10 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
     // 5. Single-state subset evaluators warn when severing covalent bonds and stay silent on intact molecules.
     let (_, mm_warn) =
         compute_mm_energy_subset(&top, &coords, Some(&SubsetSelection::Residues(vec![2]))).unwrap();
-    assert_eq!(mm_warn.len(), 1);
-    assert!(mm_warn[0].contains("2 covalent bond"));
+    assert_eq!(
+        mm_warn,
+        vec![rst_mmpbsa::CovalentCutWarning::SingleStateBoundary { severed_bonds: 2 }]
+    );
     let (_, gb_warn) = compute_gb_energy_subset(
         &top,
         &coords,

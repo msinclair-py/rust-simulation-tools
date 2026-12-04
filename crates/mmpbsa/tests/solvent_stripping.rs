@@ -214,7 +214,7 @@ fn binding_energy_errors_when_receptor_or_ligand_empty_after_stripping() {
     let err_rec = compute_binding_energy_single_frame(&top, &coords, &empty_receptor)
         .expect_err("receptor with only water/ions should fail");
     assert!(
-        err_rec.to_lowercase().contains("receptor"),
+        err_rec.to_string().to_lowercase().contains("receptor"),
         "expected error mentioning receptor, got: {err_rec}"
     );
 
@@ -227,7 +227,7 @@ fn binding_energy_errors_when_receptor_or_ligand_empty_after_stripping() {
     let err_lig = compute_binding_energy_single_frame(&top, &coords, &empty_ligand)
         .expect_err("ligand with only water/ions should fail");
     assert!(
-        err_lig.to_lowercase().contains("ligand"),
+        err_lig.to_string().to_lowercase().contains("ligand"),
         "expected error mentioning ligand, got: {err_lig}"
     );
 
@@ -239,7 +239,7 @@ fn binding_energy_errors_when_receptor_or_ligand_empty_after_stripping() {
     let err_empty = compute_binding_energy_single_frame(&top, &coords, &empty_input)
         .expect_err("empty receptor_residues should fail");
     assert!(
-        err_empty.to_lowercase().contains("receptor"),
+        err_empty.to_string().to_lowercase().contains("receptor"),
         "expected error mentioning receptor, got: {err_empty}"
     );
 }
@@ -299,7 +299,7 @@ fn decomposition_strips_water_and_mobile_ions_preserving_original_residue_indice
     let err = decompose_binding_energy(&top, &coords, &[0, 1, 2], &[3, 4, 5, 6], &gb, &sa)
         .expect_err("decomposition with solvent-only ligand should fail");
     assert!(
-        err.to_lowercase().contains("ligand"),
+        err.to_string().to_lowercase().contains("ligand"),
         "expected error mentioning ligand, got: {err}"
     );
 }
@@ -365,5 +365,5 @@ fn last_frame_coords_from_trajectory_works_directly_in_decomposition() {
         &SaParams::default(),
     )
     .expect_err("wrong coordinate count must return Err");
-    assert!(bad_err.contains("coordinate"), "got: {bad_err}");
+    assert!(bad_err.to_string().contains("coordinate"), "got: {bad_err}");
 }

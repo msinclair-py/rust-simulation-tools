@@ -29,6 +29,58 @@ pub use selection::Selection;
 
 use crate::topology::Topology;
 use std::collections::{BTreeSet, HashSet};
+use std::fmt;
+
+/// Why resolving a [`SubsetSelection`] against a [`Topology`] failed.
+#[derive(Debug, Clone)]
+pub enum SubsetSelectionError {
+    /// Atom index is out of bounds for the [`Topology`].
+    AtomOutOfRange { index: usize, n_atoms: usize },
+    /// Residue index lookup failed on the [`Topology`].
+    Residue(String),
+    /// Evaluating a VMD selection expression failed.
+    Expression(SelectionError),
+    /// A coordinate-dependent expression was given wrong-length coordinates.
+    CoordinateMismatch {
+        expected: usize,
+        got: usize,
+        source: SelectionError,
+    },
+}
+
+impl fmt::Display for SubsetSelectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AtomOutOfRange { index, n_atoms } => write!(
+                f,
+                "Atom index {index} out of range (0-{})",
+                n_atoms.saturating_sub(1)
+            ),
+            Self::Residue(msg) => f.write_str(msg),
+            Self::Expression(err) => Display::fmt(err, f),
+            Self::CoordinateMismatch {
+                expected,
+                got,
+                source,
+            } => write!(
+                f,
+                "{source} (coordinate-dependent selections require full-topology coordinates of {expected} atoms, got {got})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SubsetSelectionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Expression(err) => Some(err),
+            Self::CoordinateMismatch { source, .. } => Some(source),
+            Self::AtomOutOfRange { .. } | Self::Residue(_) => None,
+        }
+    }
+}
+
+use std::fmt::Display;
 
 /// Specification of a subset of atoms or residues within a [`Topology`].
 #[derive(Debug, Clone)]
@@ -56,39 +108,43 @@ impl SubsetSelection {
         &self,
         topology: &Topology,
         coordinates: Option<&[[f64; 3]]>,
-    ) -> Result<Vec<usize>, String> {
+    ) -> Result<Vec<usize>, SubsetSelectionError> {
         let n_atoms = topology.n_atoms();
         let raw: Vec<usize> = match self {
             Self::Atoms(atoms) => {
                 if let Some(&bad) = atoms.iter().find(|&&a| a >= n_atoms) {
-                    return Err(format!(
-                        "Atom index {bad} out of range (0-{})",
-                        n_atoms.saturating_sub(1)
-                    ));
+                    return Err(SubsetSelectionError::AtomOutOfRange {
+                        index: bad,
+                        n_atoms,
+                    });
                 }
                 atoms.clone()
             }
-            Self::Residues(residues) => topology.get_atom_indices_for_residues(residues)?,
+            Self::Residues(residues) => topology
+                .get_atom_indices_for_residues(residues)
+                .map_err(SubsetSelectionError::Residue)?,
             Self::Selection(sel) => {
                 if let Some(&bad) = sel.indices.iter().find(|&&a| a >= n_atoms) {
-                    return Err(format!(
-                        "Selection atom index {bad} out of range (0-{})",
-                        n_atoms.saturating_sub(1)
-                    ));
+                    return Err(SubsetSelectionError::AtomOutOfRange {
+                        index: bad,
+                        n_atoms,
+                    });
                 }
                 sel.indices.clone()
             }
             Self::Expr(expr) => match coordinates {
                 Some(coords) if coords.len() == n_atoms => {
-                    select_with_coordinates(topology, expr, coords).map_err(|e| e.to_string())?
+                    select_with_coordinates(topology, expr, coords)
+                        .map_err(SubsetSelectionError::Expression)?
                 }
-                Some(coords) => select(topology, expr).map_err(|e| {
-                    format!(
-                        "{e} (coordinate-dependent selections require full-topology coordinates of {n_atoms} atoms, got {})",
-                        coords.len()
-                    )
+                Some(coords) => select(topology, expr).map_err(|source| {
+                    SubsetSelectionError::CoordinateMismatch {
+                        expected: n_atoms,
+                        got: coords.len(),
+                        source,
+                    }
                 })?,
-                None => select(topology, expr).map_err(|e| e.to_string())?,
+                None => select(topology, expr).map_err(SubsetSelectionError::Expression)?,
             },
         };
 
@@ -108,7 +164,7 @@ impl SubsetSelection {
         &self,
         topology: &Topology,
         coordinates: Option<&[[f64; 3]]>,
-    ) -> Result<Vec<usize>, String> {
+    ) -> Result<Vec<usize>, SubsetSelectionError> {
         let atoms = self.resolve_atoms(topology, coordinates)?;
         let sorted: BTreeSet<usize> = atoms.into_iter().collect();
         Ok(sorted.into_iter().collect())

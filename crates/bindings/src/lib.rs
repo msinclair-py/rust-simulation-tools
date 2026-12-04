@@ -34,7 +34,9 @@ use rst_minimize::force::EnergyComponents;
 use rst_minimize::minimizer;
 use rst_minimize::{minimize_file, MinimizeFileError};
 
-use rst_mmpbsa::binding::{self, BindingConfig, SolvationMethod, TrajectoryFormat};
+use rst_mmpbsa::binding::{
+    self, BindingSpec, SolvationMethod, TrajectoryFormat, TrajectoryOptions,
+};
 use rst_mmpbsa::decomposition;
 use rst_mmpbsa::entropy;
 use rst_mmpbsa::gb_energy::{self, GbModel, GbParams};
@@ -42,6 +44,7 @@ use rst_mmpbsa::mdcrd::MdcrdReader;
 use rst_mmpbsa::mm_energy::compute_mm_energy_subset;
 use rst_mmpbsa::pb_energy::{self, PbParams};
 use rst_mmpbsa::sa_energy::{self, SaParams};
+use rst_mmpbsa::CovalentCutWarning;
 
 // ============================================================================
 // Helper: convert ndarray3 to Vec<Vec<[f64;3]>>
@@ -1546,10 +1549,10 @@ impl PyMdcrdReader {
 // MM-PBSA: Functions
 // ============================================================================
 
-fn emit_py_warnings(py: Python<'_>, warnings: &[String]) -> PyResult<()> {
+fn emit_py_warnings(py: Python<'_>, warnings: &[CovalentCutWarning]) -> PyResult<()> {
     let cls = py.get_type::<PyRuntimeWarning>();
     for msg in warnings {
-        let c_msg = std::ffi::CString::new(msg.as_str())
+        let c_msg = std::ffi::CString::new(msg.to_string())
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         PyErr::warn(py, &cls, &c_msg, 1)?;
     }
@@ -1596,7 +1599,7 @@ fn compute_mm_energy_py(
     let coords_vec = array2_to_coords(&coords.as_array());
     let target = extract_optional_subset_selection(selection, residue_indices)?;
     let (inner, warnings) = compute_mm_energy_subset(&topology.inner, &coords_vec, target.as_ref())
-        .map_err(PyValueError::new_err)?;
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     emit_py_warnings(py, &warnings)?;
     Ok(PyMmEnergy { inner })
 }
@@ -1618,7 +1621,7 @@ fn compute_gb_energy_py(
     let target = extract_optional_subset_selection(selection, residue_indices)?;
     let (inner, warnings) =
         gb_energy::compute_gb_energy_subset(&topology.inner, &coords_vec, &params, target.as_ref())
-            .map_err(PyValueError::new_err)?;
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
     emit_py_warnings(py, &warnings)?;
     Ok(PyGbEnergy { inner })
 }
@@ -1640,7 +1643,7 @@ fn compute_sa_energy_py(
     let target = extract_optional_subset_selection(selection, residue_indices)?;
     let (inner, warnings) =
         sa_energy::compute_sa_energy_subset(&topology.inner, &coords_vec, &params, target.as_ref())
-            .map_err(PyValueError::new_err)?;
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
     emit_py_warnings(py, &warnings)?;
     Ok(PySaEnergy { inner })
 }
@@ -1687,27 +1690,26 @@ fn compute_binding_energy_py(
             "topology must be an AmberTopology object or a path string",
         ));
     };
-    let rec_target = extract_partner_target(receptor_residues, receptor_selection, "receptor")?;
-    let lig_target = extract_partner_target(ligand_residues, ligand_selection, "ligand")?;
-    let fmt = match trajectory_format.unwrap_or("mdcrd") {
-        "dcd" => TrajectoryFormat::Dcd,
-        _ => TrajectoryFormat::Mdcrd { has_box },
-    };
-    let config = BindingConfig {
-        receptor_selection: Some(rec_target),
-        ligand_selection: Some(lig_target),
+    let spec = BindingSpec {
+        receptor: extract_partner_target(receptor_residues, receptor_selection, "receptor")?,
+        ligand: extract_partner_target(ligand_residues, ligand_selection, "ligand")?,
         allow_covalent_cuts,
         solvation_method: build_solvation_method(gb_params, pb_params),
         sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
-        trajectory_format: fmt,
+    };
+    let traj_opts = TrajectoryOptions {
+        format: TrajectoryFormat::from_name(trajectory_format, has_box),
         stride,
         start_frame,
         end_frame,
-        ..BindingConfig::default()
     };
-    let inner =
-        binding::compute_binding_energy(&topo, std::path::Path::new(trajectory_path), &config)
-            .map_err(PyValueError::new_err)?;
+    let inner = binding::compute_binding_energy_with_spec(
+        &topo,
+        std::path::Path::new(trajectory_path),
+        &spec,
+        &traj_opts,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
     emit_py_warnings(py, &inner.warnings)?;
     Ok(PyBindingResult { inner })
 }
@@ -1729,22 +1731,16 @@ fn compute_binding_energy_single_frame_py(
     allow_covalent_cuts: bool,
 ) -> PyResult<PyFrameEnergy> {
     let coords_vec = array2_to_coords(&coords.as_array());
-    let rec_target = extract_partner_target(receptor_residues, receptor_selection, "receptor")?;
-    let lig_target = extract_partner_target(ligand_residues, ligand_selection, "ligand")?;
-    let config = BindingConfig {
-        receptor_selection: Some(rec_target),
-        ligand_selection: Some(lig_target),
+    let spec = BindingSpec {
+        receptor: extract_partner_target(receptor_residues, receptor_selection, "receptor")?,
+        ligand: extract_partner_target(ligand_residues, ligand_selection, "ligand")?,
         allow_covalent_cuts,
         solvation_method: build_solvation_method(gb_params, pb_params),
         sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
-        trajectory_format: TrajectoryFormat::Mdcrd { has_box: false },
-        stride: 1,
-        start_frame: 0,
-        end_frame: 0,
-        ..BindingConfig::default()
     };
-    let inner = binding::compute_binding_energy_single_frame(&topology.inner, &coords_vec, &config)
-        .map_err(PyValueError::new_err)?;
+    let inner =
+        binding::compute_binding_energy_single_frame_spec(&topology.inner, &coords_vec, &spec)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
     emit_py_warnings(py, &inner.warnings)?;
     Ok(PyFrameEnergy { inner })
 }
@@ -1778,7 +1774,7 @@ fn decompose_binding_energy_py(
         &sa,
         allow_covalent_cuts,
     )
-    .map_err(PyValueError::new_err)?;
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
     emit_py_warnings(py, &inner.warnings)?;
     Ok(PyDecompositionResult { inner })
 }
@@ -1848,7 +1844,7 @@ fn compute_pb_energy_py(
     let target = extract_optional_subset_selection(selection, solute_residues.or(residue_indices))?;
     let (inner, warnings) =
         pb_energy::compute_pb_energy_subset(&topology.inner, &coords_vec, &params, target.as_ref())
-            .map_err(PyValueError::new_err)?;
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
     emit_py_warnings(py, &warnings)?;
     Ok(PyPbEnergy { inner })
 }

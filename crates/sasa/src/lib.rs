@@ -7,13 +7,94 @@
 //! Units: Å and Å².
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
 
 use rayon::prelude::*;
 use rst_core::element::{self, Element};
 use rst_core::residues::is_solute_residue;
-use rst_core::selection::SubsetSelection;
+use rst_core::selection::{SubsetSelection, SubsetSelectionError};
 use rst_core::topology::Topology;
 use rst_core::util::distance_squared;
+
+/// Why configuring or evaluating SASA failed.
+#[derive(Debug, Clone)]
+pub enum SasaError {
+    ContextWithoutInContext,
+    InContextWithoutTarget,
+    ResidueIndicesLengthMismatch {
+        got: usize,
+        expected: usize,
+    },
+    EmptySelection,
+    TargetAtomOutOfRange {
+        index: usize,
+        n_atoms: usize,
+    },
+    ContextAtomOutOfRange {
+        index: usize,
+        n_atoms: usize,
+    },
+    CoordinateCountMismatch {
+        frame: Option<usize>,
+        got: usize,
+        expected: usize,
+    },
+    Selection(SubsetSelectionError),
+}
+
+impl fmt::Display for SasaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ContextWithoutInContext => f.write_str("SASA context requires in_context=true"),
+            Self::InContextWithoutTarget => {
+                f.write_str("SASA in_context/context requires a target selection")
+            }
+            Self::ResidueIndicesLengthMismatch { got, expected } => write!(
+                f,
+                "residue_indices length ({got}) must match radii length ({expected})"
+            ),
+            Self::EmptySelection => f.write_str("SASA target selection matched 0 atoms"),
+            Self::TargetAtomOutOfRange { index, n_atoms } => {
+                write!(f, "SASA target atom index {index} out of range (0..{n_atoms})")
+            }
+            Self::ContextAtomOutOfRange { index, n_atoms } => {
+                write!(f, "SASA context atom index {index} out of range (0..{n_atoms})")
+            }
+            Self::CoordinateCountMismatch {
+                frame: Some(idx),
+                got,
+                expected,
+            } => write!(
+                f,
+                "Trajectory frame {idx} coordinate count ({got}) does not match model atom count ({expected})"
+            ),
+            Self::CoordinateCountMismatch {
+                frame: None,
+                got,
+                expected,
+            } => write!(
+                f,
+                "Coordinate count ({got}) does not match model atom count ({expected})"
+            ),
+            Self::Selection(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl std::error::Error for SasaError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Selection(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<SubsetSelectionError> for SasaError {
+    fn from(err: SubsetSelectionError) -> Self {
+        Self::Selection(err)
+    }
+}
 
 /// Parameters for Shrake-Rupley SASA evaluation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,9 +135,9 @@ pub enum SasaMode<C = Vec<usize>> {
 
 impl<C> SasaMode<C> {
     /// Construct a [`SasaMode`] from boolean/optional parameters, rejecting `context` when `!in_context`.
-    pub fn from_options(in_context: bool, context: Option<C>) -> Result<Self, String> {
+    pub fn from_options(in_context: bool, context: Option<C>) -> Result<Self, SasaError> {
         if !in_context && context.is_some() {
-            return Err("SASA context requires in_context=true".to_string());
+            return Err(SasaError::ContextWithoutInContext);
         }
         Ok(if in_context {
             Self::InContext { context }
@@ -69,13 +150,33 @@ impl<C> SasaMode<C> {
 /// Environment mode for [`Topology`]-backed SASA subset evaluation.
 pub type TopologySasaMode = SasaMode<SubsetSelection>;
 
-/// Target subset specification for array-backed SASA calls.
+/// Subset and occlusion options for array-backed SASA evaluation.
 #[derive(Debug, Clone)]
-pub enum ArrayTarget {
-    /// 0-based atom indices into `coordinates` / `radii`.
-    Atoms(Vec<usize>),
-    /// 0-based residue IDs matched against `residue_indices`.
-    Residues(Vec<usize>),
+pub struct ArraySasaOptions {
+    pub target_atoms: Option<Vec<usize>>,
+    pub mode: SasaMode,
+}
+
+impl Default for ArraySasaOptions {
+    fn default() -> Self {
+        Self {
+            target_atoms: None,
+            mode: SasaMode::Isolated,
+        }
+    }
+}
+
+impl ArraySasaOptions {
+    pub fn new(
+        target_atoms: Option<Vec<usize>>,
+        in_context: bool,
+        context: Option<Vec<usize>>,
+    ) -> Result<Self, SasaError> {
+        Ok(Self {
+            target_atoms,
+            mode: SasaMode::from_options(in_context, context)?,
+        })
+    }
 }
 
 /// Single-frame SASA result in Å².
@@ -236,12 +337,6 @@ pub fn generate_fibonacci_sphere(n_points: usize) -> Vec<[f64; 3]> {
     points
 }
 
-#[derive(Debug, Clone)]
-struct SubsetPlan {
-    target_atoms: Vec<usize>,
-    occluder_atoms: Vec<usize>,
-}
-
 /// Reusable Shrake-Rupley SASA evaluator for a molecular system.
 #[derive(Debug, Clone)]
 pub struct SasaModel {
@@ -249,7 +344,8 @@ pub struct SasaModel {
     residue_indices: Vec<usize>,
     n_residues: usize,
     default_context_atoms: Option<Vec<usize>>,
-    subset: Option<SubsetPlan>,
+    target_atoms: Vec<usize>,
+    occluder_atoms: Vec<usize>,
     probe_radius: f64,
     sphere_points: Vec<[f64; 3]>,
     n_sphere_points: usize,
@@ -263,12 +359,14 @@ impl SasaModel {
         let max_extended_radius =
             radii.iter().copied().fold(0.0_f64, f64::max) + config.probe_radius;
         let n_residues = residue_indices.iter().copied().max().map_or(0, |m| m + 1);
+        let all_atoms: Vec<usize> = (0..radii.len()).collect();
         Self {
             radii: radii.to_vec(),
             residue_indices: residue_indices.to_vec(),
             n_residues,
             default_context_atoms: None,
-            subset: None,
+            occluder_atoms: all_atoms.clone(),
+            target_atoms: all_atoms,
             probe_radius: config.probe_radius,
             sphere_points,
             n_sphere_points: config.n_sphere_points,
@@ -306,17 +404,17 @@ impl SasaModel {
         mode: TopologySasaMode,
         ref_coords: Option<&[[f64; 3]]>,
         config: SasaConfig,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, SasaError> {
         let model = Self::from_topology(topology, config);
         let Some(target_spec) = target else {
             if !matches!(mode, TopologySasaMode::Isolated) {
-                return Err("SASA in_context/context requires a target selection".to_string());
+                return Err(SasaError::InContextWithoutTarget);
             }
             return Ok(model);
         };
         let target_atoms = target_spec.resolve_canonical(topology, ref_coords)?;
         if target_atoms.is_empty() {
-            return Err("SASA selection matched 0 atoms".to_string());
+            return Err(SasaError::EmptySelection);
         }
         let sasa_mode = match mode {
             TopologySasaMode::Isolated => SasaMode::Isolated,
@@ -333,17 +431,22 @@ impl SasaModel {
 
     /// Restrict evaluation to `target_atoms` (canonicalized in ascending order) under
     /// [`SasaMode::Isolated`] or [`SasaMode::InContext`].
-    pub fn with_subset(mut self, target_atoms: &[usize], mode: SasaMode) -> Result<Self, String> {
+    pub fn with_subset(
+        mut self,
+        target_atoms: &[usize],
+        mode: SasaMode,
+    ) -> Result<Self, SasaError> {
         let n_atoms = self.radii.len();
         if target_atoms.is_empty() {
-            return Err("SASA target atom selection is empty".to_string());
+            return Err(SasaError::EmptySelection);
         }
         let mut canonical_set = BTreeSet::new();
         for &idx in target_atoms {
             if idx >= n_atoms {
-                return Err(format!(
-                    "SASA target atom index {idx} out of range (0..{n_atoms})"
-                ));
+                return Err(SasaError::TargetAtomOutOfRange {
+                    index: idx,
+                    n_atoms,
+                });
             }
             canonical_set.insert(idx);
         }
@@ -357,9 +460,10 @@ impl SasaModel {
                     Some(ctx) => {
                         for idx in ctx {
                             if idx >= n_atoms {
-                                return Err(format!(
-                                    "SASA context atom index {idx} out of range (0..{n_atoms})"
-                                ));
+                                return Err(SasaError::ContextAtomOutOfRange {
+                                    index: idx,
+                                    n_atoms,
+                                });
                             }
                             set.insert(idx);
                         }
@@ -381,10 +485,8 @@ impl SasaModel {
             .map(|&i| self.radii[i])
             .fold(0.0_f64, f64::max)
             + self.probe_radius;
-        self.subset = Some(SubsetPlan {
-            target_atoms: canonical_targets,
-            occluder_atoms: occluders,
-        });
+        self.target_atoms = canonical_targets;
+        self.occluder_atoms = occluders;
         Ok(self)
     }
 
@@ -393,7 +495,7 @@ impl SasaModel {
         self,
         target_residues: &[usize],
         mode: SasaMode,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, SasaError> {
         let want: HashSet<usize> = target_residues.iter().copied().collect();
         let atoms: Vec<usize> = self
             .residue_indices
@@ -402,7 +504,7 @@ impl SasaModel {
             .filter_map(|(atom_idx, r)| want.contains(r).then_some(atom_idx))
             .collect();
         if atoms.is_empty() {
-            return Err("SASA residue selection matched 0 atoms".to_string());
+            return Err(SasaError::EmptySelection);
         }
         self.with_subset(&atoms, mode)
     }
@@ -450,29 +552,14 @@ impl SasaModel {
 
     /// Per-atom SASA in Å² for one coordinate frame.
     pub fn per_atom(&self, coords: &[[f64; 3]]) -> Vec<f64> {
-        match &self.subset {
-            Some(plan) => {
-                let kdtree = KDTree::from_indices(coords, &plan.occluder_atoms);
-                plan.target_atoms
-                    .par_iter()
-                    .map_init(
-                        || Vec::with_capacity(100),
-                        |neighbors, &atom_idx| self.atom_sasa(&kdtree, coords, atom_idx, neighbors),
-                    )
-                    .collect()
-            }
-            None => {
-                let all_indices: Vec<usize> = (0..coords.len()).collect();
-                let kdtree = KDTree::from_indices(coords, &all_indices);
-                (0..coords.len())
-                    .into_par_iter()
-                    .map_init(
-                        || Vec::with_capacity(100),
-                        |neighbors, i| self.atom_sasa(&kdtree, coords, i, neighbors),
-                    )
-                    .collect()
-            }
-        }
+        let kdtree = KDTree::from_indices(coords, &self.occluder_atoms);
+        self.target_atoms
+            .par_iter()
+            .map_init(
+                || Vec::with_capacity(100),
+                |neighbors, &atom_idx| self.atom_sasa(&kdtree, coords, atom_idx, neighbors),
+            )
+            .collect()
     }
 
     /// Dense per-residue SASA (`0..n_residues`) in Å² for one coordinate frame.
@@ -489,21 +576,10 @@ impl SasaModel {
     pub fn evaluate(&self, coords: &[[f64; 3]]) -> FrameSasa {
         let per_atom = self.per_atom(coords);
         let mut per_residue = HashMap::new();
-        match &self.subset {
-            Some(plan) => {
-                for (&atom_idx, &sasa) in plan.target_atoms.iter().zip(per_atom.iter()) {
-                    *per_residue
-                        .entry(self.residue_indices[atom_idx])
-                        .or_insert(0.0) += sasa;
-                }
-            }
-            None => {
-                for (atom_idx, &sasa) in per_atom.iter().enumerate() {
-                    *per_residue
-                        .entry(self.residue_indices[atom_idx])
-                        .or_insert(0.0) += sasa;
-                }
-            }
+        for (&atom_idx, &sasa) in self.target_atoms.iter().zip(per_atom.iter()) {
+            *per_residue
+                .entry(self.residue_indices[atom_idx])
+                .or_insert(0.0) += sasa;
         }
         let total = per_atom.iter().sum();
         FrameSasa {
@@ -514,21 +590,22 @@ impl SasaModel {
         }
     }
 
-    fn validate_coords(&self, coords: &[[f64; 3]]) -> Result<(), String> {
+    fn validate_coords(&self, coords: &[[f64; 3]], frame: Option<usize>) -> Result<(), SasaError> {
         let n_model = self.radii.len();
         if coords.len() == n_model {
             Ok(())
         } else {
-            Err(format!(
-                "Coordinate count ({}) does not match model atom count ({n_model})",
-                coords.len()
-            ))
+            Err(SasaError::CoordinateCountMismatch {
+                frame,
+                got: coords.len(),
+                expected: n_model,
+            })
         }
     }
 
     /// Validated single-frame evaluation returning an error on coordinate count mismatch.
-    pub fn try_evaluate(&self, coords: &[[f64; 3]]) -> Result<FrameSasa, String> {
-        self.validate_coords(coords)?;
+    pub fn try_evaluate(&self, coords: &[[f64; 3]]) -> Result<FrameSasa, SasaError> {
+        self.validate_coords(coords, None)?;
         Ok(self.evaluate(coords))
     }
 
@@ -536,9 +613,9 @@ impl SasaModel {
     pub fn try_evaluate_trajectory(
         &self,
         trajectory: &[Vec<[f64; 3]>],
-    ) -> Result<Vec<FrameSasa>, String> {
-        for frame in trajectory {
-            self.validate_coords(frame)?;
+    ) -> Result<Vec<FrameSasa>, SasaError> {
+        for (idx, frame) in trajectory.iter().enumerate() {
+            self.validate_coords(frame, Some(idx))?;
         }
         Ok(self.evaluate_trajectory(trajectory))
     }
@@ -556,34 +633,28 @@ fn build_array_model(
     radii: &[f64],
     residue_indices: Option<&[usize]>,
     config: SasaConfig,
-    target: Option<ArrayTarget>,
-    mode: SasaMode,
-) -> Result<SasaModel, String> {
-    if matches!(target, Some(ArrayTarget::Residues(_))) && residue_indices.is_none() {
-        return Err("SASA target_residues requires residue_indices".to_string());
-    }
+    options: ArraySasaOptions,
+) -> Result<SasaModel, SasaError> {
     let model = match residue_indices {
         Some(res) => {
             if res.len() != radii.len() {
-                return Err(format!(
-                    "residue_indices length ({}) must match radii length ({})",
-                    res.len(),
-                    radii.len()
-                ));
+                return Err(SasaError::ResidueIndicesLengthMismatch {
+                    got: res.len(),
+                    expected: radii.len(),
+                });
             }
             SasaModel::new(radii, res, config)
         }
         None => SasaModel::from_radii(radii, config),
     };
-    match target {
+    match options.target_atoms {
         None => {
-            if !matches!(mode, SasaMode::Isolated) {
-                return Err("SASA in_context/context requires a target selection".to_string());
+            if !matches!(options.mode, SasaMode::Isolated) {
+                return Err(SasaError::InContextWithoutTarget);
             }
             Ok(model)
         }
-        Some(ArrayTarget::Atoms(atoms)) => model.with_subset(&atoms, mode),
-        Some(ArrayTarget::Residues(residues)) => model.with_residue_subset(&residues, mode),
+        Some(atoms) => model.with_subset(&atoms, options.mode),
     }
 }
 
@@ -593,10 +664,9 @@ pub fn evaluate_sasa(
     radii: &[f64],
     residue_indices: Option<&[usize]>,
     config: SasaConfig,
-    target: Option<ArrayTarget>,
-    mode: SasaMode,
-) -> Result<FrameSasa, String> {
-    build_array_model(radii, residue_indices, config, target, mode)?.try_evaluate(coords)
+    options: ArraySasaOptions,
+) -> Result<FrameSasa, SasaError> {
+    build_array_model(radii, residue_indices, config, options)?.try_evaluate(coords)
 }
 
 /// Evaluate multi-frame SASA from explicit arrays with optional subset targeting.
@@ -605,10 +675,9 @@ pub fn evaluate_sasa_trajectory(
     radii: &[f64],
     residue_indices: &[usize],
     config: SasaConfig,
-    target: Option<ArrayTarget>,
-    mode: SasaMode,
-) -> Result<Vec<FrameSasa>, String> {
-    build_array_model(radii, Some(residue_indices), config, target, mode)?
+    options: ArraySasaOptions,
+) -> Result<Vec<FrameSasa>, SasaError> {
+    build_array_model(radii, Some(residue_indices), config, options)?
         .try_evaluate_trajectory(trajectory)
 }
 
@@ -619,13 +688,13 @@ pub fn compute_sasa_from_topology(
     config: SasaConfig,
     selection: Option<&SubsetSelection>,
     mode: TopologySasaMode,
-) -> Result<FrameSasa, String> {
+) -> Result<FrameSasa, SasaError> {
     if coords.len() != topology.n_atoms() {
-        return Err(format!(
-            "Coordinate count ({}) does not match topology atom count ({})",
-            coords.len(),
-            topology.n_atoms()
-        ));
+        return Err(SasaError::CoordinateCountMismatch {
+            frame: None,
+            got: coords.len(),
+            expected: topology.n_atoms(),
+        });
     }
     SasaModel::from_topology_selection(topology, selection, mode, Some(coords), config)?
         .try_evaluate(coords)
@@ -638,14 +707,14 @@ pub fn compute_sasa_trajectory_from_topology(
     config: SasaConfig,
     selection: Option<&SubsetSelection>,
     mode: TopologySasaMode,
-) -> Result<Vec<FrameSasa>, String> {
+) -> Result<Vec<FrameSasa>, SasaError> {
     for (idx, frame) in trajectory.iter().enumerate() {
         if frame.len() != topology.n_atoms() {
-            return Err(format!(
-                "Trajectory frame {idx} coordinate count ({}) does not match topology atom count ({})",
-                frame.len(),
-                topology.n_atoms()
-            ));
+            return Err(SasaError::CoordinateCountMismatch {
+                frame: Some(idx),
+                got: frame.len(),
+                expected: topology.n_atoms(),
+            });
         }
     }
     let ref_coords = trajectory.first().map(|f| f.as_slice());
@@ -936,17 +1005,10 @@ mod tests {
             &[1.7, 1.7, 1.7, 1.7],
             None,
             cfg,
-            None,
-            SasaMode::InContext { context: None },
-        )
-        .is_err());
-        assert!(evaluate_sasa(
-            &coords,
-            &[1.7, 1.7, 1.7, 1.7],
-            None,
-            cfg,
-            Some(ArrayTarget::Residues(vec![0])),
-            SasaMode::Isolated,
+            ArraySasaOptions {
+                target_atoms: None,
+                mode: SasaMode::InContext { context: None },
+            },
         )
         .is_err());
 

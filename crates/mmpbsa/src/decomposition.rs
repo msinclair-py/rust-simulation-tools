@@ -7,7 +7,10 @@
 
 use crate::gb_energy::{GbEnergy, GbParams};
 use crate::sa_energy::{SaEnergy, SaParams};
-use crate::subsystem::{build_complex_subsystem_targets, extract_coords, PartnerSubsystem};
+use crate::subsystem::{
+    build_complex_subsystem_targets, extract_coords, CovalentCutWarning, PartnerSubsystem,
+};
+use crate::MmpbsaError;
 use rst_core::selection::SubsetSelection;
 use rst_core::topology::Topology;
 use rst_mm::{nonbonded, MmModel};
@@ -56,7 +59,7 @@ pub struct DecompositionResult {
     /// Per-residue contributions from ligand residues.
     pub ligand_residues: Vec<ResidueContribution>,
     /// Any covalent-cut boundary warnings raised during subsystem construction.
-    pub warnings: Vec<String>,
+    pub warnings: Vec<CovalentCutWarning>,
 }
 
 /// Compute per-residue decomposition of binding free energy for a single frame.
@@ -81,7 +84,7 @@ pub fn decompose_binding_energy(
     ligand_residues: &[usize],
     gb_params: &GbParams,
     sa_params: &SaParams,
-) -> Result<DecompositionResult, String> {
+) -> Result<DecompositionResult, MmpbsaError> {
     decompose_binding_energy_impl(
         complex_top,
         coords,
@@ -103,7 +106,7 @@ pub fn decompose_binding_energy_selections(
     gb_params: &GbParams,
     sa_params: &SaParams,
     allow_covalent_cuts: bool,
-) -> Result<DecompositionResult, String> {
+) -> Result<DecompositionResult, MmpbsaError> {
     decompose_binding_energy_impl(
         complex_top,
         coords,
@@ -126,7 +129,7 @@ pub fn decompose_binding_energy_with_precomputed(
     gb_params: &GbParams,
     sa_params: &SaParams,
     precomputed: PrecomputedEnergies,
-) -> Result<DecompositionResult, String> {
+) -> Result<DecompositionResult, MmpbsaError> {
     decompose_binding_energy_selections_with_precomputed(
         complex_top,
         coords,
@@ -149,7 +152,7 @@ pub fn decompose_binding_energy_selections_with_precomputed(
     sa_params: &SaParams,
     allow_covalent_cuts: bool,
     precomputed: PrecomputedEnergies,
-) -> Result<DecompositionResult, String> {
+) -> Result<DecompositionResult, MmpbsaError> {
     decompose_binding_energy_impl(
         complex_top,
         coords,
@@ -201,7 +204,7 @@ fn decompose_binding_energy_impl(
     sa_params: &SaParams,
     allow_covalent_cuts: bool,
     precomputed: Option<PrecomputedEnergies>,
-) -> Result<DecompositionResult, String> {
+) -> Result<DecompositionResult, MmpbsaError> {
     let sub = build_complex_subsystem_targets(
         complex_top,
         receptor,
@@ -226,10 +229,7 @@ fn decompose_binding_energy_impl(
             || pre.receptor_sa.per_atom_sasa.len() != n_r
             || pre.ligand_sa.per_atom_sasa.len() != n_l
         {
-            return Err(
-                "PrecomputedEnergies atom counts do not match resolved complex/receptor/ligand subsystems"
-                    .to_string(),
-            );
+            return Err(MmpbsaError::PrecomputedAtomCountMismatch);
         }
     }
 
