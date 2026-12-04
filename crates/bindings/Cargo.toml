@@ -13,7 +13,7 @@ rst-mm = { path = "../mm" }
 rst-sasa = { path = "../sasa" }
 pyo3 = { version = "0.30", features = ["extension-module"] }
 numpy = "0.30"
-ndarray = "0.15"
+ndarray = "0.17"
 rst-mmpbsa = { path = "../mmpbsa" }
 rst-ipsae = { path = "../ipsae" }
 rst-tleap = { path = "../tleap" }
