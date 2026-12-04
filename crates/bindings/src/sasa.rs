@@ -1,27 +1,70 @@
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use rst_sasa::{vdw_radius_from_symbol, FrameSasa, SasaConfig, SasaModel};
+use rst_sasa::{
+    compute_sasa_from_topology, compute_sasa_trajectory_from_topology, evaluate_sasa,
+    evaluate_sasa_trajectory, vdw_radius_from_symbol, ArraySasaOptions, FrameSasa, SasaConfig,
+    TopologySasaMode,
+};
 
-use crate::{array2_to_coords, array3_to_trajectory, PyTopology};
+use crate::{
+    array2_to_coords, array3_to_trajectory, extract_atom_target, extract_optional_subset_selection,
+    extract_usize_vec, PySelection, PyTopology,
+};
 
 fn to_f64_vec(arr: PyReadonlyArray1<'_, f64>) -> Vec<f64> {
     arr.as_array().iter().copied().collect()
 }
 
-fn sasa_model_from_arrays(
+fn extract_array_atoms(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<usize>> {
+    if let Ok(sel) = obj.extract::<PyRef<PySelection>>() {
+        Ok(sel.inner.indices.clone())
+    } else {
+        extract_usize_vec(obj, name)
+    }
+}
+
+fn extract_array_options(
+    selection: Option<&Bound<'_, PyAny>>,
+    in_context: bool,
+    context: Option<&Bound<'_, PyAny>>,
+) -> PyResult<ArraySasaOptions> {
+    let target = selection
+        .map(|s| extract_array_atoms(s, "selection"))
+        .transpose()?;
+    let ctx_atoms = context
+        .map(|c| extract_array_atoms(c, "context"))
+        .transpose()?;
+    ArraySasaOptions::new(target, in_context, ctx_atoms)
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+fn eval_single_frame_array_sasa(
+    coordinates: PyReadonlyArray2<'_, f64>,
     radii: PyReadonlyArray1<'_, f64>,
-    residue_indices: PyReadonlyArray1<'_, i64>,
-    config: SasaConfig,
-) -> SasaModel {
+    residue_indices: Option<PyReadonlyArray1<'_, i64>>,
+    probe_radius: f64,
+    n_sphere_points: usize,
+    selection: Option<&Bound<'_, PyAny>>,
+    in_context: bool,
+    context: Option<&Bound<'_, PyAny>>,
+) -> PyResult<FrameSasa> {
+    let coords = array2_to_coords(&coordinates.as_array());
     let radii_vec = to_f64_vec(radii);
-    let res_idx: Vec<usize> = residue_indices
-        .as_array()
-        .iter()
-        .map(|&x| x as usize)
-        .collect();
-    SasaModel::new(&radii_vec, &res_idx, config)
+    let res_vec = residue_indices
+        .map(|r| extract_usize_vec(r.as_any(), "residue_indices"))
+        .transpose()?;
+    let options = extract_array_options(selection, in_context, context)?;
+    evaluate_sasa(
+        &coords,
+        &radii_vec,
+        res_vec.as_deref(),
+        SasaConfig::new(probe_radius, n_sphere_points),
+        options,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 fn frame_sasa_to_pydict<'py>(py: Python<'py>, sasa: FrameSasa) -> PyResult<Bound<'py, PyDict>> {
@@ -64,7 +107,7 @@ fn trajectory_sasa_to_pydict<'py>(
 /// Compute per-atom, per-residue, and total SASA in Å² for `coordinates` `(n_atoms, 3)`,
 /// `radii` `(n_atoms,)`, and `probe_radius` in Å.
 #[pyfunction]
-#[pyo3(signature = (coordinates, radii, residue_indices, probe_radius=1.4, n_sphere_points=960))]
+#[pyo3(signature = (coordinates, radii, residue_indices, probe_radius=1.4, n_sphere_points=960, selection=None, in_context=false, context=None))]
 fn calculate_sasa<'py>(
     py: Python<'py>,
     coordinates: PyReadonlyArray2<'py, f64>,
@@ -72,20 +115,27 @@ fn calculate_sasa<'py>(
     residue_indices: PyReadonlyArray1<'py, i64>,
     probe_radius: f64,
     n_sphere_points: usize,
+    selection: Option<&Bound<'py, PyAny>>,
+    in_context: bool,
+    context: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let coords = array2_to_coords(&coordinates.as_array());
-    let model = sasa_model_from_arrays(
+    let sasa = eval_single_frame_array_sasa(
+        coordinates,
         radii,
-        residue_indices,
-        SasaConfig::new(probe_radius, n_sphere_points),
-    );
-    frame_sasa_to_pydict(py, model.evaluate(&coords))
+        Some(residue_indices),
+        probe_radius,
+        n_sphere_points,
+        selection,
+        in_context,
+        context,
+    )?;
+    frame_sasa_to_pydict(py, sasa)
 }
 
 /// Compute SASA in Å² across a `trajectory` `(n_frames, n_atoms, 3)` with `radii` and
 /// `probe_radius` in Å.
 #[pyfunction]
-#[pyo3(signature = (trajectory, radii, residue_indices, probe_radius=1.4, n_sphere_points=960))]
+#[pyo3(signature = (trajectory, radii, residue_indices, probe_radius=1.4, n_sphere_points=960, selection=None, in_context=false, context=None))]
 fn calculate_sasa_trajectory<'py>(
     py: Python<'py>,
     trajectory: PyReadonlyArray3<'py, f64>,
@@ -93,19 +143,28 @@ fn calculate_sasa_trajectory<'py>(
     residue_indices: PyReadonlyArray1<'py, i64>,
     probe_radius: f64,
     n_sphere_points: usize,
+    selection: Option<&Bound<'py, PyAny>>,
+    in_context: bool,
+    context: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let traj = array3_to_trajectory(&trajectory.as_array());
-    let model = sasa_model_from_arrays(
-        radii,
-        residue_indices,
+    let radii_vec = to_f64_vec(radii);
+    let res_vec = extract_usize_vec(residue_indices.as_any(), "residue_indices")?;
+    let options = extract_array_options(selection, in_context, context)?;
+    let frames = evaluate_sasa_trajectory(
+        &traj,
+        &radii_vec,
+        &res_vec,
         SasaConfig::new(probe_radius, n_sphere_points),
-    );
-    trajectory_sasa_to_pydict(py, model.evaluate_trajectory(&traj))
+        options,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    trajectory_sasa_to_pydict(py, frames)
 }
 
 /// Compute dense per-residue SASA in Å² for `coordinates`, `radii`, and `probe_radius` in Å.
 #[pyfunction]
-#[pyo3(signature = (coordinates, radii, residue_indices, probe_radius=1.4, n_sphere_points=960))]
+#[pyo3(signature = (coordinates, radii, residue_indices, probe_radius=1.4, n_sphere_points=960, selection=None, in_context=false, context=None))]
 fn calculate_residue_sasa<'py>(
     py: Python<'py>,
     coordinates: PyReadonlyArray2<'py, f64>,
@@ -113,67 +172,115 @@ fn calculate_residue_sasa<'py>(
     residue_indices: PyReadonlyArray1<'py, i64>,
     probe_radius: f64,
     n_sphere_points: usize,
+    selection: Option<&Bound<'py, PyAny>>,
+    in_context: bool,
+    context: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let coords = array2_to_coords(&coordinates.as_array());
-    let model = sasa_model_from_arrays(
+    let sasa = eval_single_frame_array_sasa(
+        coordinates,
         radii,
-        residue_indices,
-        SasaConfig::new(probe_radius, n_sphere_points),
-    );
-    Ok(PyArray1::from_vec(py, model.per_residue(&coords)))
+        Some(residue_indices),
+        probe_radius,
+        n_sphere_points,
+        selection,
+        in_context,
+        context,
+    )?;
+    Ok(PyArray1::from_vec(py, sasa.dense_per_residue()))
 }
 
 /// Compute total SASA in Å² for `coordinates`, `radii`, and `probe_radius` in Å.
 #[pyfunction]
-#[pyo3(signature = (coordinates, radii, probe_radius=1.4, n_sphere_points=960))]
+#[pyo3(signature = (coordinates, radii, probe_radius=1.4, n_sphere_points=960, selection=None, in_context=false, context=None))]
 fn calculate_total_sasa(
     coordinates: PyReadonlyArray2<f64>,
     radii: PyReadonlyArray1<f64>,
     probe_radius: f64,
     n_sphere_points: usize,
+    selection: Option<&Bound<'_, PyAny>>,
+    in_context: bool,
+    context: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<f64> {
-    let coords = array2_to_coords(&coordinates.as_array());
-    let radii_vec = to_f64_vec(radii);
-    let model = SasaModel::from_radii(&radii_vec, SasaConfig::new(probe_radius, n_sphere_points));
-    Ok(model.total(&coords))
+    let sasa = eval_single_frame_array_sasa(
+        coordinates,
+        radii,
+        None,
+        probe_radius,
+        n_sphere_points,
+        selection,
+        in_context,
+        context,
+    )?;
+    Ok(sasa.total)
+}
+
+fn extract_topology_mode(
+    in_context: bool,
+    context: Option<&Bound<'_, PyAny>>,
+) -> PyResult<TopologySasaMode> {
+    let ctx = context
+        .map(|c| extract_atom_target(c, "context"))
+        .transpose()?;
+    TopologySasaMode::from_options(in_context, ctx)
+        .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 /// Calculate SASA in Å² using topology radii and residue mapping (`coordinates` and
-/// `probe_radius` in Å).
+/// `probe_radius` in Å), optionally restricted to a subset selection in isolated or in-context mode.
 #[pyfunction]
-#[pyo3(name = "compute_sasa_from_topology", signature = (topology, coordinates, probe_radius=1.4, n_sphere_points=960))]
+#[pyo3(name = "compute_sasa_from_topology", signature = (topology, coordinates, probe_radius=1.4, n_sphere_points=960, selection=None, residue_indices=None, in_context=false, context=None))]
 fn compute_sasa_from_topology_py<'py>(
     py: Python<'py>,
     topology: &PyTopology,
     coordinates: PyReadonlyArray2<'py, f64>,
     probe_radius: f64,
     n_sphere_points: usize,
+    selection: Option<&Bound<'py, PyAny>>,
+    residue_indices: Option<&Bound<'py, PyAny>>,
+    in_context: bool,
+    context: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let coords = array2_to_coords(&coordinates.as_array());
-    let model = SasaModel::from_topology(
+    let target = extract_optional_subset_selection(selection, residue_indices)?;
+    let mode = extract_topology_mode(in_context, context)?;
+    let sasa = compute_sasa_from_topology(
         &topology.inner,
+        &coords,
         SasaConfig::new(probe_radius, n_sphere_points),
-    );
-    frame_sasa_to_pydict(py, model.evaluate(&coords))
+        target.as_ref(),
+        mode,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    frame_sasa_to_pydict(py, sasa)
 }
 
 /// Calculate SASA in Å² over a `trajectory` `(n_frames, n_atoms, 3)` in Å using topology
-/// radii and residue mapping (`probe_radius` in Å).
+/// radii and residue mapping (`probe_radius` in Å), optionally restricted to a subset selection.
 #[pyfunction]
-#[pyo3(name = "compute_sasa_trajectory_from_topology", signature = (topology, trajectory, probe_radius=1.4, n_sphere_points=960))]
+#[pyo3(name = "compute_sasa_trajectory_from_topology", signature = (topology, trajectory, probe_radius=1.4, n_sphere_points=960, selection=None, residue_indices=None, in_context=false, context=None))]
 fn compute_sasa_trajectory_from_topology_py<'py>(
     py: Python<'py>,
     topology: &PyTopology,
     trajectory: PyReadonlyArray3<'py, f64>,
     probe_radius: f64,
     n_sphere_points: usize,
+    selection: Option<&Bound<'py, PyAny>>,
+    residue_indices: Option<&Bound<'py, PyAny>>,
+    in_context: bool,
+    context: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let traj = array3_to_trajectory(&trajectory.as_array());
-    let model = SasaModel::from_topology(
+    let target = extract_optional_subset_selection(selection, residue_indices)?;
+    let mode = extract_topology_mode(in_context, context)?;
+    let frames = compute_sasa_trajectory_from_topology(
         &topology.inner,
+        &traj,
         SasaConfig::new(probe_radius, n_sphere_points),
-    );
-    trajectory_sasa_to_pydict(py, model.evaluate_trajectory(&traj))
+        target.as_ref(),
+        mode,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    trajectory_sasa_to_pydict(py, frames)
 }
 
 /// Return the Bondi van der Waals radius in Å for an element symbol (case-insensitive).

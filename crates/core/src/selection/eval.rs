@@ -384,7 +384,7 @@ mod tests {
         let ctx = SelectionContext::new(&top);
         let result = ctx.eval_str("sidechain").unwrap();
         // ALA atoms: N, CA, C — all backbone, so sidechain is empty for this mini topology
-        assert_eq!(result, vec![]);
+        assert!(result.is_empty());
     }
 
     #[test]
@@ -400,7 +400,7 @@ mod tests {
         let top = make_test_topology();
         let ctx = SelectionContext::new(&top);
         let result = ctx.eval_str("none").unwrap();
-        assert_eq!(result, vec![]);
+        assert!(result.is_empty());
     }
 
     #[test]

@@ -14,11 +14,29 @@ pub mod decomposition;
 pub mod entropy;
 pub mod gb_energy;
 pub mod mdcrd;
+pub mod mm_energy;
 pub mod pb_energy;
 pub mod pb_grid;
 pub mod pb_solver;
 pub mod sa_energy;
 pub mod subsystem;
+
+pub use subsystem::{CovalentCutWarning, SubsystemError};
+
+/// Top-level error type for MM-PBSA / MM-GBSA calculations.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum MmpbsaError {
+    #[error(transparent)]
+    Subsystem(#[from] SubsystemError),
+    #[error("{0}")]
+    TrajectoryIo(String),
+    #[error("No frames found in trajectory")]
+    EmptyTrajectory,
+    #[error(
+        "PrecomputedEnergies atom counts do not match resolved complex/receptor/ligand subsystems"
+    )]
+    PrecomputedAtomCountMismatch,
+}
 
 /// A one-atom, one-residue topology without LJ, for solvation tests.
 #[cfg(test)]

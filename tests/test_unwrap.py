@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from rust_simulation_tools import unwrap_system
+from rust_simulation_tools import read_prmtop, unwrap_system
 
 
 class TestUnwrapSystem:
@@ -188,6 +188,96 @@ class TestUnwrapSystem:
         )
         assert unwrapped_f32.dtype == np.float32
         np.testing.assert_allclose(unwrapped_f32[1], expected_frame1, atol=1e-5)
+
+    def test_broken_frame0_made_whole_by_fragment_indices_across_int_dtypes(self):
+        """Molecules split across PBC in frame 0 are assembled and tracked coherently."""
+        trajectory = np.array([
+            [[9.6, 5.0, 5.0], [0.4, 5.0, 5.0], [2.0, 5.0, 5.0]],
+            [[0.2, 5.0, 5.0], [1.0, 5.0, 5.0], [2.3, 5.0, 5.0]],
+        ], dtype=np.float64)
+        boxes = np.array([[10.0, 10.0, 10.0], [10.0, 10.0, 10.0]], dtype=np.float64)
+
+        for fragments in [
+            np.array([0, 0, 1], dtype=np.int64),
+            np.array([0, 0, 1], dtype=np.int32),
+            np.array([0, 0, 1], dtype=np.uintp),
+            [0, 0, 1],
+        ]:
+            unwrapped = unwrap_system(trajectory, boxes, fragment_indices=fragments)
+            np.testing.assert_allclose(
+                unwrapped[0], [[9.6, 5.0, 5.0], [10.4, 5.0, 5.0], [2.0, 5.0, 5.0]], atol=1e-10
+            )
+            np.testing.assert_allclose(
+                unwrapped[1], [[10.2, 5.0, 5.0], [11.0, 5.0, 5.0], [2.3, 5.0, 5.0]], atol=1e-10
+            )
+
+        with pytest.raises(ValueError, match="fragment_indices"):
+            unwrap_system(trajectory, boxes, fragment_indices=[0, 0])
+
+    def test_topology_bond_inference_makes_branched_molecule_whole(self, tmp_path):
+        """unwrap_system(..., topology=topo) infers connected components from Topology bonds."""
+        pointers = [0] * 28
+        pointers[0] = 3   # NATOM
+        pointers[1] = 1   # NTYPES
+        pointers[3] = 2   # MBONA (bonds without H)
+        pointers[11] = 1  # NRES
+        pointers[12] = 2  # NBONA
+        pointers[15] = 1  # NUMBND
+        pointers_str = " ".join(str(x) for x in pointers)
+        # Bond atom 0-1 (prmtop 3*idx: 0, 3, type 1) and atom 0-2 (0, 6, type 1)
+        prmtop_text = f"""%VERSION  VERSION_STAMP = V0001.000
+%FLAG TITLE
+%FORMAT(20a4)
+branched_unwrap
+%FLAG POINTERS
+%FORMAT(10I8)
+{pointers_str}
+%FLAG ATOM_NAME
+%FORMAT(20a4)
+C0  C1  C2  
+%FLAG CHARGE
+%FORMAT(5E16.8)
+  0.0  0.0  0.0
+%FLAG ATOM_TYPE_INDEX
+%FORMAT(10I8)
+  1  1  1
+%FLAG RESIDUE_LABEL
+%FORMAT(20a4)
+MOL 
+%FLAG RESIDUE_POINTER
+%FORMAT(10I8)
+  1
+%FLAG BOND_FORCE_CONSTANT
+%FORMAT(5E16.8)
+  300.0
+%FLAG BOND_EQUIL_VALUE
+%FORMAT(5E16.8)
+  1.5
+%FLAG BONDS_WITHOUT_HYDROGEN
+%FORMAT(10I8)
+  0  3  1  0  6  1
+%FLAG NONBONDED_PARM_INDEX
+%FORMAT(10I8)
+  1
+%FLAG LENNARD_JONES_ACOEF
+%FORMAT(5E16.8)
+  0.0
+%FLAG LENNARD_JONES_BCOEF
+%FORMAT(5E16.8)
+  0.0
+"""
+        prmtop_path = tmp_path / "branched.prmtop"
+        prmtop_path.write_text(prmtop_text)
+        topo = read_prmtop(str(prmtop_path))
+
+        # True frame 0: C0 at 9.0, C1 at 6.0 (-3.0), C2 at 12.0 (+3.0, wrapped to 2.0) in 10 Å box.
+        traj = np.array([[[9.0, 5.0, 5.0], [6.0, 5.0, 5.0], [2.0, 5.0, 5.0]]], dtype=np.float64)
+        boxes = np.array([[10.0, 10.0, 10.0]], dtype=np.float64)
+
+        unwrapped = unwrap_system(traj, boxes, topology=topo)
+        np.testing.assert_allclose(
+            unwrapped[0], [[9.0, 5.0, 5.0], [6.0, 5.0, 5.0], [12.0, 5.0, 5.0]], atol=1e-10
+        )
 
 
 if __name__ == '__main__':

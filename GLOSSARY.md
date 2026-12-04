@@ -27,3 +27,11 @@ _Avoid_: correction map, cross-term (alone)
 **tleap reference**:
 A prmtop made by AmberTools tleap from the same structure we parameterize, committed as a test fixture alongside the script that regenerates it. The trusted answer our Topology output is compared against, for as long as AmberTools is the oracle.
 _Avoid_: golden file, expected prmtop
+
+**Fragment**:
+A covalently connected molecule or user-grouped set of atoms unwrapped coherently across periodic boundaries (`fragment_indices` or connected components of a Topology's bonds).
+_Avoid_: cluster, segment (when referring to PBC unwrapping units)
+
+**Subset selection**:
+A target subset of a Topology's atoms or residues — specified by atom indices, residue indices, a `Selection`, or a VMD expression (`SubsetSelection`) — evaluated in isolation or in complex context by SASA and MM-PBSA.
+_Avoid_: mask (except for AMBER restraint masks), fragment (when referring to a SASA or MM-PBSA subset selection)

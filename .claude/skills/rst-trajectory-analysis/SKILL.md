@@ -47,7 +47,10 @@ sasa["per_residue"]  # ndarray (n_residues,), ordered by residue index
 traj_sasa = rst.compute_sasa_trajectory_from_topology(topo, trajectory)
 # traj_sasa["total"] -> ndarray (n_frames,); np.mean / np.std over it.
 # traj_sasa["per_residue"] -> list of per-frame dicts (residue_idx -> area).
-# Lower level: rst.calculate_sasa(coords, radii, residue_indices)
+# Subset SASA: isolated (in_context=False) or occluded by solute complex (in_context=True):
+prot_sasa   = rst.compute_sasa_from_topology(topo, coords, selection="protein")
+pocket_sasa = rst.compute_sasa_from_topology(topo, coords, selection="resid 45-60", in_context=True)
+# Lower level: rst.calculate_sasa(coords, radii, residue_indices, selection=None, in_context=False)
 ```
 
 ## Alignment (Kabsch / RMSD fit)
@@ -61,8 +64,8 @@ aligned  = rst.kabsch_align(trajectory, trajectory[0], backbone.indices)
 ## PBC unwrapping
 
 ```python
-unwrapped, boxes = rst.unwrap_dcd("trajectory.dcd")         # from file
-unwrapped        = rst.unwrap_system(trajectory, boxes)     # from arrays
+unwrapped, boxes = rst.unwrap_dcd("trajectory.dcd")                      # from file
+unwrapped        = rst.unwrap_system(trajectory, boxes, topology=topo)   # or fragment_indices=...
 ```
 
 ## Interaction fingerprints (per-residue LJ + electrostatics)

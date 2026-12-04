@@ -10,12 +10,16 @@ use crate::gb_energy::{compute_gb_energy, GbParams};
 use crate::mdcrd::MdcrdReader;
 use crate::pb_energy::{compute_pb_energy, PbParams};
 use crate::sa_energy::{compute_sa_energy, SaParams};
-use crate::subsystem::{build_complex_subsystem, extract_coords};
+use crate::subsystem::{
+    build_complex_subsystem_targets, extract_coords, ComplexSubsystem, CovalentCutWarning,
+};
+use crate::MmpbsaError;
 use rayon::prelude::*;
-use rst_core::topology::{Bond, Topology};
+use rst_core::selection::SubsetSelection;
+use rst_core::topology::Topology;
 use rst_core::trajectory::dcd::DcdReader;
+use rst_core::wrapping::reimage_frame;
 use rst_mm::MmModel;
-use std::collections::VecDeque;
 use std::path::Path;
 
 /// Solvation method selection for polar solvation energy.
@@ -42,7 +46,7 @@ impl SubsystemEnergy {
 }
 
 /// Per-frame binding energy decomposition.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FrameEnergy {
     pub complex: SubsystemEnergy,
     pub receptor: SubsystemEnergy,
@@ -51,6 +55,7 @@ pub struct FrameEnergy {
     pub delta_polar: f64,
     pub delta_sa: f64,
     pub delta_total: f64,
+    pub warnings: Vec<CovalentCutWarning>,
 }
 
 /// Summary statistics for binding energy over multiple frames.
@@ -71,6 +76,7 @@ pub struct BindingResult {
     /// callers can run follow-up analyses (e.g. decomposition) without
     /// re-reading the trajectory.
     pub last_frame_coords: Vec<[f64; 3]>,
+    pub warnings: Vec<CovalentCutWarning>,
 }
 
 /// Trajectory file format.
@@ -85,13 +91,59 @@ pub enum TrajectoryFormat {
     Dcd,
 }
 
+impl TrajectoryFormat {
+    /// Select a trajectory format from an optional format name (`"dcd"` or `"mdcrd"`).
+    pub fn from_name(format: Option<&str>, has_box: bool) -> Self {
+        match format.unwrap_or("mdcrd") {
+            "dcd" => Self::Dcd,
+            _ => Self::Mdcrd { has_box },
+        }
+    }
+}
+
+/// Physical binding model specification (independent of trajectory reader settings).
+#[derive(Debug, Clone)]
+pub struct BindingSpec {
+    pub receptor: SubsetSelection,
+    pub ligand: SubsetSelection,
+    pub allow_covalent_cuts: bool,
+    pub solvation_method: SolvationMethod,
+    pub sa_params: SaParams,
+}
+
+/// Trajectory reader and frame-slicing options for [`compute_binding_energy_with_spec`].
+#[derive(Debug, Clone)]
+pub struct TrajectoryOptions {
+    pub format: TrajectoryFormat,
+    pub stride: usize,
+    pub start_frame: usize,
+    pub end_frame: usize,
+}
+
+impl Default for TrajectoryOptions {
+    fn default() -> Self {
+        Self {
+            format: TrajectoryFormat::Mdcrd { has_box: false },
+            stride: 1,
+            start_frame: 0,
+            end_frame: usize::MAX,
+        }
+    }
+}
+
 /// Configuration for the binding free energy calculation.
 #[derive(Debug, Clone)]
 pub struct BindingConfig {
-    /// 0-based residue indices for the receptor.
+    /// 0-based residue indices for the receptor (used when `receptor_selection` is `None`).
     pub receptor_residues: Vec<usize>,
-    /// 0-based residue indices for the ligand.
+    /// 0-based residue indices for the ligand (used when `ligand_selection` is `None`).
     pub ligand_residues: Vec<usize>,
+    /// Optional general subset selection for the receptor (overrides `receptor_residues`).
+    pub receptor_selection: Option<SubsetSelection>,
+    /// Optional general subset selection for the ligand (overrides `ligand_residues`).
+    pub ligand_selection: Option<SubsetSelection>,
+    /// Whether covalent bonds crossing between receptor and ligand are permitted.
+    pub allow_covalent_cuts: bool,
     /// Polar solvation method (GB or PB).
     pub solvation_method: SolvationMethod,
     /// SA calculation parameters.
@@ -106,122 +158,70 @@ pub struct BindingConfig {
     pub end_frame: usize,
 }
 
-/// Compute binding energy for a single coordinate frame.
-///
-/// # Arguments
-/// * `complex_top` - Complex topology
-/// * `receptor_top` - Pre-built receptor sub-topology
-/// * `ligand_top` - Pre-built ligand sub-topology
-/// * `receptor_atoms` - Atom indices of receptor in complex
-/// * `ligand_atoms` - Atom indices of ligand in complex
-/// * `coords` - Full complex coordinates (Angstroms)
-/// * `gb_params` - GB parameters
-/// * `sa_params` - SA parameters
+impl Default for BindingConfig {
+    fn default() -> Self {
+        let traj = TrajectoryOptions::default();
+        Self {
+            receptor_residues: Vec::new(),
+            ligand_residues: Vec::new(),
+            receptor_selection: None,
+            ligand_selection: None,
+            allow_covalent_cuts: false,
+            solvation_method: SolvationMethod::GB(GbParams::default()),
+            sa_params: SaParams::default(),
+            trajectory_format: traj.format,
+            stride: traj.stride,
+            start_frame: traj.start_frame,
+            end_frame: traj.end_frame,
+        }
+    }
+}
+
+impl BindingConfig {
+    /// Construct a [`BindingConfig`] with general [`SubsetSelection`] selections.
+    pub fn with_selections(receptor: SubsetSelection, ligand: SubsetSelection) -> Self {
+        Self {
+            receptor_selection: Some(receptor),
+            ligand_selection: Some(ligand),
+            ..Self::default()
+        }
+    }
+
+    /// Extract the trajectory-independent [`BindingSpec`].
+    pub fn spec(&self) -> BindingSpec {
+        let receptor = self
+            .receptor_selection
+            .clone()
+            .unwrap_or_else(|| SubsetSelection::Residues(self.receptor_residues.clone()));
+        let ligand = self
+            .ligand_selection
+            .clone()
+            .unwrap_or_else(|| SubsetSelection::Residues(self.ligand_residues.clone()));
+        BindingSpec {
+            receptor,
+            ligand,
+            allow_covalent_cuts: self.allow_covalent_cuts,
+            solvation_method: self.solvation_method.clone(),
+            sa_params: self.sa_params.clone(),
+        }
+    }
+
+    /// Extract the [`TrajectoryOptions`] for streaming trajectory evaluation.
+    pub fn trajectory_options(&self) -> TrajectoryOptions {
+        TrajectoryOptions {
+            format: self.trajectory_format.clone(),
+            stride: self.stride,
+            start_frame: self.start_frame,
+            end_frame: self.end_frame,
+        }
+    }
+}
+
 /// Pre-built MM models for complex, receptor, and ligand topologies.
 struct PrebuiltModels {
     complex: MmModel,
     receptor: MmModel,
     ligand: MmModel,
-}
-
-/// Reimage complex coordinates to make all molecules contiguous.
-///
-/// When coordinates come from a periodic MD trajectory, atoms may be wrapped
-/// into the primary unit cell, splitting covalently bonded molecules across
-/// periodic boundaries. This function:
-/// 1. Walks the bond graph via BFS to unwrap each connected component
-///    (making each chain/molecule contiguous).
-/// 2. Translates all components to be near the first (largest) component
-///    using minimum image convention on geometric centers.
-fn reimage_complex(coords: &mut [[f64; 3]], bonds: &[Bond], box_dims: [f64; 3]) {
-    let n = coords.len();
-    if n == 0 {
-        return;
-    }
-
-    // Build adjacency list from bonds
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for &Bond { i: a, j: b, .. } in bonds {
-        if a < n && b < n {
-            adj[a].push(b);
-            adj[b].push(a);
-        }
-    }
-
-    // BFS to unwrap each connected component and collect membership
-    let mut visited = vec![false; n];
-    let mut components: Vec<Vec<usize>> = Vec::new();
-
-    for start in 0..n {
-        if visited[start] {
-            continue;
-        }
-
-        let mut component = Vec::new();
-        let mut queue = VecDeque::new();
-        queue.push_back(start);
-        visited[start] = true;
-
-        while let Some(current) = queue.pop_front() {
-            component.push(current);
-            for &neighbor in &adj[current] {
-                if !visited[neighbor] {
-                    visited[neighbor] = true;
-                    // Unwrap neighbor relative to current atom using minimum image
-                    for d in 0..3 {
-                        let diff = coords[neighbor][d] - coords[current][d];
-                        if diff > box_dims[d] * 0.5 {
-                            coords[neighbor][d] -= box_dims[d];
-                        } else if diff < -box_dims[d] * 0.5 {
-                            coords[neighbor][d] += box_dims[d];
-                        }
-                    }
-                    queue.push_back(neighbor);
-                }
-            }
-        }
-
-        components.push(component);
-    }
-
-    // Shift all components to be near the first component
-    if components.len() <= 1 {
-        return;
-    }
-
-    let ref_center = geometric_center(coords, &components[0]);
-    for comp in &components[1..] {
-        let comp_center = geometric_center(coords, comp);
-        let mut shift = [0.0; 3];
-        for d in 0..3 {
-            let diff = comp_center[d] - ref_center[d];
-            if diff > box_dims[d] * 0.5 {
-                shift[d] = -box_dims[d];
-            } else if diff < -box_dims[d] * 0.5 {
-                shift[d] = box_dims[d];
-            }
-        }
-        for &atom in comp {
-            for d in 0..3 {
-                coords[atom][d] += shift[d];
-            }
-        }
-    }
-}
-
-/// Compute the geometric center of a subset of atoms.
-fn geometric_center(coords: &[[f64; 3]], indices: &[usize]) -> [f64; 3] {
-    let n = indices.len() as f64;
-    let mut center = [0.0; 3];
-    for &i in indices {
-        for d in 0..3 {
-            center[d] += coords[i][d];
-        }
-    }
-    for d in 0..3 {
-        center[d] /= n;
-    }
-    center
 }
 
 /// Compute polar solvation energy for a subsystem using the selected method.
@@ -298,6 +298,7 @@ fn compute_frame_energy(
         delta_polar,
         delta_sa,
         delta_total,
+        warnings: Vec::new(),
     }
 }
 
@@ -336,25 +337,24 @@ fn process_frame(
     energy
 }
 
-/// Run the full MM-GBSA binding free energy calculation over a trajectory.
-///
-/// # Arguments
-/// * `complex_top` - Parsed complex topology
-/// * `trajectory_path` - Path to mdcrd trajectory file (coordinates in Angstroms)
-/// * `config` - Binding calculation configuration
-///
-/// # Returns
-/// `BindingResult` with per-frame energies and summary statistics.
-pub fn compute_binding_energy(
+struct PreparedPipeline {
+    sub: ComplexSubsystem,
+    receptor_top: Topology,
+    ligand_top: Topology,
+    models: PrebuiltModels,
+}
+
+fn prepare_pipeline(
     complex_top: &Topology,
-    trajectory_path: &Path,
-    config: &BindingConfig,
-) -> Result<BindingResult, String> {
-    // Derive the complex as the union of stripped receptor + ligand residues.
-    let sub = build_complex_subsystem(
+    spec: &BindingSpec,
+    ref_coords: Option<&[[f64; 3]]>,
+) -> Result<PreparedPipeline, MmpbsaError> {
+    let sub = build_complex_subsystem_targets(
         complex_top,
-        &config.receptor_residues,
-        &config.ligand_residues,
+        &spec.receptor,
+        &spec.ligand,
+        ref_coords,
+        spec.allow_covalent_cuts,
     )?;
     let (receptor_top, ligand_top) = sub.partner_topologies()?;
 
@@ -367,187 +367,156 @@ pub fn compute_binding_energy(
         sub.ligand.residues.len(),
     );
 
-    // Pre-build topology-invariant MM models (exclusions, 1-4 scaling) once,
-    // rather than rebuilding them for every frame and subsystem.
     let models = PrebuiltModels {
         complex: MmModel::new(&sub.topology),
         receptor: MmModel::new(&receptor_top),
         ligand: MmModel::new(&ligand_top),
     };
 
-    let stride = config.stride.max(1);
-    let start_frame = config.start_frame;
-    let end_frame = config.end_frame;
+    Ok(PreparedPipeline {
+        sub,
+        receptor_top,
+        ligand_top,
+        models,
+    })
+}
+
+/// Run the full MM-PBSA/GBSA binding free energy calculation over a trajectory
+/// from decoupled [`BindingSpec`] and [`TrajectoryOptions`].
+pub fn compute_binding_energy_with_spec(
+    complex_top: &Topology,
+    trajectory_path: &Path,
+    spec: &BindingSpec,
+    traj: &TrajectoryOptions,
+) -> Result<BindingResult, MmpbsaError> {
+    let stride = traj.stride.max(1);
+    let start_frame = traj.start_frame;
+    let end_frame = traj.end_frame;
 
     const BATCH_SIZE: usize = 64;
+    let mut pipeline: Option<PreparedPipeline> = None;
     let mut frames: Vec<FrameEnergy> = Vec::new();
     let mut last_frame_coords: Vec<[f64; 3]> = Vec::new();
     let mut global_frame_idx: usize = 0;
 
-    // Helper closure to process a batch of frames in parallel
-    let process_batch = |batch: &[Vec<[f64; 3]>],
-                         start_idx: usize,
-                         effective_complex_top: &Topology,
-                         receptor_top: &Topology,
-                         ligand_top: &Topology,
-                         receptor_sel: &rst_core::topology::AtomSelection,
-                         ligand_sel: &rst_core::topology::AtomSelection,
-                         solvation_method: &SolvationMethod,
-                         sa_params: &SaParams,
-                         models: &PrebuiltModels|
-     -> Vec<FrameEnergy> {
-        let n_threads = rayon::current_num_threads();
-        if batch.len() >= n_threads {
-            // Enough frames to saturate cores — parallelize over frames
-            batch
-                .par_iter()
-                .enumerate()
-                .map(|(idx, coords)| {
-                    process_frame(
-                        effective_complex_top,
-                        receptor_top,
-                        ligand_top,
-                        receptor_sel,
-                        ligand_sel,
+    let process_batch =
+        |batch: &[Vec<[f64; 3]>], start_idx: usize, pipe: &PreparedPipeline| -> Vec<FrameEnergy> {
+            let n_threads = rayon::current_num_threads();
+            if batch.len() >= n_threads {
+                batch
+                    .par_iter()
+                    .enumerate()
+                    .map(|(idx, coords)| {
+                        process_frame(
+                            &pipe.sub.topology,
+                            &pipe.receptor_top,
+                            &pipe.ligand_top,
+                            &pipe.sub.receptor.sel,
+                            &pipe.sub.ligand.sel,
+                            coords,
+                            &spec.solvation_method,
+                            &spec.sa_params,
+                            start_idx + idx,
+                            &pipe.models,
+                        )
+                    })
+                    .collect()
+            } else {
+                let mut results = Vec::with_capacity(batch.len());
+                for (idx, coords) in batch.iter().enumerate() {
+                    results.push(process_frame(
+                        &pipe.sub.topology,
+                        &pipe.receptor_top,
+                        &pipe.ligand_top,
+                        &pipe.sub.receptor.sel,
+                        &pipe.sub.ligand.sel,
                         coords,
-                        solvation_method,
-                        sa_params,
+                        &spec.solvation_method,
+                        &spec.sa_params,
                         start_idx + idx,
-                        models,
-                    )
-                })
-                .collect()
-        } else {
-            // Few frames — process sequentially to let inner subsystem-level
-            // parallelism (via nested rayon::join) fully utilize all cores
-            let mut results = Vec::with_capacity(batch.len());
-            for (idx, coords) in batch.iter().enumerate() {
-                results.push(process_frame(
-                    effective_complex_top,
-                    receptor_top,
-                    ligand_top,
-                    receptor_sel,
-                    ligand_sel,
-                    coords,
-                    solvation_method,
-                    sa_params,
-                    start_idx + idx,
-                    models,
-                ));
+                        &pipe.models,
+                    ));
+                }
+                results
             }
-            results
+        };
+
+    let mut ingest_frame = |raw_coords: Vec<[f64; 3]>,
+                            box_dims: Option<[f64; 3]>,
+                            batch: &mut Vec<Vec<[f64; 3]>>|
+     -> Result<(), MmpbsaError> {
+        if pipeline.is_none() {
+            let init_coords: std::borrow::Cow<'_, [[f64; 3]]> = match box_dims {
+                Some(b) if raw_coords.len() == complex_top.n_atoms() => {
+                    let mut reimaged = raw_coords.clone();
+                    reimage_frame(&mut reimaged, complex_top.bonds(), b);
+                    std::borrow::Cow::Owned(reimaged)
+                }
+                _ => std::borrow::Cow::Borrowed(&raw_coords),
+            };
+            pipeline = Some(prepare_pipeline(complex_top, spec, Some(&init_coords))?);
         }
+        let pipe = pipeline.as_ref().unwrap();
+        let mut coords = pipe.sub.extract_frame_coords(&raw_coords)?;
+        if let Some(box_dims) = box_dims {
+            reimage_frame(&mut coords, pipe.sub.topology.bonds(), box_dims);
+        }
+        last_frame_coords = coords.clone();
+        batch.push(coords);
+
+        if batch.len() >= BATCH_SIZE {
+            let batch_results = process_batch(batch, global_frame_idx, pipe);
+            global_frame_idx += batch.len();
+            frames.extend(batch_results);
+            batch.clear();
+        }
+        Ok(())
     };
 
-    match &config.trajectory_format {
+    let mut batch: Vec<Vec<[f64; 3]>> = Vec::with_capacity(BATCH_SIZE);
+    match &traj.format {
         TrajectoryFormat::Mdcrd { has_box } => {
-            let mut reader = MdcrdReader::open(trajectory_path, complex_top.n_atoms(), *has_box)?;
+            let mut reader = MdcrdReader::open(trajectory_path, complex_top.n_atoms(), *has_box)
+                .map_err(MmpbsaError::TrajectoryIo)?;
             let mut frame_idx: usize = 0;
-            let mut batch: Vec<Vec<[f64; 3]>> = Vec::with_capacity(BATCH_SIZE);
-            while let Some((coords, box_dims)) = reader.read_frame()? {
+            while let Some((coords, box_dims)) =
+                reader.read_frame().map_err(MmpbsaError::TrajectoryIo)?
+            {
                 if frame_idx >= end_frame {
                     break;
                 }
                 if frame_idx >= start_frame && (frame_idx - start_frame).is_multiple_of(stride) {
-                    let mut coords = sub.extract_frame_coords(&coords)?;
-                    if let Some(box_dims) = box_dims {
-                        reimage_complex(&mut coords, sub.topology.bonds(), box_dims);
-                    }
-                    last_frame_coords = coords.clone();
-                    batch.push(coords);
-
-                    if batch.len() >= BATCH_SIZE {
-                        let batch_results = process_batch(
-                            &batch,
-                            global_frame_idx,
-                            &sub.topology,
-                            &receptor_top,
-                            &ligand_top,
-                            &sub.receptor.sel,
-                            &sub.ligand.sel,
-                            &config.solvation_method,
-                            &config.sa_params,
-                            &models,
-                        );
-                        global_frame_idx += batch.len();
-                        frames.extend(batch_results);
-                        batch.clear();
-                    }
+                    ingest_frame(coords, box_dims, &mut batch)?;
                 }
                 frame_idx += 1;
-            }
-            // Process remaining frames
-            if !batch.is_empty() {
-                let batch_results = process_batch(
-                    &batch,
-                    global_frame_idx,
-                    &sub.topology,
-                    &receptor_top,
-                    &ligand_top,
-                    &sub.receptor.sel,
-                    &sub.ligand.sel,
-                    &config.solvation_method,
-                    &config.sa_params,
-                    &models,
-                );
-                frames.extend(batch_results);
             }
         }
         TrajectoryFormat::Dcd => {
-            let mut reader = DcdReader::open(trajectory_path)?;
+            let mut reader = DcdReader::open(trajectory_path).map_err(MmpbsaError::TrajectoryIo)?;
             let mut frame_idx: usize = 0;
-            let mut batch: Vec<Vec<[f64; 3]>> = Vec::with_capacity(BATCH_SIZE);
-            while let Some((coords, box_info)) = reader.read_frame()? {
+            while let Some((coords, box_info)) =
+                reader.read_frame().map_err(MmpbsaError::TrajectoryIo)?
+            {
                 if frame_idx >= end_frame {
                     break;
                 }
                 if frame_idx >= start_frame && (frame_idx - start_frame).is_multiple_of(stride) {
-                    let mut coords = sub.extract_frame_coords(&coords)?;
-                    // box_info is [a, b, c, alpha, beta, gamma]; lengths in Å
-                    if let Some(box_info) = box_info {
-                        let box_dims = [box_info[0], box_info[1], box_info[2]];
-                        reimage_complex(&mut coords, sub.topology.bonds(), box_dims);
-                    }
-                    last_frame_coords = coords.clone();
-                    batch.push(coords);
-
-                    if batch.len() >= BATCH_SIZE {
-                        let batch_results = process_batch(
-                            &batch,
-                            global_frame_idx,
-                            &sub.topology,
-                            &receptor_top,
-                            &ligand_top,
-                            &sub.receptor.sel,
-                            &sub.ligand.sel,
-                            &config.solvation_method,
-                            &config.sa_params,
-                            &models,
-                        );
-                        global_frame_idx += batch.len();
-                        frames.extend(batch_results);
-                        batch.clear();
-                    }
+                    let box_dims = box_info.map(|b| [b[0], b[1], b[2]]);
+                    ingest_frame(coords, box_dims, &mut batch)?;
                 }
                 frame_idx += 1;
             }
-            // Process remaining frames
-            if !batch.is_empty() {
-                let batch_results = process_batch(
-                    &batch,
-                    global_frame_idx,
-                    &sub.topology,
-                    &receptor_top,
-                    &ligand_top,
-                    &sub.receptor.sel,
-                    &sub.ligand.sel,
-                    &config.solvation_method,
-                    &config.sa_params,
-                    &models,
-                );
-                frames.extend(batch_results);
-            }
         }
+    }
+
+    if !batch.is_empty() {
+        let pipe = pipeline.as_ref().unwrap();
+        let batch_results = process_batch(&batch, global_frame_idx, pipe);
+        frames.extend(batch_results);
+    }
+
+    if pipeline.is_none() {
+        let _ = prepare_pipeline(complex_top, spec, None)?;
     }
 
     log::info!(
@@ -560,7 +529,7 @@ pub fn compute_binding_energy(
     );
 
     if frames.is_empty() {
-        return Err("No frames found in trajectory".to_string());
+        return Err(MmpbsaError::EmptyTrajectory);
     }
 
     // Compute statistics
@@ -590,6 +559,11 @@ pub fn compute_binding_energy(
     let std_delta_sa = sample_std(&delta_sas, mean_delta_sa);
     let sem_delta_total = std_delta_total / n.sqrt();
 
+    let warnings = pipeline
+        .as_ref()
+        .map(|p| p.sub.warnings.clone())
+        .unwrap_or_default();
+
     Ok(BindingResult {
         frames,
         mean_delta_mm,
@@ -602,7 +576,46 @@ pub fn compute_binding_energy(
         std_delta_sa,
         sem_delta_total,
         last_frame_coords,
+        warnings,
     })
+}
+
+/// Run the full MM-GBSA binding free energy calculation over a trajectory.
+pub fn compute_binding_energy(
+    complex_top: &Topology,
+    trajectory_path: &Path,
+    config: &BindingConfig,
+) -> Result<BindingResult, MmpbsaError> {
+    compute_binding_energy_with_spec(
+        complex_top,
+        trajectory_path,
+        &config.spec(),
+        &config.trajectory_options(),
+    )
+}
+
+/// Compute binding energy for a single frame from a [`BindingSpec`].
+pub fn compute_binding_energy_single_frame_spec(
+    complex_top: &Topology,
+    coords: &[[f64; 3]],
+    spec: &BindingSpec,
+) -> Result<FrameEnergy, MmpbsaError> {
+    let pipe = prepare_pipeline(complex_top, spec, Some(coords))?;
+    let complex_coords = pipe.sub.extract_frame_coords(coords)?;
+
+    let mut frame = compute_frame_energy(
+        &pipe.sub.topology,
+        &pipe.receptor_top,
+        &pipe.ligand_top,
+        &pipe.sub.receptor.sel.atom_indices,
+        &pipe.sub.ligand.sel.atom_indices,
+        &complex_coords,
+        &spec.solvation_method,
+        &spec.sa_params,
+        &pipe.models,
+    );
+    frame.warnings = pipe.sub.warnings;
+    Ok(frame)
 }
 
 /// Compute binding energy for a single frame from pre-loaded coordinates.
@@ -612,32 +625,8 @@ pub fn compute_binding_energy_single_frame(
     complex_top: &Topology,
     coords: &[[f64; 3]],
     config: &BindingConfig,
-) -> Result<FrameEnergy, String> {
-    let sub = build_complex_subsystem(
-        complex_top,
-        &config.receptor_residues,
-        &config.ligand_residues,
-    )?;
-    let complex_coords = sub.extract_frame_coords(coords)?;
-    let (receptor_top, ligand_top) = sub.partner_topologies()?;
-
-    let models = PrebuiltModels {
-        complex: MmModel::new(&sub.topology),
-        receptor: MmModel::new(&receptor_top),
-        ligand: MmModel::new(&ligand_top),
-    };
-
-    Ok(compute_frame_energy(
-        &sub.topology,
-        &receptor_top,
-        &ligand_top,
-        &sub.receptor.sel.atom_indices,
-        &sub.ligand.sel.atom_indices,
-        &complex_coords,
-        &config.solvation_method,
-        &config.sa_params,
-        &models,
-    ))
+) -> Result<FrameEnergy, MmpbsaError> {
+    compute_binding_energy_single_frame_spec(complex_top, coords, &config.spec())
 }
 
 #[cfg(test)]
@@ -683,6 +672,7 @@ mod tests {
             stride: 1,
             start_frame: 0,
             end_frame: usize::MAX,
+            ..BindingConfig::default()
         };
 
         let result = compute_binding_energy_single_frame(&top, &coords, &config)

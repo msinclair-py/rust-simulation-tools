@@ -7,7 +7,11 @@
 
 use crate::gb_energy::{GbEnergy, GbParams};
 use crate::sa_energy::{SaEnergy, SaParams};
-use crate::subsystem::{build_complex_subsystem, extract_coords, PartnerSubsystem};
+use crate::subsystem::{
+    build_complex_subsystem_targets, extract_coords, CovalentCutWarning, PartnerSubsystem,
+};
+use crate::MmpbsaError;
+use rst_core::selection::SubsetSelection;
 use rst_core::topology::Topology;
 use rst_mm::{nonbonded, MmModel};
 
@@ -54,6 +58,8 @@ pub struct DecompositionResult {
     pub receptor_residues: Vec<ResidueContribution>,
     /// Per-residue contributions from ligand residues.
     pub ligand_residues: Vec<ResidueContribution>,
+    /// Any covalent-cut boundary warnings raised during subsystem construction.
+    pub warnings: Vec<CovalentCutWarning>,
 }
 
 /// Compute per-residue decomposition of binding free energy for a single frame.
@@ -78,21 +84,43 @@ pub fn decompose_binding_energy(
     ligand_residues: &[usize],
     gb_params: &GbParams,
     sa_params: &SaParams,
-) -> Result<DecompositionResult, String> {
+) -> Result<DecompositionResult, MmpbsaError> {
     decompose_binding_energy_impl(
         complex_top,
         coords,
-        receptor_residues,
-        ligand_residues,
+        &SubsetSelection::Residues(receptor_residues.to_vec()),
+        &SubsetSelection::Residues(ligand_residues.to_vec()),
         gb_params,
         sa_params,
+        false,
+        None,
+    )
+}
+
+/// Decompose binding free energy per residue using general [`SubsetSelection`] selections.
+pub fn decompose_binding_energy_selections(
+    complex_top: &Topology,
+    coords: &[[f64; 3]],
+    receptor: &SubsetSelection,
+    ligand: &SubsetSelection,
+    gb_params: &GbParams,
+    sa_params: &SaParams,
+    allow_covalent_cuts: bool,
+) -> Result<DecompositionResult, MmpbsaError> {
+    decompose_binding_energy_impl(
+        complex_top,
+        coords,
+        receptor,
+        ligand,
+        gb_params,
+        sa_params,
+        allow_covalent_cuts,
         None,
     )
 }
 
 /// Like [`decompose_binding_energy`], but accepts pre-computed GB and SA
-/// energies to skip their recomputation. Use this when you have already
-/// called `compute_binding_energy` and want to reuse those results.
+/// energies to skip their recomputation.
 pub fn decompose_binding_energy_with_precomputed(
     complex_top: &Topology,
     coords: &[[f64; 3]],
@@ -101,14 +129,38 @@ pub fn decompose_binding_energy_with_precomputed(
     gb_params: &GbParams,
     sa_params: &SaParams,
     precomputed: PrecomputedEnergies,
-) -> Result<DecompositionResult, String> {
+) -> Result<DecompositionResult, MmpbsaError> {
+    decompose_binding_energy_selections_with_precomputed(
+        complex_top,
+        coords,
+        &SubsetSelection::Residues(receptor_residues.to_vec()),
+        &SubsetSelection::Residues(ligand_residues.to_vec()),
+        gb_params,
+        sa_params,
+        false,
+        precomputed,
+    )
+}
+
+/// Like [`decompose_binding_energy_selections`], reusing pre-computed GB and SA energies.
+pub fn decompose_binding_energy_selections_with_precomputed(
+    complex_top: &Topology,
+    coords: &[[f64; 3]],
+    receptor: &SubsetSelection,
+    ligand: &SubsetSelection,
+    gb_params: &GbParams,
+    sa_params: &SaParams,
+    allow_covalent_cuts: bool,
+    precomputed: PrecomputedEnergies,
+) -> Result<DecompositionResult, MmpbsaError> {
     decompose_binding_energy_impl(
         complex_top,
         coords,
-        receptor_residues,
-        ligand_residues,
+        receptor,
+        ligand,
         gb_params,
         sa_params,
+        allow_covalent_cuts,
         Some(precomputed),
     )
 }
@@ -146,28 +198,50 @@ fn assemble_contributions(
 fn decompose_binding_energy_impl(
     complex_top: &Topology,
     coords: &[[f64; 3]],
-    receptor_residues: &[usize],
-    ligand_residues: &[usize],
+    receptor: &SubsetSelection,
+    ligand: &SubsetSelection,
     gb_params: &GbParams,
     sa_params: &SaParams,
+    allow_covalent_cuts: bool,
     precomputed: Option<PrecomputedEnergies>,
-) -> Result<DecompositionResult, String> {
-    let sub = build_complex_subsystem(complex_top, receptor_residues, ligand_residues)?;
+) -> Result<DecompositionResult, MmpbsaError> {
+    let sub = build_complex_subsystem_targets(
+        complex_top,
+        receptor,
+        ligand,
+        Some(coords),
+        allow_covalent_cuts,
+    )?;
     let complex_coords = sub.extract_frame_coords(coords)?;
     let (rec_sub_top, lig_sub_top) = sub.partner_topologies()?;
     let effective_complex_top = &sub.topology;
     let rec_sel = &sub.receptor.sel;
     let lig_sel = &sub.ligand.sel;
 
+    if let Some(ref pre) = precomputed {
+        let n_c = effective_complex_top.n_atoms();
+        let n_r = rec_sub_top.n_atoms();
+        let n_l = lig_sub_top.n_atoms();
+        if pre.complex_gb.born_radii.len() != n_c
+            || pre.receptor_gb.born_radii.len() != n_r
+            || pre.ligand_gb.born_radii.len() != n_l
+            || pre.complex_sa.per_atom_sasa.len() != n_c
+            || pre.receptor_sa.per_atom_sasa.len() != n_r
+            || pre.ligand_sa.per_atom_sasa.len() != n_l
+        {
+            return Err(MmpbsaError::PrecomputedAtomCountMismatch);
+        }
+    }
+
     let atom_res = effective_complex_top.atom_residue_indices();
-    // Exclusions and 1-4 scaling of the effective complex (not the original
-    // solvated topology).
     let mm = MmModel::new(effective_complex_top);
     let q = effective_complex_top.charges();
 
-    let mut terms = vec![ResidueTerms::default(); effective_complex_top.n_residues()];
+    let mut rec_terms = vec![ResidueTerms::default(); effective_complex_top.n_residues()];
+    let mut lig_terms = vec![ResidueTerms::default(); effective_complex_top.n_residues()];
 
-    // Accumulate pairwise vdW + elec per residue (receptor↔ligand only)
+    // Accumulate pairwise vdW + elec per partner residue (kept separate so even an
+    // intra-residue covalent split under allow_covalent_cuts=true never double-counts).
     for &ri in &rec_sel.atom_indices {
         for &li in &lig_sel.atom_indices {
             let Some(scaling) = mm.pair_scaling(ri, li) else {
@@ -181,24 +255,18 @@ fn decompose_binding_energy_impl(
             let (vdw_e, elec_e, _) =
                 nonbonded::pair(effective_complex_top, &mm, ri, li, r2, scaling);
 
-            // Split equally between the two residues
             let res_ri = atom_res[ri];
             let res_li = atom_res[li];
-            terms[res_ri].vdw += vdw_e * 0.5;
-            terms[res_li].vdw += vdw_e * 0.5;
-            terms[res_ri].elec += elec_e * 0.5;
-            terms[res_li].elec += elec_e * 0.5;
+            rec_terms[res_ri].vdw += vdw_e * 0.5;
+            lig_terms[res_li].vdw += vdw_e * 0.5;
+            rec_terms[res_ri].elec += elec_e * 0.5;
+            lig_terms[res_li].elec += elec_e * 0.5;
         }
     }
 
-    // Extract coordinates for receptor and ligand (needed for both GB and SA
-    // when not using precomputed values, and also used later for SA per-atom
-    // distribution even with precomputed values).
     let rec_coords = extract_coords(&complex_coords, &rec_sel.atom_indices);
     let lig_coords = extract_coords(&complex_coords, &lig_sel.atom_indices);
 
-    // GB decomposition: per-atom ΔGB = GB(complex) - GB(receptor/ligand)
-    // Compute Born radii and GB energy for all three systems
     let (complex_gb, rec_gb, lig_gb) = if let Some(ref pre) = precomputed {
         (
             pre.complex_gb.clone(),
@@ -213,50 +281,36 @@ fn decompose_binding_energy_impl(
         (complex_gb, rec_gb, lig_gb)
     };
 
-    // Per-atom GB contribution: distribute total ΔGB proportionally to
-    // the change in each atom's self-energy term (q²/R)
     let total_delta_gb = complex_gb.total - rec_gb.total - lig_gb.total;
-
-    // Compute per-atom self-energy change as a proxy for distribution
     let dielectric_factor =
         -0.5 * (1.0 / gb_params.solute_dielectric - 1.0 / gb_params.solvent_dielectric);
-    let mut atom_gb_weights: Vec<f64> = Vec::with_capacity(effective_complex_top.n_atoms());
-    let mut total_weight = 0.0f64;
-
-    // For receptor atoms
-    for (local_i, &global_i) in rec_sel.atom_indices.iter().enumerate() {
-        let q = q[global_i];
-        let self_complex = dielectric_factor * q * q / complex_gb.born_radii[global_i];
-        let self_isolated = dielectric_factor * q * q / rec_gb.born_radii[local_i];
-        let w = (self_complex - self_isolated).abs();
-        atom_gb_weights.push(w);
-        total_weight += w;
-    }
-    // For ligand atoms
-    for (local_i, &global_i) in lig_sel.atom_indices.iter().enumerate() {
-        let q = q[global_i];
-        let self_complex = dielectric_factor * q * q / complex_gb.born_radii[global_i];
-        let self_isolated = dielectric_factor * q * q / lig_gb.born_radii[local_i];
-        let w = (self_complex - self_isolated).abs();
-        atom_gb_weights.push(w);
-        total_weight += w;
-    }
-
-    // Distribute ΔGB to residues by weight
-    if total_weight > 1e-20 {
-        let all_selected: Vec<usize> = rec_sel
-            .atom_indices
+    let born_weights = |atoms: &[usize], sub_radii: &[f64]| -> Vec<f64> {
+        atoms
             .iter()
-            .chain(lig_sel.atom_indices.iter())
-            .copied()
-            .collect();
-        for (idx, &global_i) in all_selected.iter().enumerate() {
-            let frac = atom_gb_weights[idx] / total_weight;
-            terms[atom_res[global_i]].polar += total_delta_gb * frac;
-        }
+            .enumerate()
+            .map(|(local_i, &global_i)| {
+                let qi = q[global_i];
+                let self_complex = dielectric_factor * qi * qi / complex_gb.born_radii[global_i];
+                let self_isolated = dielectric_factor * qi * qi / sub_radii[local_i];
+                (self_complex - self_isolated).abs()
+            })
+            .collect()
+    };
+    let rec_gb_weights = born_weights(&rec_sel.atom_indices, &rec_gb.born_radii);
+    let lig_gb_weights = born_weights(&lig_sel.atom_indices, &lig_gb.born_radii);
+    let total_weight: f64 = rec_gb_weights.iter().sum::<f64>() + lig_gb_weights.iter().sum::<f64>();
+
+    if total_weight > 1e-20 {
+        let distribute_gb = |atoms: &[usize], weights: &[f64], terms: &mut [ResidueTerms]| {
+            for (local_i, &global_i) in atoms.iter().enumerate() {
+                terms[atom_res[global_i]].polar +=
+                    total_delta_gb * (weights[local_i] / total_weight);
+            }
+        };
+        distribute_gb(&rec_sel.atom_indices, &rec_gb_weights, &mut rec_terms);
+        distribute_gb(&lig_sel.atom_indices, &lig_gb_weights, &mut lig_terms);
     }
 
-    // SA decomposition: per-atom ΔSASA = SASA(complex) - SASA(isolated)
     let (complex_sa, rec_sa, lig_sa) = if let Some(pre) = precomputed {
         (pre.complex_sa, pre.receptor_sa, pre.ligand_sa)
     } else {
@@ -267,18 +321,19 @@ fn decompose_binding_energy_impl(
         (complex_sa, rec_sa, lig_sa)
     };
 
-    for (local_i, &global_i) in rec_sel.atom_indices.iter().enumerate() {
-        let delta_sasa = complex_sa.per_atom_sasa[global_i] - rec_sa.per_atom_sasa[local_i];
-        terms[atom_res[global_i]].sa += sa_params.surface_tension * delta_sasa;
-    }
-    for (local_i, &global_i) in lig_sel.atom_indices.iter().enumerate() {
-        let delta_sasa = complex_sa.per_atom_sasa[global_i] - lig_sa.per_atom_sasa[local_i];
-        terms[atom_res[global_i]].sa += sa_params.surface_tension * delta_sasa;
-    }
+    let distribute_sa = |atoms: &[usize], sub_sasa: &[f64], terms: &mut [ResidueTerms]| {
+        for (local_i, &global_i) in atoms.iter().enumerate() {
+            let delta_sasa = complex_sa.per_atom_sasa[global_i] - sub_sasa[local_i];
+            terms[atom_res[global_i]].sa += sa_params.surface_tension * delta_sasa;
+        }
+    };
+    distribute_sa(&rec_sel.atom_indices, &rec_sa.per_atom_sasa, &mut rec_terms);
+    distribute_sa(&lig_sel.atom_indices, &lig_sa.per_atom_sasa, &mut lig_terms);
 
     Ok(DecompositionResult {
-        receptor_residues: assemble_contributions(&sub.receptor, complex_top, &terms),
-        ligand_residues: assemble_contributions(&sub.ligand, complex_top, &terms),
+        receptor_residues: assemble_contributions(&sub.receptor, complex_top, &rec_terms),
+        ligand_residues: assemble_contributions(&sub.ligand, complex_top, &lig_terms),
+        warnings: sub.warnings,
     })
 }
 

@@ -476,6 +476,28 @@ impl Topology {
         })
     }
 
+    /// Group atom indices (already ordered so each residue's atoms are contiguous) into an [`AtomSelection`].
+    pub fn atom_selection_from_atoms(&self, atom_indices: Vec<usize>) -> AtomSelection {
+        let atom_res = self.atom_residue_indices();
+        let mut residue_offsets = Vec::new();
+        let mut residue_labels = Vec::new();
+        let mut last_res = None;
+        for (pos, &a) in atom_indices.iter().enumerate() {
+            let r = atom_res[a];
+            if last_res != Some(r) {
+                residue_offsets.push(pos);
+                residue_labels.push(self.residue_labels[r].clone());
+                last_res = Some(r);
+            }
+        }
+        residue_offsets.push(atom_indices.len());
+        AtomSelection {
+            atom_indices,
+            residue_offsets,
+            residue_labels,
+        }
+    }
+
     /// Atoms of the given residues, as one flat list.
     pub fn get_atom_indices_for_residues(
         &self,
@@ -534,9 +556,19 @@ impl Topology {
         b.set_lj_table(self.lj.clone());
         let residue_of = self.atom_residue_indices();
         let mut last_residue = None;
+        let mut closed_residues = std::collections::HashSet::new();
         for &old in atoms {
             let r = residue_of[old];
             if last_residue != Some(r) {
+                if closed_residues.contains(&r) {
+                    return Err(format!(
+                        "subset atoms of residue {r} ({}) must be contiguous",
+                        self.residue_labels[r]
+                    ));
+                }
+                if let Some(prev) = last_residue {
+                    closed_residues.insert(prev);
+                }
                 b.add_residue(&self.residue_labels[r]);
                 last_residue = Some(r);
             }

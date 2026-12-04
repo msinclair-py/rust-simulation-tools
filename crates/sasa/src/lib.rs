@@ -6,12 +6,95 @@
 //!
 //! Units: Å and Å².
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
 
 use rayon::prelude::*;
 use rst_core::element::{self, Element};
+use rst_core::residues::is_solute_residue;
+use rst_core::selection::{SubsetSelection, SubsetSelectionError};
 use rst_core::topology::Topology;
 use rst_core::util::distance_squared;
+
+/// Why configuring or evaluating SASA failed.
+#[derive(Debug, Clone)]
+pub enum SasaError {
+    ContextWithoutInContext,
+    InContextWithoutTarget,
+    ResidueIndicesLengthMismatch {
+        got: usize,
+        expected: usize,
+    },
+    EmptySelection,
+    TargetAtomOutOfRange {
+        index: usize,
+        n_atoms: usize,
+    },
+    ContextAtomOutOfRange {
+        index: usize,
+        n_atoms: usize,
+    },
+    CoordinateCountMismatch {
+        frame: Option<usize>,
+        got: usize,
+        expected: usize,
+    },
+    Selection(SubsetSelectionError),
+}
+
+impl fmt::Display for SasaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ContextWithoutInContext => f.write_str("SASA context requires in_context=true"),
+            Self::InContextWithoutTarget => {
+                f.write_str("SASA in_context/context requires a target selection")
+            }
+            Self::ResidueIndicesLengthMismatch { got, expected } => write!(
+                f,
+                "residue_indices length ({got}) must match radii length ({expected})"
+            ),
+            Self::EmptySelection => f.write_str("SASA target selection matched 0 atoms"),
+            Self::TargetAtomOutOfRange { index, n_atoms } => {
+                write!(f, "SASA target atom index {index} out of range (0..{n_atoms})")
+            }
+            Self::ContextAtomOutOfRange { index, n_atoms } => {
+                write!(f, "SASA context atom index {index} out of range (0..{n_atoms})")
+            }
+            Self::CoordinateCountMismatch {
+                frame: Some(idx),
+                got,
+                expected,
+            } => write!(
+                f,
+                "Trajectory frame {idx} coordinate count ({got}) does not match model atom count ({expected})"
+            ),
+            Self::CoordinateCountMismatch {
+                frame: None,
+                got,
+                expected,
+            } => write!(
+                f,
+                "Coordinate count ({got}) does not match model atom count ({expected})"
+            ),
+            Self::Selection(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl std::error::Error for SasaError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Selection(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<SubsetSelectionError> for SasaError {
+    fn from(err: SubsetSelectionError) -> Self {
+        Self::Selection(err)
+    }
+}
 
 /// Parameters for Shrake-Rupley SASA evaluation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,24 +123,85 @@ impl Default for SasaConfig {
     }
 }
 
+/// Physical environment mode when evaluating SASA on a subset of atoms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SasaMode<C = Vec<usize>> {
+    /// Evaluate selected atoms in isolation, ignoring non-selected atoms.
+    Isolated,
+    /// Evaluate selected atoms while occluded by surrounding context atoms.
+    /// When `context` is `None`, the model's default context is used.
+    InContext { context: Option<C> },
+}
+
+impl<C> SasaMode<C> {
+    /// Construct a [`SasaMode`] from boolean/optional parameters, rejecting `context` when `!in_context`.
+    pub fn from_options(in_context: bool, context: Option<C>) -> Result<Self, SasaError> {
+        if !in_context && context.is_some() {
+            return Err(SasaError::ContextWithoutInContext);
+        }
+        Ok(if in_context {
+            Self::InContext { context }
+        } else {
+            Self::Isolated
+        })
+    }
+}
+
+/// Environment mode for [`Topology`]-backed SASA subset evaluation.
+pub type TopologySasaMode = SasaMode<SubsetSelection>;
+
+/// Subset and occlusion options for array-backed SASA evaluation.
+#[derive(Debug, Clone)]
+pub struct ArraySasaOptions {
+    pub target_atoms: Option<Vec<usize>>,
+    pub mode: SasaMode,
+}
+
+impl Default for ArraySasaOptions {
+    fn default() -> Self {
+        Self {
+            target_atoms: None,
+            mode: SasaMode::Isolated,
+        }
+    }
+}
+
+impl ArraySasaOptions {
+    pub fn new(
+        target_atoms: Option<Vec<usize>>,
+        in_context: bool,
+        context: Option<Vec<usize>>,
+    ) -> Result<Self, SasaError> {
+        Ok(Self {
+            target_atoms,
+            mode: SasaMode::from_options(in_context, context)?,
+        })
+    }
+}
+
 /// Single-frame SASA result in Å².
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameSasa {
-    /// Per-atom SASA (`n_atoms`) in Å².
+    /// Per-atom SASA (`n_target_atoms`) in Å².
     pub per_atom: Vec<f64>,
     /// Sparse per-residue SASA (`residue_idx -> sasa`) in Å².
     pub per_residue: HashMap<usize, f64>,
-    /// Total SASA across all atoms in Å².
+    /// Total SASA across evaluated atoms in Å².
     pub total: f64,
+    /// Full residue span (`0..n_residues`) for dense output sizing.
+    n_residues: usize,
 }
 
 impl FrameSasa {
-    /// Dense per-residue SASA (`0..=max_residue_idx`), filling unoccupied indices with `0.0`.
+    /// Dense per-residue SASA (`0..n_residues`), filling unoccupied indices with `0.0`.
     pub fn dense_per_residue(&self) -> Vec<f64> {
-        let Some(&max_key) = self.per_residue.keys().max() else {
-            return Vec::new();
-        };
-        let mut dense = vec![0.0; max_key + 1];
+        let len = self
+            .per_residue
+            .keys()
+            .copied()
+            .max()
+            .map_or(self.n_residues, |m| self.n_residues.max(m + 1));
+        let mut dense = vec![0.0; len];
         for (&k, &v) in &self.per_residue {
             dense[k] = v;
         }
@@ -82,8 +226,8 @@ struct KDTree<'a> {
 }
 
 impl<'a> KDTree<'a> {
-    fn new(coords: &'a [[f64; 3]]) -> Self {
-        let mut indices: Vec<usize> = (0..coords.len()).collect();
+    fn from_indices(coords: &'a [[f64; 3]], atom_indices: &[usize]) -> Self {
+        let mut indices = atom_indices.to_vec();
         let root = Self::build_tree(coords, &mut indices, 0);
         Self { root, coords }
     }
@@ -198,6 +342,10 @@ pub fn generate_fibonacci_sphere(n_points: usize) -> Vec<[f64; 3]> {
 pub struct SasaModel {
     radii: Vec<f64>,
     residue_indices: Vec<usize>,
+    n_residues: usize,
+    default_context_atoms: Option<Vec<usize>>,
+    target_atoms: Vec<usize>,
+    occluder_atoms: Vec<usize>,
     probe_radius: f64,
     sphere_points: Vec<[f64; 3]>,
     n_sphere_points: usize,
@@ -210,9 +358,15 @@ impl SasaModel {
         let sphere_points = generate_fibonacci_sphere(config.n_sphere_points);
         let max_extended_radius =
             radii.iter().copied().fold(0.0_f64, f64::max) + config.probe_radius;
+        let n_residues = residue_indices.iter().copied().max().map_or(0, |m| m + 1);
+        let all_atoms: Vec<usize> = (0..radii.len()).collect();
         Self {
             radii: radii.to_vec(),
             residue_indices: residue_indices.to_vec(),
+            n_residues,
+            default_context_atoms: None,
+            occluder_atoms: all_atoms.clone(),
+            target_atoms: all_atoms,
             probe_radius: config.probe_radius,
             sphere_points,
             n_sphere_points: config.n_sphere_points,
@@ -227,9 +381,132 @@ impl SasaModel {
     }
 
     /// Create a SASA evaluator from a [`Topology`]'s atomic radii and residue indices.
+    ///
+    /// Default in-context occlusion excludes explicit water and mobile counterion
+    /// residues (per [`rst_core::residues::is_solute_residue`]).
     pub fn from_topology(topology: &Topology, config: SasaConfig) -> Self {
         let residue_indices = topology.atom_residue_indices();
-        Self::new(topology.radii(), &residue_indices, config)
+        let mut model = Self::new(topology.radii(), &residue_indices, config);
+        model.n_residues = topology.n_residues();
+        let labels = topology.residue_labels();
+        let solute_atoms: Vec<usize> = (0..topology.n_atoms())
+            .filter(|&a| is_solute_residue(&labels[residue_indices[a]]))
+            .collect();
+        model.default_context_atoms = Some(solute_atoms);
+        model
+    }
+
+    /// Create a SASA evaluator from a [`Topology`] with optional subset selection
+    /// and isolated vs. in-context occlusion.
+    pub fn from_topology_selection(
+        topology: &Topology,
+        target: Option<&SubsetSelection>,
+        mode: TopologySasaMode,
+        ref_coords: Option<&[[f64; 3]]>,
+        config: SasaConfig,
+    ) -> Result<Self, SasaError> {
+        let model = Self::from_topology(topology, config);
+        let Some(target_spec) = target else {
+            if !matches!(mode, TopologySasaMode::Isolated) {
+                return Err(SasaError::InContextWithoutTarget);
+            }
+            return Ok(model);
+        };
+        let target_atoms = target_spec.resolve_canonical(topology, ref_coords)?;
+        if target_atoms.is_empty() {
+            return Err(SasaError::EmptySelection);
+        }
+        let sasa_mode = match mode {
+            TopologySasaMode::Isolated => SasaMode::Isolated,
+            TopologySasaMode::InContext { context: ctx_opt } => {
+                let context = match ctx_opt {
+                    Some(ctx_spec) => Some(ctx_spec.resolve_canonical(topology, ref_coords)?),
+                    None => None,
+                };
+                SasaMode::InContext { context }
+            }
+        };
+        model.with_subset(&target_atoms, sasa_mode)
+    }
+
+    /// Restrict evaluation to `target_atoms` (canonicalized in ascending order) under
+    /// [`SasaMode::Isolated`] or [`SasaMode::InContext`].
+    pub fn with_subset(
+        mut self,
+        target_atoms: &[usize],
+        mode: SasaMode,
+    ) -> Result<Self, SasaError> {
+        let n_atoms = self.radii.len();
+        if target_atoms.is_empty() {
+            return Err(SasaError::EmptySelection);
+        }
+        let mut canonical_set = BTreeSet::new();
+        for &idx in target_atoms {
+            if idx >= n_atoms {
+                return Err(SasaError::TargetAtomOutOfRange {
+                    index: idx,
+                    n_atoms,
+                });
+            }
+            canonical_set.insert(idx);
+        }
+        let canonical_targets: Vec<usize> = canonical_set.iter().copied().collect();
+
+        let occluders = match mode {
+            SasaMode::Isolated => canonical_targets.clone(),
+            SasaMode::InContext { context } => {
+                let mut set = canonical_set;
+                match context {
+                    Some(ctx) => {
+                        for idx in ctx {
+                            if idx >= n_atoms {
+                                return Err(SasaError::ContextAtomOutOfRange {
+                                    index: idx,
+                                    n_atoms,
+                                });
+                            }
+                            set.insert(idx);
+                        }
+                    }
+                    None => {
+                        if let Some(ref def_ctx) = self.default_context_atoms {
+                            set.extend(def_ctx.iter().copied());
+                        } else {
+                            set.extend(0..n_atoms);
+                        }
+                    }
+                }
+                set.into_iter().collect()
+            }
+        };
+
+        self.max_extended_radius = occluders
+            .iter()
+            .map(|&i| self.radii[i])
+            .fold(0.0_f64, f64::max)
+            + self.probe_radius;
+        self.target_atoms = canonical_targets;
+        self.occluder_atoms = occluders;
+        Ok(self)
+    }
+
+    /// Restrict evaluation to all atoms belonging to `target_residues`.
+    pub fn with_residue_subset(
+        self,
+        target_residues: &[usize],
+        mode: SasaMode,
+    ) -> Result<Self, SasaError> {
+        let want: HashSet<usize> = target_residues.iter().copied().collect();
+        let atoms: Vec<usize> = self
+            .residue_indices
+            .iter()
+            .enumerate()
+            .filter_map(|(atom_idx, r)| want.contains(r).then_some(atom_idx))
+            .collect();
+        if atoms.is_empty() {
+            return Err(SasaError::EmptySelection);
+        }
+        self.with_subset(&atoms, mode)
     }
 
     #[inline]
@@ -275,17 +552,17 @@ impl SasaModel {
 
     /// Per-atom SASA in Å² for one coordinate frame.
     pub fn per_atom(&self, coords: &[[f64; 3]]) -> Vec<f64> {
-        let kdtree = KDTree::new(coords);
-        (0..coords.len())
-            .into_par_iter()
+        let kdtree = KDTree::from_indices(coords, &self.occluder_atoms);
+        self.target_atoms
+            .par_iter()
             .map_init(
                 || Vec::with_capacity(100),
-                |neighbors, i| self.atom_sasa(&kdtree, coords, i, neighbors),
+                |neighbors, &atom_idx| self.atom_sasa(&kdtree, coords, atom_idx, neighbors),
             )
             .collect()
     }
 
-    /// Dense per-residue SASA (`0..=max_residue_idx`) in Å² for one coordinate frame.
+    /// Dense per-residue SASA (`0..n_residues`) in Å² for one coordinate frame.
     pub fn per_residue(&self, coords: &[[f64; 3]]) -> Vec<f64> {
         self.evaluate(coords).dense_per_residue()
     }
@@ -299,7 +576,7 @@ impl SasaModel {
     pub fn evaluate(&self, coords: &[[f64; 3]]) -> FrameSasa {
         let per_atom = self.per_atom(coords);
         let mut per_residue = HashMap::new();
-        for (atom_idx, &sasa) in per_atom.iter().enumerate() {
+        for (&atom_idx, &sasa) in self.target_atoms.iter().zip(per_atom.iter()) {
             *per_residue
                 .entry(self.residue_indices[atom_idx])
                 .or_insert(0.0) += sasa;
@@ -309,7 +586,38 @@ impl SasaModel {
             per_atom,
             per_residue,
             total,
+            n_residues: self.n_residues,
         }
+    }
+
+    fn validate_coords(&self, coords: &[[f64; 3]], frame: Option<usize>) -> Result<(), SasaError> {
+        let n_model = self.radii.len();
+        if coords.len() == n_model {
+            Ok(())
+        } else {
+            Err(SasaError::CoordinateCountMismatch {
+                frame,
+                got: coords.len(),
+                expected: n_model,
+            })
+        }
+    }
+
+    /// Validated single-frame evaluation returning an error on coordinate count mismatch.
+    pub fn try_evaluate(&self, coords: &[[f64; 3]]) -> Result<FrameSasa, SasaError> {
+        self.validate_coords(coords, None)?;
+        Ok(self.evaluate(coords))
+    }
+
+    /// Validated trajectory evaluation returning an error on coordinate count mismatch.
+    pub fn try_evaluate_trajectory(
+        &self,
+        trajectory: &[Vec<[f64; 3]>],
+    ) -> Result<Vec<FrameSasa>, SasaError> {
+        for (idx, frame) in trajectory.iter().enumerate() {
+            self.validate_coords(frame, Some(idx))?;
+        }
+        Ok(self.evaluate_trajectory(trajectory))
     }
 
     /// Evaluate per-atom, per-residue, and total SASA over a trajectory of frames.
@@ -319,6 +627,99 @@ impl SasaModel {
             .map(|frame| self.evaluate(frame))
             .collect()
     }
+}
+
+fn build_array_model(
+    radii: &[f64],
+    residue_indices: Option<&[usize]>,
+    config: SasaConfig,
+    options: ArraySasaOptions,
+) -> Result<SasaModel, SasaError> {
+    let model = match residue_indices {
+        Some(res) => {
+            if res.len() != radii.len() {
+                return Err(SasaError::ResidueIndicesLengthMismatch {
+                    got: res.len(),
+                    expected: radii.len(),
+                });
+            }
+            SasaModel::new(radii, res, config)
+        }
+        None => SasaModel::from_radii(radii, config),
+    };
+    match options.target_atoms {
+        None => {
+            if !matches!(options.mode, SasaMode::Isolated) {
+                return Err(SasaError::InContextWithoutTarget);
+            }
+            Ok(model)
+        }
+        Some(atoms) => model.with_subset(&atoms, options.mode),
+    }
+}
+
+/// Evaluate single-frame SASA from explicit arrays with optional subset targeting.
+pub fn evaluate_sasa(
+    coords: &[[f64; 3]],
+    radii: &[f64],
+    residue_indices: Option<&[usize]>,
+    config: SasaConfig,
+    options: ArraySasaOptions,
+) -> Result<FrameSasa, SasaError> {
+    build_array_model(radii, residue_indices, config, options)?.try_evaluate(coords)
+}
+
+/// Evaluate multi-frame SASA from explicit arrays with optional subset targeting.
+pub fn evaluate_sasa_trajectory(
+    trajectory: &[Vec<[f64; 3]>],
+    radii: &[f64],
+    residue_indices: &[usize],
+    config: SasaConfig,
+    options: ArraySasaOptions,
+) -> Result<Vec<FrameSasa>, SasaError> {
+    build_array_model(radii, Some(residue_indices), config, options)?
+        .try_evaluate_trajectory(trajectory)
+}
+
+/// Evaluate single-frame SASA from a [`Topology`] with optional subset selection and mode.
+pub fn compute_sasa_from_topology(
+    topology: &Topology,
+    coords: &[[f64; 3]],
+    config: SasaConfig,
+    selection: Option<&SubsetSelection>,
+    mode: TopologySasaMode,
+) -> Result<FrameSasa, SasaError> {
+    if coords.len() != topology.n_atoms() {
+        return Err(SasaError::CoordinateCountMismatch {
+            frame: None,
+            got: coords.len(),
+            expected: topology.n_atoms(),
+        });
+    }
+    SasaModel::from_topology_selection(topology, selection, mode, Some(coords), config)?
+        .try_evaluate(coords)
+}
+
+/// Evaluate trajectory SASA from a [`Topology`] with optional subset selection and mode.
+pub fn compute_sasa_trajectory_from_topology(
+    topology: &Topology,
+    trajectory: &[Vec<[f64; 3]>],
+    config: SasaConfig,
+    selection: Option<&SubsetSelection>,
+    mode: TopologySasaMode,
+) -> Result<Vec<FrameSasa>, SasaError> {
+    for (idx, frame) in trajectory.iter().enumerate() {
+        if frame.len() != topology.n_atoms() {
+            return Err(SasaError::CoordinateCountMismatch {
+                frame: Some(idx),
+                got: frame.len(),
+                expected: topology.n_atoms(),
+            });
+        }
+    }
+    let ref_coords = trajectory.first().map(|f| f.as_slice());
+    SasaModel::from_topology_selection(topology, selection, mode, ref_coords, config)?
+        .try_evaluate_trajectory(trajectory)
 }
 
 /// Default van der Waals radius in Å (carbon, 1.70 Å) used when an element has no tabulated entry.
@@ -478,5 +879,144 @@ mod tests {
             let norm = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
             assert!((norm - 1.0).abs() < 1e-10);
         }
+    }
+
+    #[test]
+    fn subset_isolated_vs_in_context_matches_analytical_spherical_cap() {
+        let r_ext = 3.1_f64;
+        let coords = [[0.0, 0.0, 0.0], [r_ext, 0.0, 0.0]];
+        let config = SasaConfig {
+            probe_radius: 1.4,
+            n_sphere_points: 2000,
+        };
+        let base = SasaModel::new(&[1.7, 1.7], &[2, 5], config);
+
+        let isolated = base
+            .clone()
+            .with_residue_subset(&[2], SasaMode::Isolated)
+            .unwrap()
+            .evaluate(&coords);
+        let in_context = base
+            .with_subset(&[1], SasaMode::InContext { context: None })
+            .unwrap()
+            .evaluate(&coords);
+
+        let expected_isolated = 4.0 * std::f64::consts::PI * r_ext * r_ext;
+        let expected_occluded = 3.0 * std::f64::consts::PI * r_ext * r_ext;
+
+        // Dense per-residue preserves full model residue length (0..=5 -> len 6) even when targeting residue 2!
+        assert_eq!(isolated.dense_per_residue().len(), 6);
+        assert!((isolated.total - expected_isolated).abs() / expected_isolated < 0.015);
+        assert_eq!(
+            isolated.per_residue.keys().copied().collect::<Vec<_>>(),
+            vec![2]
+        );
+
+        assert_eq!(in_context.per_atom.len(), 1);
+        assert!((in_context.total - expected_occluded).abs() / expected_occluded < 0.015);
+        assert_eq!(
+            in_context.per_residue.keys().copied().collect::<Vec<_>>(),
+            vec![5]
+        );
+    }
+
+    #[test]
+    fn from_topology_selection_strips_solvent_ions_preserves_dense_len_and_validates_context_mode()
+    {
+        use rst_core::selection::select_full;
+        use rst_core::topology::{Atom, LjTable, TopologyBuilder};
+
+        let mut b = TopologyBuilder::new("solvated_complex");
+        b.set_lj_table(LjTable::new(1, vec![0], vec![0.0], vec![0.0]));
+        let mk_atom = |name: &str| Atom {
+            name: name.to_string(),
+            amber_type: "C".to_string(),
+            lj_type: 0,
+            charge: 0.0,
+            atomic_number: 6,
+            mass: 12.0,
+            radius: 1.7,
+            screen: 0.72,
+        };
+        for (res, atom_name) in [("ALA", "CA"), ("LIG", "C1"), ("WAT", "O"), ("Na+", "Na+")] {
+            b.add_residue(res);
+            b.add_atom(mk_atom(atom_name));
+        }
+        let topo = b.build().unwrap();
+
+        let r_ext = 3.1_f64;
+        let coords = [
+            [0.0, 0.0, 0.0],
+            [r_ext, 0.0, 0.0],
+            [-r_ext, 0.0, 0.0],
+            [0.0, r_ext, 0.0],
+        ];
+        let cfg = SasaConfig::new(1.4, 2000);
+
+        let ala_sel = SubsetSelection::from(select_full(&topo, "resname ALA").unwrap());
+        let iso = compute_sasa_from_topology(
+            &topo,
+            &coords,
+            cfg,
+            Some(&ala_sel),
+            TopologySasaMode::Isolated,
+        )
+        .unwrap();
+        // Dense per-residue keeps full 4-residue Topology length even when only residue 0 is selected.
+        assert_eq!(iso.dense_per_residue().len(), 4);
+
+        let in_solute_ctx = compute_sasa_from_topology(
+            &topo,
+            &coords,
+            cfg,
+            Some(&SubsetSelection::Residues(vec![0])),
+            TopologySasaMode::InContext { context: None },
+        )
+        .unwrap();
+
+        let in_all_ctx = compute_sasa_trajectory_from_topology(
+            &topo,
+            &[coords.to_vec()],
+            cfg,
+            Some(&SubsetSelection::Expr(
+                "within 4.0 of resname LIG and resname ALA".into(),
+            )),
+            TopologySasaMode::InContext {
+                context: Some(SubsetSelection::Expr("all".into())),
+            },
+        )
+        .unwrap();
+
+        assert!(
+            TopologySasaMode::from_options(false, Some(SubsetSelection::Expr("all".into())))
+                .is_err()
+        );
+        // in_context=true without a target selection must be rejected rather than silently evaluating solvent.
+        assert!(compute_sasa_from_topology(
+            &topo,
+            &coords,
+            cfg,
+            None,
+            TopologySasaMode::InContext { context: None },
+        )
+        .is_err());
+        assert!(evaluate_sasa(
+            &coords,
+            &[1.7, 1.7, 1.7, 1.7],
+            None,
+            cfg,
+            ArraySasaOptions {
+                target_atoms: None,
+                mode: SasaMode::InContext { context: None },
+            },
+        )
+        .is_err());
+
+        let full_sphere = 4.0 * std::f64::consts::PI * r_ext * r_ext;
+        let one_cap_occluded = 3.0 * std::f64::consts::PI * r_ext * r_ext;
+
+        assert!((iso.total - full_sphere).abs() / full_sphere < 0.015);
+        assert!((in_solute_ctx.total - one_cap_occluded).abs() / one_cap_occluded < 0.015);
+        assert!(in_all_ctx[0].total < one_cap_occluded * 0.7);
     }
 }

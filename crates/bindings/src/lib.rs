@@ -10,7 +10,7 @@ use ndarray::{Array2, Array3};
 use numpy::{
     PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, ToPyArray,
 };
-use pyo3::exceptions::{PyIOError, PyValueError};
+use pyo3::exceptions::{PyIOError, PyRuntimeWarning, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
@@ -21,7 +21,7 @@ use rst_core::fingerprint::{
     Session as FingerprintSession, SessionError,
 };
 use rst_core::kabsch::kabsch_align;
-use rst_core::selection::Selection;
+use rst_core::selection::{Selection, SubsetSelection};
 use rst_core::topology::Topology;
 use rst_core::trajectory::dcd::{read_dcd_header, DcdReader};
 
@@ -34,13 +34,17 @@ use rst_minimize::force::EnergyComponents;
 use rst_minimize::minimizer;
 use rst_minimize::{minimize_file, MinimizeFileError};
 
-use rst_mmpbsa::binding::{self, BindingConfig, SolvationMethod, TrajectoryFormat};
+use rst_mmpbsa::binding::{
+    self, BindingSpec, SolvationMethod, TrajectoryFormat, TrajectoryOptions,
+};
 use rst_mmpbsa::decomposition;
 use rst_mmpbsa::entropy;
 use rst_mmpbsa::gb_energy::{self, GbModel, GbParams};
 use rst_mmpbsa::mdcrd::MdcrdReader;
+use rst_mmpbsa::mm_energy::compute_mm_energy_subset;
 use rst_mmpbsa::pb_energy::{self, PbParams};
 use rst_mmpbsa::sa_energy::{self, SaParams};
+use rst_mmpbsa::CovalentCutWarning;
 
 // ============================================================================
 // Helper: convert ndarray3 to Vec<Vec<[f64;3]>>
@@ -83,6 +87,61 @@ pub(crate) fn array2_to_coords(arr: &ndarray::ArrayView2<f64>) -> Vec<[f64; 3]> 
 
 pub(crate) fn coords_to_array2(coords: &[[f64; 3]]) -> Array2<f64> {
     Array2::from(coords.to_vec())
+}
+
+pub(crate) fn extract_usize_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<usize>> {
+    if let Ok(v) = obj.extract::<Vec<i64>>() {
+        v.into_iter()
+            .map(|x| {
+                usize::try_from(x).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "{name} must contain non-negative indices, got {x}"
+                    ))
+                })
+            })
+            .collect()
+    } else if let Ok(v) = obj.extract::<Vec<usize>>() {
+        Ok(v)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "{name} must be a 1D integer sequence or numpy array"
+        )))
+    }
+}
+
+fn extract_selection_or_expr(obj: &Bound<'_, PyAny>) -> Option<SubsetSelection> {
+    if let Ok(sel) = obj.extract::<PyRef<PySelection>>() {
+        Some(SubsetSelection::from(sel.inner.clone()))
+    } else if let Ok(expr) = obj.extract::<String>() {
+        Some(SubsetSelection::Expr(expr))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn extract_atom_target(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<SubsetSelection> {
+    if let Some(target) = extract_selection_or_expr(obj) {
+        Ok(target)
+    } else {
+        Ok(SubsetSelection::Atoms(extract_usize_vec(obj, name)?))
+    }
+}
+
+pub(crate) fn extract_optional_subset_selection(
+    selection: Option<&Bound<'_, PyAny>>,
+    residue_indices: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<SubsetSelection>> {
+    match (selection, residue_indices) {
+        (Some(_), Some(_)) => Err(PyValueError::new_err(
+            "Pass either 'selection' or 'residue_indices', not both",
+        )),
+        (Some(sel), None) => Ok(Some(extract_atom_target(sel, "selection")?)),
+        (None, Some(res)) => Ok(Some(SubsetSelection::Residues(extract_usize_vec(
+            res,
+            "residue_indices",
+        )?))),
+        (None, None) => Ok(None),
+    }
 }
 
 // ============================================================================
@@ -1490,43 +1549,102 @@ impl PyMdcrdReader {
 // MM-PBSA: Functions
 // ============================================================================
 
-/// Compute molecular mechanics energy (kcal/mol) for `coords` `(n_atoms, 3)` in Å.
+fn emit_py_warnings(py: Python<'_>, warnings: &[CovalentCutWarning]) -> PyResult<()> {
+    let cls = py.get_type::<PyRuntimeWarning>();
+    for msg in warnings {
+        let c_msg = std::ffi::CString::new(msg.to_string())
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        PyErr::warn(py, &cls, &c_msg, 1)?;
+    }
+    Ok(())
+}
+
+fn extract_partner_target(
+    residues_or_sel: Option<&Bound<'_, PyAny>>,
+    selection: Option<&Bound<'_, PyAny>>,
+    role: &str,
+) -> PyResult<SubsetSelection> {
+    match (residues_or_sel, selection) {
+        (Some(_), Some(_)) => Err(PyValueError::new_err(format!(
+            "Pass either '{role}_residues' or '{role}_selection', not both"
+        ))),
+        (None, Some(sel)) => extract_atom_target(sel, &format!("{role}_selection")),
+        (Some(obj), None) => {
+            if let Some(target) = extract_selection_or_expr(obj) {
+                Ok(target)
+            } else {
+                Ok(SubsetSelection::Residues(extract_usize_vec(
+                    obj,
+                    &format!("{role}_residues"),
+                )?))
+            }
+        }
+        (None, None) => Err(PyValueError::new_err(format!(
+            "Missing {role} selection: pass '{role}_residues' or '{role}_selection'"
+        ))),
+    }
+}
+
+/// Compute molecular mechanics energy (kcal/mol) for `coords` `(n_atoms, 3)` in Å,
+/// optionally restricted to `selection` (`Selection`, VMD string, or atom indices) or `residue_indices`.
 #[pyfunction]
-#[pyo3(name = "compute_mm_energy")]
+#[pyo3(name = "compute_mm_energy", signature = (topology, coords, selection=None, residue_indices=None))]
 fn compute_mm_energy_py(
+    py: Python<'_>,
     topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
+    selection: Option<&Bound<'_, PyAny>>,
+    residue_indices: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyMmEnergy> {
     let coords_vec = array2_to_coords(&coords.as_array());
-    let inner = rst_mm::MmModel::new(&topology.inner).energy(&topology.inner, &coords_vec);
+    let target = extract_optional_subset_selection(selection, residue_indices)?;
+    let (inner, warnings) = compute_mm_energy_subset(&topology.inner, &coords_vec, target.as_ref())
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    emit_py_warnings(py, &warnings)?;
     Ok(PyMmEnergy { inner })
 }
 
-/// Compute Generalized Born solvation energy (kcal/mol) for `coords` `(n_atoms, 3)` in Å.
+/// Compute Generalized Born solvation energy (kcal/mol) for `coords` `(n_atoms, 3)` in Å,
+/// optionally restricted to `selection` (`Selection`, VMD string, or atom indices) or `residue_indices`.
 #[pyfunction]
-#[pyo3(name = "compute_gb_energy", signature = (topology, coords, gb_params=None))]
+#[pyo3(name = "compute_gb_energy", signature = (topology, coords, gb_params=None, selection=None, residue_indices=None))]
 fn compute_gb_energy_py(
+    py: Python<'_>,
     topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     gb_params: Option<&PyGbParams>,
+    selection: Option<&Bound<'_, PyAny>>,
+    residue_indices: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyGbEnergy> {
     let coords_vec = array2_to_coords(&coords.as_array());
     let params = gb_params.map(|p| p.inner.clone()).unwrap_or_default();
-    let inner = gb_energy::compute_gb_energy(&topology.inner, &coords_vec, &params);
+    let target = extract_optional_subset_selection(selection, residue_indices)?;
+    let (inner, warnings) =
+        gb_energy::compute_gb_energy_subset(&topology.inner, &coords_vec, &params, target.as_ref())
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    emit_py_warnings(py, &warnings)?;
     Ok(PyGbEnergy { inner })
 }
 
-/// Compute non-polar surface-area solvation energy (kcal/mol; SASA in Å²) for `coords` in Å.
+/// Compute non-polar surface-area solvation energy (kcal/mol; SASA in Å²) for `coords` in Å,
+/// optionally restricted to `selection` (`Selection`, VMD string, or atom indices) or `residue_indices`.
 #[pyfunction]
-#[pyo3(name = "compute_sa_energy", signature = (topology, coords, sa_params=None))]
+#[pyo3(name = "compute_sa_energy", signature = (topology, coords, sa_params=None, selection=None, residue_indices=None))]
 fn compute_sa_energy_py(
+    py: Python<'_>,
     topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     sa_params: Option<&PySaParams>,
+    selection: Option<&Bound<'_, PyAny>>,
+    residue_indices: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PySaEnergy> {
     let coords_vec = array2_to_coords(&coords.as_array());
     let params = sa_params.map(|p| p.inner.clone()).unwrap_or_default();
-    let inner = sa_energy::compute_sa_energy(&topology.inner, &coords_vec, &params);
+    let target = extract_optional_subset_selection(selection, residue_indices)?;
+    let (inner, warnings) =
+        sa_energy::compute_sa_energy_subset(&topology.inner, &coords_vec, &params, target.as_ref())
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    emit_py_warnings(py, &warnings)?;
     Ok(PySaEnergy { inner })
 }
 
@@ -1544,12 +1662,13 @@ fn build_solvation_method(
 
 /// Compute trajectory-averaged MM-PBSA/GBSA binding energy (kcal/mol) from a DCD or MDCRD file.
 #[pyfunction]
-#[pyo3(name = "compute_binding_energy", signature = (topology, trajectory_path, receptor_residues, ligand_residues, gb_params=None, pb_params=None, sa_params=None, trajectory_format=None, has_box=false, stride=1, start_frame=0, end_frame=usize::MAX))]
+#[pyo3(name = "compute_binding_energy", signature = (topology, trajectory_path, receptor_residues=None, ligand_residues=None, gb_params=None, pb_params=None, sa_params=None, trajectory_format=None, has_box=false, stride=1, start_frame=0, end_frame=usize::MAX, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false))]
 fn compute_binding_energy_py(
+    py: Python<'_>,
     topology: &Bound<'_, PyAny>,
     trajectory_path: &str,
-    receptor_residues: Vec<usize>,
-    ligand_residues: Vec<usize>,
+    receptor_residues: Option<&Bound<'_, PyAny>>,
+    ligand_residues: Option<&Bound<'_, PyAny>>,
     gb_params: Option<&PyGbParams>,
     pb_params: Option<&PyPbParams>,
     sa_params: Option<&PySaParams>,
@@ -1558,6 +1677,9 @@ fn compute_binding_energy_py(
     stride: usize,
     start_frame: usize,
     end_frame: usize,
+    receptor_selection: Option<&Bound<'_, PyAny>>,
+    ligand_selection: Option<&Bound<'_, PyAny>>,
+    allow_covalent_cuts: bool,
 ) -> PyResult<PyBindingResult> {
     let topo = if let Ok(t) = topology.extract::<PyRef<PyTopology>>() {
         t.inner.clone()
@@ -1568,77 +1690,92 @@ fn compute_binding_energy_py(
             "topology must be an AmberTopology object or a path string",
         ));
     };
-    let fmt = match trajectory_format.unwrap_or("mdcrd") {
-        "dcd" => TrajectoryFormat::Dcd,
-        _ => TrajectoryFormat::Mdcrd { has_box },
-    };
-    let config = BindingConfig {
-        receptor_residues,
-        ligand_residues,
+    let spec = BindingSpec {
+        receptor: extract_partner_target(receptor_residues, receptor_selection, "receptor")?,
+        ligand: extract_partner_target(ligand_residues, ligand_selection, "ligand")?,
+        allow_covalent_cuts,
         solvation_method: build_solvation_method(gb_params, pb_params),
         sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
-        trajectory_format: fmt,
+    };
+    let traj_opts = TrajectoryOptions {
+        format: TrajectoryFormat::from_name(trajectory_format, has_box),
         stride,
         start_frame,
         end_frame,
     };
-    let inner =
-        binding::compute_binding_energy(&topo, std::path::Path::new(trajectory_path), &config)
-            .map_err(PyValueError::new_err)?;
+    let inner = binding::compute_binding_energy_with_spec(
+        &topo,
+        std::path::Path::new(trajectory_path),
+        &spec,
+        &traj_opts,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    emit_py_warnings(py, &inner.warnings)?;
     Ok(PyBindingResult { inner })
 }
 
 /// Compute single-frame MM-PBSA/GBSA binding energy (kcal/mol) for `coords` `(n_atoms, 3)` in Å.
 #[pyfunction]
-#[pyo3(name = "compute_binding_energy_single_frame", signature = (topology, coords, receptor_residues, ligand_residues, gb_params=None, pb_params=None, sa_params=None))]
+#[pyo3(name = "compute_binding_energy_single_frame", signature = (topology, coords, receptor_residues=None, ligand_residues=None, gb_params=None, pb_params=None, sa_params=None, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false))]
 fn compute_binding_energy_single_frame_py(
+    py: Python<'_>,
     topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
-    receptor_residues: Vec<usize>,
-    ligand_residues: Vec<usize>,
+    receptor_residues: Option<&Bound<'_, PyAny>>,
+    ligand_residues: Option<&Bound<'_, PyAny>>,
     gb_params: Option<&PyGbParams>,
     pb_params: Option<&PyPbParams>,
     sa_params: Option<&PySaParams>,
+    receptor_selection: Option<&Bound<'_, PyAny>>,
+    ligand_selection: Option<&Bound<'_, PyAny>>,
+    allow_covalent_cuts: bool,
 ) -> PyResult<PyFrameEnergy> {
     let coords_vec = array2_to_coords(&coords.as_array());
-    let config = BindingConfig {
-        receptor_residues,
-        ligand_residues,
+    let spec = BindingSpec {
+        receptor: extract_partner_target(receptor_residues, receptor_selection, "receptor")?,
+        ligand: extract_partner_target(ligand_residues, ligand_selection, "ligand")?,
+        allow_covalent_cuts,
         solvation_method: build_solvation_method(gb_params, pb_params),
         sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
-        trajectory_format: TrajectoryFormat::Mdcrd { has_box: false },
-        stride: 1,
-        start_frame: 0,
-        end_frame: 0,
     };
-    let inner = binding::compute_binding_energy_single_frame(&topology.inner, &coords_vec, &config)
-        .map_err(PyValueError::new_err)?;
+    let inner =
+        binding::compute_binding_energy_single_frame_spec(&topology.inner, &coords_vec, &spec)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    emit_py_warnings(py, &inner.warnings)?;
     Ok(PyFrameEnergy { inner })
 }
 
 /// Decompose single-frame MM-GBSA binding energy (kcal/mol) per residue for `coords` in Å.
 #[pyfunction]
-#[pyo3(name = "decompose_binding_energy", signature = (topology, coords, receptor_residues, ligand_residues, gb_params=None, sa_params=None))]
+#[pyo3(name = "decompose_binding_energy", signature = (topology, coords, receptor_residues=None, ligand_residues=None, gb_params=None, sa_params=None, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false))]
 fn decompose_binding_energy_py(
+    py: Python<'_>,
     topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
-    receptor_residues: Vec<usize>,
-    ligand_residues: Vec<usize>,
+    receptor_residues: Option<&Bound<'_, PyAny>>,
+    ligand_residues: Option<&Bound<'_, PyAny>>,
     gb_params: Option<&PyGbParams>,
     sa_params: Option<&PySaParams>,
+    receptor_selection: Option<&Bound<'_, PyAny>>,
+    ligand_selection: Option<&Bound<'_, PyAny>>,
+    allow_covalent_cuts: bool,
 ) -> PyResult<PyDecompositionResult> {
     let coords_vec = array2_to_coords(&coords.as_array());
+    let rec_target = extract_partner_target(receptor_residues, receptor_selection, "receptor")?;
+    let lig_target = extract_partner_target(ligand_residues, ligand_selection, "ligand")?;
     let gb = gb_params.map(|p| p.inner.clone()).unwrap_or_default();
     let sa = sa_params.map(|p| p.inner.clone()).unwrap_or_default();
-    let inner = decomposition::decompose_binding_energy(
+    let inner = decomposition::decompose_binding_energy_selections(
         &topology.inner,
         &coords_vec,
-        &receptor_residues,
-        &ligand_residues,
+        &rec_target,
+        &lig_target,
         &gb,
         &sa,
+        allow_covalent_cuts,
     )
-    .map_err(PyValueError::new_err)?;
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    emit_py_warnings(py, &inner.warnings)?;
     Ok(PyDecompositionResult { inner })
 }
 
@@ -1684,24 +1821,31 @@ impl PyPbEnergy {
     }
 }
 
-/// Compute Poisson-Boltzmann polar solvation energy (kcal/mol) for `coords` `(n_atoms, 3)` in Å.
+/// Compute Poisson-Boltzmann polar solvation energy (kcal/mol) for `coords` `(n_atoms, 3)` in Å,
+/// optionally restricted to `selection` (`Selection`, VMD string, or atom indices) or `residue_indices`/`solute_residues`.
 #[pyfunction]
-#[pyo3(name = "compute_pb_energy", signature = (topology, coords, pb_params=None, solute_residues=None))]
+#[pyo3(name = "compute_pb_energy", signature = (topology, coords, pb_params=None, solute_residues=None, selection=None, residue_indices=None))]
 fn compute_pb_energy_py(
+    py: Python<'_>,
     topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     pb_params: Option<&PyPbParams>,
-    solute_residues: Option<Vec<usize>>,
+    solute_residues: Option<&Bound<'_, PyAny>>,
+    selection: Option<&Bound<'_, PyAny>>,
+    residue_indices: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyPbEnergy> {
+    if solute_residues.is_some() && residue_indices.is_some() {
+        return Err(PyValueError::new_err(
+            "Pass either 'solute_residues' or 'residue_indices', not both",
+        ));
+    }
     let coords_vec = array2_to_coords(&coords.as_array());
     let params = pb_params.map(|p| p.inner.clone()).unwrap_or_default();
-    let inner = pb_energy::compute_pb_energy_solvated(
-        &topology.inner,
-        &coords_vec,
-        &params,
-        solute_residues.as_deref(),
-    )
-    .map_err(PyValueError::new_err)?;
+    let target = extract_optional_subset_selection(selection, solute_residues.or(residue_indices))?;
+    let (inner, warnings) =
+        pb_energy::compute_pb_energy_subset(&topology.inner, &coords_vec, &params, target.as_ref())
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    emit_py_warnings(py, &warnings)?;
     Ok(PyPbEnergy { inner })
 }
 

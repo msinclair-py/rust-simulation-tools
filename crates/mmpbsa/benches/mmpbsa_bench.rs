@@ -172,6 +172,7 @@ fn build_synthetic_frame_energies(n_frames: usize) -> Vec<FrameEnergy> {
                 delta_polar,
                 delta_sa,
                 delta_total,
+                ..FrameEnergy::default()
             }
         })
         .collect()
@@ -421,6 +422,7 @@ fn bench_binding_single_frame(c: &mut Criterion) {
             stride: 1,
             start_frame: 0,
             end_frame: usize::MAX,
+            ..BindingConfig::default()
         };
 
         group.bench_with_input(
@@ -473,6 +475,7 @@ fn bench_binding_single_frame_pb(c: &mut Criterion) {
         stride: 1,
         start_frame: 0,
         end_frame: usize::MAX,
+        ..BindingConfig::default()
     };
 
     group.bench_with_input(
