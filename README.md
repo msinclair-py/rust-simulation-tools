@@ -360,9 +360,9 @@ from in-memory arrays. See `examples/example_ipsae.py`.
 
 | Function | Description |
 |----------|-------------|
-| `compute_sasa_from_topology(topo, coords, ..., selection=None, residue_indices=None, in_context=False)` | SASA using topology radii (full system or isolated/occluded fragment) |
+| `compute_sasa_from_topology(topo, coords, ..., selection=None, residue_indices=None, in_context=False)` | SASA using Topology radii (full Topology or isolated/occluded subset) |
 | `compute_sasa_trajectory_from_topology(topo, trajectory, ..., selection=None, in_context=False)` | Per-frame SASA over a trajectory |
-| `calculate_sasa(coords, radii, residue_indices, ..., atom_indices=None, in_context=False)` | SASA with explicit radii |
+| `calculate_sasa(coords, radii, residue_indices, ..., selection=None, in_context=False)` | SASA with explicit radii |
 | `kabsch_align(trajectory, reference, align_indices)` | RMSD-minimizing alignment |
 | `unwrap_dcd(path)` | Remove PBC artifacts from DCD |
 | `unwrap_system(trajectory, boxes, fragment_indices=None, topology=None)` | Remove PBC artifacts |
@@ -387,7 +387,7 @@ from in-memory arrays. See `examples/example_ipsae.py`.
 | `compute_binding_energy(...)` | Trajectory-averaged binding energy |
 | `compute_binding_energy_single_frame(...)` | Single frame binding energy |
 | `decompose_binding_energy(...)` | Per-residue energy decomposition |
-| `compute_mm_energy(topo, coords, selection=None, residue_indices=None)` | Molecular mechanics energy (full topology or fragment) |
+| `compute_mm_energy(topo, coords, selection=None, residue_indices=None)` | Molecular mechanics energy (full Topology or subset) |
 | `compute_gb_energy(topo, coords, params=None, selection=None, residue_indices=None)` | GB solvation energy |
 | `compute_pb_energy(topo, coords, params=None, solute_residues=None, selection=None, residue_indices=None)` | PB solvation energy |
 | `compute_sa_energy(topo, coords, params=None, selection=None, residue_indices=None)` | Nonpolar surface-area energy |

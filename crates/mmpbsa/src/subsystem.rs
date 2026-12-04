@@ -398,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn single_subsystem_evaluators_match_manual_subtopology_for_all_fragment_forms() {
+    fn single_subsystem_evaluators_match_manual_subtopology_for_all_subset_forms() {
         let topo = three_residue_topology();
         let coords = [
             [0.0, 0.0, 0.0],

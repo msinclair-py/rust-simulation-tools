@@ -602,6 +602,15 @@ ALA LIG WAT Na+
         assert arr_occ["total"] == pytest.approx(one_cap_occluded, rel=0.015)
         assert arr_occ["per_residue"].shape == (4,)
 
+        # Non-ascending and duplicate indices in array-backed calculate_sasa canonicalize cleanly
+        canon = calculate_sasa(
+            coords, np.array([1.7, 1.2, 1.7, 1.7]), np.arange(4), selection=[1, 0, 1], n_sphere_points=2000
+        )
+        expected_canon = calculate_sasa(
+            coords, np.array([1.7, 1.2, 1.7, 1.7]), np.arange(4), selection=[0, 1], n_sphere_points=2000
+        )
+        np.testing.assert_allclose(canon["per_atom"], expected_canon["per_atom"])
+
         with pytest.raises(ValueError, match="target selection"):
             calculate_total_sasa(coords, np.full(4, 1.7), in_context=True)
 

@@ -82,7 +82,13 @@ impl SubsetSelection {
                 Some(coords) if coords.len() == n_atoms => {
                     select_with_coordinates(topology, expr, coords).map_err(|e| e.to_string())?
                 }
-                _ => select(topology, expr).map_err(|e| e.to_string())?,
+                Some(coords) => select(topology, expr).map_err(|e| {
+                    format!(
+                        "{e} (coordinate-dependent selections require full-topology coordinates of {n_atoms} atoms, got {})",
+                        coords.len()
+                    )
+                })?,
+                None => select(topology, expr).map_err(|e| e.to_string())?,
             },
         };
 

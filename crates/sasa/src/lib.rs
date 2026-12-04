@@ -331,28 +331,28 @@ impl SasaModel {
         model.with_subset(&target_atoms, sasa_mode)
     }
 
-    /// Restrict evaluation to `target_atoms` under [`SasaMode::Isolated`] or [`SasaMode::InContext`].
+    /// Restrict evaluation to `target_atoms` (canonicalized in ascending order) under
+    /// [`SasaMode::Isolated`] or [`SasaMode::InContext`].
     pub fn with_subset(mut self, target_atoms: &[usize], mode: SasaMode) -> Result<Self, String> {
         let n_atoms = self.radii.len();
         if target_atoms.is_empty() {
             return Err("SASA target atom selection is empty".to_string());
         }
-        let mut seen = HashSet::with_capacity(target_atoms.len());
+        let mut canonical_set = BTreeSet::new();
         for &idx in target_atoms {
             if idx >= n_atoms {
                 return Err(format!(
                     "SASA target atom index {idx} out of range (0..{n_atoms})"
                 ));
             }
-            if !seen.insert(idx) {
-                return Err(format!("Duplicate SASA target atom index {idx}"));
-            }
+            canonical_set.insert(idx);
         }
+        let canonical_targets: Vec<usize> = canonical_set.iter().copied().collect();
 
         let occluders = match mode {
-            SasaMode::Isolated => target_atoms.to_vec(),
+            SasaMode::Isolated => canonical_targets.clone(),
             SasaMode::InContext { context } => {
-                let mut set: BTreeSet<usize> = target_atoms.iter().copied().collect();
+                let mut set = canonical_set;
                 match context {
                     Some(ctx) => {
                         for idx in ctx {
@@ -382,7 +382,7 @@ impl SasaModel {
             .fold(0.0_f64, f64::max)
             + self.probe_radius;
         self.subset = Some(SubsetPlan {
-            target_atoms: target_atoms.to_vec(),
+            target_atoms: canonical_targets,
             occluder_atoms: occluders,
         });
         Ok(self)
@@ -620,8 +620,14 @@ pub fn compute_sasa_from_topology(
     selection: Option<&SubsetSelection>,
     mode: TopologySasaMode,
 ) -> Result<FrameSasa, String> {
-    let ref_coords = (coords.len() == topology.n_atoms()).then_some(coords);
-    SasaModel::from_topology_selection(topology, selection, mode, ref_coords, config)?
+    if coords.len() != topology.n_atoms() {
+        return Err(format!(
+            "Coordinate count ({}) does not match topology atom count ({})",
+            coords.len(),
+            topology.n_atoms()
+        ));
+    }
+    SasaModel::from_topology_selection(topology, selection, mode, Some(coords), config)?
         .try_evaluate(coords)
 }
 
@@ -633,10 +639,16 @@ pub fn compute_sasa_trajectory_from_topology(
     selection: Option<&SubsetSelection>,
     mode: TopologySasaMode,
 ) -> Result<Vec<FrameSasa>, String> {
-    let ref_coords = trajectory
-        .first()
-        .map(|f| f.as_slice())
-        .filter(|f| f.len() == topology.n_atoms());
+    for (idx, frame) in trajectory.iter().enumerate() {
+        if frame.len() != topology.n_atoms() {
+            return Err(format!(
+                "Trajectory frame {idx} coordinate count ({}) does not match topology atom count ({})",
+                frame.len(),
+                topology.n_atoms()
+            ));
+        }
+    }
+    let ref_coords = trajectory.first().map(|f| f.as_slice());
     SasaModel::from_topology_selection(topology, selection, mode, ref_coords, config)?
         .try_evaluate_trajectory(trajectory)
 }

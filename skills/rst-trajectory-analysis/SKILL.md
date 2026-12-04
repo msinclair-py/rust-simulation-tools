@@ -50,7 +50,7 @@ traj_sasa = rst.compute_sasa_trajectory_from_topology(topo, trajectory)
 # Subset SASA: isolated (in_context=False) or occluded by solute complex (in_context=True):
 prot_sasa   = rst.compute_sasa_from_topology(topo, coords, selection="protein")
 pocket_sasa = rst.compute_sasa_from_topology(topo, coords, selection="resid 45-60", in_context=True)
-# Lower level: rst.calculate_sasa(coords, radii, residue_indices, selection=None, atom_indices=None, in_context=False)
+# Lower level: rst.calculate_sasa(coords, radii, residue_indices, selection=None, in_context=False)
 ```
 
 ## Alignment (Kabsch / RMSD fit)

@@ -94,7 +94,7 @@ print(f"  Last frame backbone RMSD: {orig_rmsd:.2f} -> {aligned_rmsd:.2f} A")
 # Selection-based analysis
 # -----------------------------------------------------------------------------
 
-# SASA for protein only (isolated fragment mode ignores explicit solvent)
+# SASA for protein only (isolated subset mode ignores explicit solvent)
 protein = topo.select("protein", coordinates=trajectory[0])
 protein_sasa = compute_sasa_from_topology(topo, trajectory[0], selection=protein)
 print(f"\nProtein selection: {protein.n_atoms} atoms")

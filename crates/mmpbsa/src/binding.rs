@@ -636,8 +636,7 @@ pub fn compute_binding_energy_single_frame(
     coords: &[[f64; 3]],
     config: &BindingConfig,
 ) -> Result<FrameEnergy, String> {
-    let ref_coords = (coords.len() == complex_top.n_atoms()).then_some(coords);
-    let pipe = prepare_pipeline(complex_top, config, ref_coords)?;
+    let pipe = prepare_pipeline(complex_top, config, Some(coords))?;
     let complex_coords = pipe.sub.extract_frame_coords(coords)?;
 
     let mut frame = compute_frame_energy(

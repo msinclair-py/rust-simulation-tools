@@ -202,12 +202,11 @@ fn decompose_binding_energy_impl(
     allow_covalent_cuts: bool,
     precomputed: Option<PrecomputedEnergies>,
 ) -> Result<DecompositionResult, String> {
-    let ref_coords = (coords.len() == complex_top.n_atoms()).then_some(coords);
     let sub = build_complex_subsystem_targets(
         complex_top,
         receptor,
         ligand,
-        ref_coords,
+        Some(coords),
         allow_covalent_cuts,
     )?;
     let complex_coords = sub.extract_frame_coords(coords)?;
@@ -215,6 +214,24 @@ fn decompose_binding_energy_impl(
     let effective_complex_top = &sub.topology;
     let rec_sel = &sub.receptor.sel;
     let lig_sel = &sub.ligand.sel;
+
+    if let Some(ref pre) = precomputed {
+        let n_c = effective_complex_top.n_atoms();
+        let n_r = rec_sub_top.n_atoms();
+        let n_l = lig_sub_top.n_atoms();
+        if pre.complex_gb.born_radii.len() != n_c
+            || pre.receptor_gb.born_radii.len() != n_r
+            || pre.ligand_gb.born_radii.len() != n_l
+            || pre.complex_sa.per_atom_sasa.len() != n_c
+            || pre.receptor_sa.per_atom_sasa.len() != n_r
+            || pre.ligand_sa.per_atom_sasa.len() != n_l
+        {
+            return Err(
+                "PrecomputedEnergies atom counts do not match resolved complex/receptor/ligand subsystems"
+                    .to_string(),
+            );
+        }
+    }
 
     let atom_res = effective_complex_top.atom_residue_indices();
     let mm = MmModel::new(effective_complex_top);

@@ -130,6 +130,9 @@ pub fn fragment_indices_from_topology(topology: &Topology) -> Vec<usize> {
 struct SpanningForest {
     anchors: Vec<usize>,
     edges: Vec<(usize, usize)>,
+    /// Inter-component `(primary_anchor, secondary_anchor)` links tracked incrementally
+    /// across frames `1..num_frames` after frame-0 centroid assembly.
+    complex_links: Vec<(usize, usize)>,
     /// Multi-component groups sharing a single `fragment_indices` ID when `topology` is present,
     /// assembled in frame 0 by centroid minimum-image around `components[0]`.
     complex_groups: Vec<Vec<Vec<usize>>>,
@@ -153,6 +156,7 @@ fn build_spanning_forest(
 ) -> SpanningForest {
     let mut anchors = Vec::new();
     let mut edges = Vec::new();
+    let mut complex_links = Vec::new();
     let mut complex_groups = Vec::new();
 
     match (fragment_indices, topology) {
@@ -199,13 +203,17 @@ fn build_spanning_forest(
             }
             let mut visited = vec![false; num_atoms];
             for group in groups {
-                let target_frag = frags[group[0]];
+                let primary_anchor = group[0];
+                let target_frag = frags[primary_anchor];
+                anchors.push(primary_anchor);
                 let mut components = Vec::new();
                 for &start in &group {
                     if visited[start] {
                         continue;
                     }
-                    anchors.push(start);
+                    if start != primary_anchor {
+                        complex_links.push((primary_anchor, start));
+                    }
                     let mut comp = vec![start];
                     bfs_component(
                         start,
@@ -229,6 +237,7 @@ fn build_spanning_forest(
     SpanningForest {
         anchors,
         edges,
+        complex_links,
         complex_groups,
     }
 }
@@ -344,7 +353,7 @@ pub fn unwrap_system(
                 frame[anchor][d] = prev_unwrapped[anchor][d] + step;
             }
         }
-        for &(parent, child) in &forest.edges {
+        for &(parent, child) in forest.complex_links.iter().chain(&forest.edges) {
             for d in 0..3 {
                 let dr_prev = prev_unwrapped[child][d] - prev_unwrapped[parent][d];
                 let dr_raw = curr_raw[child][d] - curr_raw[parent][d];
@@ -556,26 +565,47 @@ mod tests {
         assert!((out_intact[0][5][0] - 46.0).abs() < 1e-12);
         assert!((out_intact[0][6][0] - 48.0).abs() < 1e-12);
 
-        // Also verify when complex is shifted +25 Å so ligand wraps across x = 70 Å to [1.0, 3.0]:
-        // receptor unwrapped = [28, 39, 50, 61, 72] (centroid 50), ligand wrapped = [1, 3] (centroid 2 -> +70 => [71, 73]).
-        let wrapped_across_box = vec![vec![
-            [28.0, 0.0, 0.0],
-            [39.0, 0.0, 0.0],
-            [50.0, 0.0, 0.0],
-            [61.0, 0.0, 0.0],
-            [2.0, 0.0, 0.0],
-            [1.0, 2.0, 0.0],
-            [3.0, 2.0, 0.0],
-        ]];
-        let out_wrapped = unwrap_system(
-            &wrapped_across_box,
-            &boxes,
-            Some(&same_complex),
-            Some(&topo),
-        )
-        .unwrap();
-        assert!((out_wrapped[0][4][0] - 72.0).abs() < 1e-12);
-        assert!((out_wrapped[0][5][0] - 71.0).abs() < 1e-12);
-        assert!((out_wrapped[0][6][0] - 73.0).abs() < 1e-12);
+        // Multi-frame NPT trajectory starting wrapped across x = 70 Å, advancing across the
+        // half-box branch cut (+34.8 Å receptor vs +35.2 Å ligand) while box expands 70 -> 74 Å:
+        // verifies both frame-0 centroid assembly AND zero NPT/half-box drift across frames 1..N!
+        let base_offsets = [0.0_f64, 11.0, 22.0, 33.0, 44.0, 43.0, 45.0];
+        let mut raw_traj = Vec::new();
+        let mut npt_boxes = Vec::new();
+        let mut expected = Vec::new();
+
+        let mut x0_true = 28.0_f64;
+        let mut x0_wrapped = 28.0_f64;
+        for t in 0..=15 {
+            let l = 70.0 + (t as f64) * 0.25;
+            if t > 0 {
+                x0_true += 34.8;
+                x0_wrapped = (x0_wrapped + 34.8).rem_euclid(l);
+            }
+            let lig_wiggle = if t % 2 == 1 { 0.4 } else { 0.0 }; // pushes ligand step to 35.2 > 0.5*L!
+            let mut true_frame = Vec::with_capacity(7);
+            let mut wrapped_frame = Vec::with_capacity(7);
+            for (i, &dx) in base_offsets.iter().enumerate() {
+                let y = if i >= 5 { 2.0 } else { 0.0 };
+                let rel = dx + if i >= 5 { lig_wiggle } else { 0.0 };
+                true_frame.push([x0_true + rel, y, 0.0]);
+                wrapped_frame.push([(x0_wrapped + rel).rem_euclid(l), y, 0.0]);
+            }
+            expected.push(true_frame);
+            raw_traj.push(wrapped_frame);
+            npt_boxes.push([l, l, l]);
+        }
+
+        let out_wrapped =
+            unwrap_system(&raw_traj, &npt_boxes, Some(&same_complex), Some(&topo)).unwrap();
+        for (t, (got, exp)) in out_wrapped.iter().zip(expected.iter()).enumerate() {
+            for a in 0..7 {
+                assert!(
+                    (got[a][0] - exp[a][0]).abs() < 1e-10,
+                    "frame {t} atom {a}: got {}, expected {}",
+                    got[a][0],
+                    exp[a][0]
+                );
+            }
+        }
     }
 }
