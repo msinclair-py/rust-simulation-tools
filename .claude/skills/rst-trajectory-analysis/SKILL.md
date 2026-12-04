@@ -68,7 +68,7 @@ unwrapped        = rst.unwrap_system(trajectory, boxes)     # from arrays
 ## Interaction fingerprints (per-residue LJ + electrostatics)
 
 `FingerprintSession` streams per-residue LJ and electrostatic interaction
-energies (kJ/mol) between a target set and a binder set across a trajectory.
+energies (kcal/mol) between a target set and a binder set across a trajectory.
 
 ```python
 from rust_simulation_tools import FingerprintSession, FingerprintMode

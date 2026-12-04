@@ -44,7 +44,7 @@ es_fingerprints = np.array(es_fingerprints)
 print(f"\nFingerprint shape: {lj_fingerprints.shape} (frames x residues)")
 
 # Per-residue mean energies
-print(f"\nPer-residue mean energies (kJ/mol):")
+print(f"\nPer-residue mean energies (kcal/mol):")
 print(f"  {'Residue':<8} {'LJ':>10} {'Elec':>10}")
 for i, name in enumerate(residue_names):
     lj_mean = np.mean(lj_fingerprints[:, i])
@@ -54,7 +54,7 @@ for i, name in enumerate(residue_names):
 # Total interaction energy (last frame)
 total_lj = np.sum(lj_fingerprints[-1])
 total_es = np.sum(es_fingerprints[-1])
-print(f"\nTotal interaction (last frame): LJ={total_lj:.2f}, ES={total_es:.2f} kJ/mol")
+print(f"\nTotal interaction (last frame): LJ={total_lj:.2f}, ES={total_es:.2f} kcal/mol")
 
 # -----------------------------------------------------------------------------
 # Switch to binder fingerprints
@@ -79,6 +79,6 @@ print(f"\nBinder fingerprints: {binder_lj.shape[1]} residues")
 target_total = total_lj + total_es
 binder_total = np.sum(binder_lj[-1]) + np.sum(binder_es[-1])
 print(f"Energy symmetry check:")
-print(f"  Target total: {target_total:.2f} kJ/mol")
-print(f"  Binder total: {binder_total:.2f} kJ/mol")
-print(f"  Difference: {abs(target_total - binder_total):.6f} kJ/mol")
+print(f"  Target total: {target_total:.2f} kcal/mol")
+print(f"  Binder total: {binder_total:.2f} kcal/mol")
+print(f"  Difference: {abs(target_total - binder_total):.6f} kcal/mol")

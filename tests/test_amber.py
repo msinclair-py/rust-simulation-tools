@@ -81,27 +81,29 @@ class TestReadPrmtop:
             "Charges should be converted to elementary units (small values)"
 
     def test_prmtop_sigmas(self, prmtop_path):
-        """Test LJ sigma parameter retrieval."""
+        """Test LJ sigma parameter retrieval in Angstroms."""
         topo = read_prmtop(prmtop_path)
 
         sigmas = np.array(topo.sigmas())
         assert len(sigmas) == topo.n_atoms
         assert sigmas.dtype == np.float64
 
-        # Sigmas should be in nm (typically 0.1-0.5 nm range)
+        # Sigmas are in Angstroms (typically 0-5 A range; heavy atoms > 1 A)
         assert np.all(sigmas >= 0), "Sigmas should be non-negative"
-        assert np.all(sigmas < 1.0), "Sigmas should be in nm (less than 1 nm)"
+        assert np.max(sigmas) > 1.0, "Heavy-atom sigmas should exceed 1 A"
+        assert np.all(sigmas < 10.0), "Sigmas should be in Angstroms (< 10 A)"
 
     def test_prmtop_epsilons(self, prmtop_path):
-        """Test LJ epsilon parameter retrieval."""
+        """Test LJ epsilon parameter retrieval in kcal/mol."""
         topo = read_prmtop(prmtop_path)
 
         epsilons = np.array(topo.epsilons())
         assert len(epsilons) == topo.n_atoms
         assert epsilons.dtype == np.float64
 
-        # Epsilons should be in kJ/mol (typically 0-5 kJ/mol range)
+        # Epsilons are in kcal/mol (typically 0-1 kcal/mol range)
         assert np.all(epsilons >= 0), "Epsilons should be non-negative"
+        assert np.all(epsilons < 2.0), "Epsilons should be in kcal/mol (< 2 kcal/mol)"
 
     def test_prmtop_atom_residue_indices(self, prmtop_path):
         """Test atom to residue index mapping."""
@@ -215,15 +217,13 @@ class TestReadInpcrd:
         assert positions.shape == (3, 3)  # 3 atoms, 3 coordinates each
 
     def test_read_inpcrd_coordinates(self, inpcrd_content):
-        """Test that coordinates are read correctly and converted to nm."""
+        """Test that coordinates are read in Angstroms."""
         positions, box_dims = read_inpcrd(inpcrd_content)
 
-        # Original coordinates in Angstrom: 1,2,3; 4,5,6; 7,8,9
-        # Should be converted to nm (divide by 10)
         expected = np.array([
-            [0.1, 0.2, 0.3],
-            [0.4, 0.5, 0.6],
-            [0.7, 0.8, 0.9],
+            [1.0, 2.0, 3.0],
+            [4.0, 5.0, 6.0],
+            [7.0, 8.0, 9.0],
         ])
 
         np.testing.assert_allclose(positions, expected, rtol=1e-5)
@@ -234,15 +234,14 @@ class TestReadInpcrd:
         assert box_dims is None
 
     def test_read_inpcrd_with_box(self, inpcrd_with_box):
-        """Test reading inpcrd file with box dimensions."""
+        """Test reading inpcrd file with box dimensions in Angstroms."""
         positions, box_dims = read_inpcrd(inpcrd_with_box)
 
         assert positions.shape == (2, 3)
         assert box_dims is not None
         assert len(box_dims) == 3
 
-        # Box should be 50 Angstrom = 5.0 nm
-        expected_box = [5.0, 5.0, 5.0]
+        expected_box = [50.0, 50.0, 50.0]
         np.testing.assert_allclose(box_dims, expected_box, rtol=1e-5)
 
 

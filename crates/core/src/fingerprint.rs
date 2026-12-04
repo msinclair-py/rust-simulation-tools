@@ -10,26 +10,13 @@ pub use session::{FingerprintMode, FrameFingerprint, Session, SessionError};
 use rayon::prelude::*;
 use std::cell::RefCell;
 
-use crate::topology::Topology;
-use crate::units::{ANGSTROM_TO_NM, KCAL_TO_KJ};
+use crate::units::COULOMB_KCAL_ANGSTROM;
 use crate::util::distance_squared;
 
-/// Per-atom LJ σ (nm) and ε (kJ/mol), the units the fingerprint calculation
-/// works in (ADR-0002).
-pub fn lj_params_nm_kj(topology: &Topology) -> (Vec<f64>, Vec<f64>) {
-    (0..topology.n_atoms())
-        .map(|i| {
-            let (sigma, epsilon) = topology.lj_sigma_epsilon(i);
-            (sigma * ANGSTROM_TO_NM, epsilon * KCAL_TO_KJ)
-        })
-        .unzip()
-}
-
-// Physical constants
-const COULOMB_CONSTANT: f64 = 138.935458; // kJ/(mol·nm·e²)
+// Physical constants (ADR-0002: Å, kcal/mol, elementary charges)
 const ELEMENTARY_CHARGE: f64 = 1.0; // in e
 const EPSILON_SOLVENT: f64 = 80.0;
-const CUTOFF_DISTANCE: f64 = 1.0; // nm
+const CUTOFF_DISTANCE: f64 = 10.0; // Å
 const CUTOFF_SQUARED: f64 = CUTOFF_DISTANCE * CUTOFF_DISTANCE;
 
 /// Reaction field parameters for electrostatic calculations.
@@ -49,7 +36,7 @@ impl ReactionFieldParams {
     /// Create new reaction field parameters.
     ///
     /// # Arguments
-    /// * `cutoff` - Cutoff distance in nm
+    /// * `cutoff` - Cutoff distance in Å
     /// * `epsilon_solvent` - Solvent dielectric constant
     pub fn new(cutoff: f64, epsilon_solvent: f64) -> Self {
         let cutoff_cubed = cutoff * cutoff * cutoff;
@@ -64,10 +51,10 @@ impl ReactionFieldParams {
     /// # Arguments
     /// * `qi` - Charge of particle i in elementary charges
     /// * `qj` - Charge of particle j in elementary charges
-    /// * `r_squared` - Squared distance between particles in nm²
+    /// * `r_squared` - Squared distance between particles in Å²
     ///
     /// # Returns
-    /// Electrostatic energy in kJ/mol
+    /// Electrostatic energy in kcal/mol
     #[inline]
     pub fn compute_rf_energy(&self, qi: f64, qj: f64, r_squared: f64) -> f64 {
         if r_squared > CUTOFF_SQUARED {
@@ -77,7 +64,7 @@ impl ReactionFieldParams {
         let r = r_squared.sqrt();
         let charge_product = qi * qj * ELEMENTARY_CHARGE * ELEMENTARY_CHARGE;
 
-        COULOMB_CONSTANT * charge_product * ((1.0 / r) + self.krf * r_squared - self.crf)
+        COULOMB_KCAL_ANGSTROM * charge_product * ((1.0 / r) + self.krf * r_squared - self.crf)
     }
 }
 
@@ -104,8 +91,8 @@ impl CellList {
     /// Create a new cell list from positions.
     ///
     /// # Arguments
-    /// * `positions` - Particle positions as [x, y, z] coordinates in nm
-    /// * `cell_size` - Size of each cell in nm (typically cutoff distance)
+    /// * `positions` - Particle positions as `[x, y, z]` coordinates in Å
+    /// * `cell_size` - Size of each cell in Å (typically cutoff distance)
     pub fn new(positions: &[[f64; 3]], cell_size: f64) -> Self {
         if positions.is_empty() {
             return Self {
@@ -391,7 +378,7 @@ impl ResidueData {
 /// * `partner_cell_list` - Cell list for partner particles
 ///
 /// # Returns
-/// Tuple of (electrostatic_energy, van_der_waals_energy) in kJ/mol
+/// Tuple of `(electrostatic_energy, van_der_waals_energy)` in kcal/mol
 pub fn compute_residue_energy(
     residue: &ResidueData,
     partner: &PartnerData,
@@ -462,7 +449,7 @@ pub fn compute_residue_energy(
 /// * `partner` - Partner data
 ///
 /// # Returns
-/// Tuple of (electrostatic_energies, vdw_energies) vectors in kJ/mol
+/// Tuple of `(electrostatic_energies, vdw_energies)` vectors in kcal/mol
 pub fn compute_fingerprints_from_residues(
     residues: &[ResidueData],
     partner: &PartnerData,
@@ -494,7 +481,7 @@ mod tests {
 
     #[test]
     fn test_reaction_field_params() {
-        let rf = ReactionFieldParams::new(1.0, 80.0);
+        let rf = ReactionFieldParams::new(10.0, 80.0);
         assert!(rf.krf > 0.0);
         assert!(rf.crf > 0.0);
     }
@@ -502,15 +489,15 @@ mod tests {
     #[test]
     fn test_rf_energy_beyond_cutoff() {
         let rf = ReactionFieldParams::default();
-        let energy = rf.compute_rf_energy(1.0, 1.0, CUTOFF_SQUARED + 0.1);
+        let energy = rf.compute_rf_energy(1.0, 1.0, CUTOFF_SQUARED + 1.0);
         assert_eq!(energy, 0.0);
     }
 
     #[test]
     fn test_cell_list_creation() {
-        let positions = vec![[0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [1.0, 1.0, 1.0]];
+        let positions = vec![[0.0, 0.0, 0.0], [5.0, 5.0, 5.0], [10.0, 10.0, 10.0]];
 
-        let cell_list = CellList::new(&positions, 1.0);
+        let cell_list = CellList::new(&positions, 10.0);
         assert!(cell_list.nx > 0);
         assert!(cell_list.ny > 0);
         assert!(cell_list.nz > 0);
@@ -519,23 +506,23 @@ mod tests {
     #[test]
     #[allow(clippy::len_zero)]
     fn test_cell_list_find_neighbors() {
-        let positions = vec![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        let positions = vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [20.0, 0.0, 0.0]];
 
-        let cell_list = CellList::new(&positions, 1.0);
+        let cell_list = CellList::new(&positions, 10.0);
         let mut neighbors = Vec::new();
 
-        cell_list.find_neighbors(&positions[0], &positions, 1.0, &mut neighbors);
+        cell_list.find_neighbors(&positions[0], &positions, 100.0, &mut neighbors);
 
-        // Should find itself and the particle at 0.5
-        assert!(neighbors.len() >= 1);
+        // Should find itself and the particle at 5.0 Å
+        assert_eq!(neighbors.len(), 2);
     }
 
     #[test]
     fn test_partner_data_creation() {
-        let positions = vec![[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [2.0, 2.0, 2.0]];
+        let positions = vec![[0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [20.0, 20.0, 20.0]];
         let charges = vec![1.0, -1.0, 0.5];
-        let sigmas = vec![0.3, 0.3, 0.3];
-        let epsilons = vec![0.5, 0.5, 0.5];
+        let sigmas = vec![3.0, 3.0, 3.0];
+        let epsilons = vec![0.12, 0.12, 0.12];
         let indices = vec![0, 2];
 
         let partner = PartnerData::new(&positions, &charges, &sigmas, &epsilons, &indices);
@@ -547,10 +534,10 @@ mod tests {
 
     #[test]
     fn test_residue_data_creation() {
-        let positions = vec![[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [2.0, 2.0, 2.0]];
+        let positions = vec![[0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [20.0, 20.0, 20.0]];
         let charges = vec![1.0, -1.0, 0.5];
-        let sigmas = vec![0.3, 0.3, 0.3];
-        let epsilons = vec![0.5, 0.5, 0.5];
+        let sigmas = vec![3.0, 3.0, 3.0];
+        let epsilons = vec![0.12, 0.12, 0.12];
         let resmap = vec![0, 0, 1];
 
         let residue = ResidueData::new(&positions, &charges, &sigmas, &epsilons, &resmap, 0, 3);
@@ -564,16 +551,16 @@ mod tests {
         let residue = ResidueData {
             positions: vec![[0.0, 0.0, 0.0]],
             charges: vec![1.0],
-            sigmas: vec![0.3],
-            epsilons: vec![0.5],
+            sigmas: vec![3.0],
+            epsilons: vec![0.12],
             residue_index: 0,
         };
 
         let partner = PartnerData {
-            positions: vec![[0.5, 0.0, 0.0]],
+            positions: vec![[5.0, 0.0, 0.0]],
             charges: vec![-1.0],
-            sigmas: vec![0.3],
-            epsilons: vec![0.5],
+            sigmas: vec![3.0],
+            epsilons: vec![0.12],
         };
 
         let cell_list = CellList::new(&partner.positions, CUTOFF_DISTANCE);
@@ -591,24 +578,24 @@ mod tests {
             ResidueData {
                 positions: vec![[0.0, 0.0, 0.0]],
                 charges: vec![1.0],
-                sigmas: vec![0.3],
-                epsilons: vec![0.5],
+                sigmas: vec![3.0],
+                epsilons: vec![0.12],
                 residue_index: 0,
             },
             ResidueData {
-                positions: vec![[5.0, 5.0, 5.0]], // Far away, no interaction
+                positions: vec![[50.0, 50.0, 50.0]], // Far away (> 10 Å), no interaction
                 charges: vec![1.0],
-                sigmas: vec![0.3],
-                epsilons: vec![0.5],
+                sigmas: vec![3.0],
+                epsilons: vec![0.12],
                 residue_index: 1,
             },
         ];
 
         let partner = PartnerData {
-            positions: vec![[0.5, 0.0, 0.0]],
+            positions: vec![[5.0, 0.0, 0.0]],
             charges: vec![-1.0],
-            sigmas: vec![0.3],
-            epsilons: vec![0.5],
+            sigmas: vec![3.0],
+            epsilons: vec![0.12],
         };
 
         let (elec, vdw) = compute_fingerprints_from_residues(&residues, &partner);
@@ -628,7 +615,7 @@ mod tests {
     #[test]
     fn test_empty_cell_list() {
         let positions: Vec<[f64; 3]> = vec![];
-        let cell_list = CellList::new(&positions, 1.0);
+        let cell_list = CellList::new(&positions, 10.0);
 
         assert_eq!(cell_list.nx, 1);
         assert_eq!(cell_list.ny, 1);

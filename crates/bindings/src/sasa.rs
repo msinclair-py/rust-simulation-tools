@@ -61,6 +61,8 @@ fn trajectory_sasa_to_pydict<'py>(
     Ok(result)
 }
 
+/// Compute per-atom, per-residue, and total SASA in Å² for `coordinates` `(n_atoms, 3)`,
+/// `radii` `(n_atoms,)`, and `probe_radius` in Å.
 #[pyfunction]
 #[pyo3(signature = (coordinates, radii, residue_indices, probe_radius=1.4, n_sphere_points=960))]
 fn calculate_sasa<'py>(
@@ -80,6 +82,8 @@ fn calculate_sasa<'py>(
     frame_sasa_to_pydict(py, model.evaluate(&coords))
 }
 
+/// Compute SASA in Å² across a `trajectory` `(n_frames, n_atoms, 3)` with `radii` and
+/// `probe_radius` in Å.
 #[pyfunction]
 #[pyo3(signature = (trajectory, radii, residue_indices, probe_radius=1.4, n_sphere_points=960))]
 fn calculate_sasa_trajectory<'py>(
@@ -99,6 +103,7 @@ fn calculate_sasa_trajectory<'py>(
     trajectory_sasa_to_pydict(py, model.evaluate_trajectory(&traj))
 }
 
+/// Compute dense per-residue SASA in Å² for `coordinates`, `radii`, and `probe_radius` in Å.
 #[pyfunction]
 #[pyo3(signature = (coordinates, radii, residue_indices, probe_radius=1.4, n_sphere_points=960))]
 fn calculate_residue_sasa<'py>(
@@ -118,6 +123,7 @@ fn calculate_residue_sasa<'py>(
     Ok(PyArray1::from_vec(py, model.per_residue(&coords)))
 }
 
+/// Compute total SASA in Å² for `coordinates`, `radii`, and `probe_radius` in Å.
 #[pyfunction]
 #[pyo3(signature = (coordinates, radii, probe_radius=1.4, n_sphere_points=960))]
 fn calculate_total_sasa(
@@ -132,10 +138,8 @@ fn calculate_total_sasa(
     Ok(model.total(&coords))
 }
 
-/// Calculate SASA using topology for radii and residue mapping.
-///
-/// This is a convenience function that extracts radii and residue indices
-/// from the topology automatically.
+/// Calculate SASA in Å² using topology radii and residue mapping (`coordinates` and
+/// `probe_radius` in Å).
 #[pyfunction]
 #[pyo3(name = "compute_sasa_from_topology", signature = (topology, coordinates, probe_radius=1.4, n_sphere_points=960))]
 fn compute_sasa_from_topology_py<'py>(
@@ -153,10 +157,8 @@ fn compute_sasa_from_topology_py<'py>(
     frame_sasa_to_pydict(py, model.evaluate(&coords))
 }
 
-/// Calculate SASA over a trajectory using topology for radii and residue mapping.
-///
-/// This is a convenience function that extracts radii and residue indices
-/// from the topology automatically.
+/// Calculate SASA in Å² over a `trajectory` `(n_frames, n_atoms, 3)` in Å using topology
+/// radii and residue mapping (`probe_radius` in Å).
 #[pyfunction]
 #[pyo3(name = "compute_sasa_trajectory_from_topology", signature = (topology, trajectory, probe_radius=1.4, n_sphere_points=960))]
 fn compute_sasa_trajectory_from_topology_py<'py>(
@@ -174,12 +176,14 @@ fn compute_sasa_trajectory_from_topology_py<'py>(
     trajectory_sasa_to_pydict(py, model.evaluate_trajectory(&traj))
 }
 
+/// Return the Bondi van der Waals radius in Å for an element symbol (case-insensitive).
 #[pyfunction]
 #[pyo3(name = "get_vdw_radius")]
 fn get_vdw_radius_py(element: &str) -> f64 {
     vdw_radius_from_symbol(element)
 }
 
+/// Return Bondi van der Waals radii in Å for a sequence of element symbols.
 #[pyfunction]
 fn get_radii_array<'py>(py: Python<'py>, elements: Vec<String>) -> Bound<'py, PyArray1<f64>> {
     let radii: Vec<f64> = elements.iter().map(|e| vdw_radius_from_symbol(e)).collect();

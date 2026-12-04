@@ -18,22 +18,22 @@ class TestComputeFingerprints:
     def simple_system(self):
         """Create a simple two-residue system for testing."""
         # 4 atoms total: 2 in residue 0 (target), 2 in residue 1 (binder)
-        # Positions in nm
+        # Positions in Angstroms
         positions = np.array([
             [0.0, 0.0, 0.0],   # Res 0, atom 0
-            [0.15, 0.0, 0.0],  # Res 0, atom 1
-            [0.5, 0.0, 0.0],   # Res 1, atom 0 (binder)
-            [0.65, 0.0, 0.0],  # Res 1, atom 1 (binder)
+            [1.5, 0.0, 0.0],   # Res 0, atom 1
+            [5.0, 0.0, 0.0],   # Res 1, atom 0 (binder)
+            [6.5, 0.0, 0.0],   # Res 1, atom 1 (binder)
         ], dtype=np.float64)
 
         # Partial charges in elementary charge units
         charges = np.array([0.5, -0.5, 0.3, -0.3], dtype=np.float64)
 
-        # LJ sigma in nm
-        sigmas = np.array([0.34, 0.32, 0.34, 0.32], dtype=np.float64)
+        # LJ sigma in Angstroms
+        sigmas = np.array([3.4, 3.2, 3.4, 3.2], dtype=np.float64)
 
-        # LJ epsilon in kJ/mol
-        epsilons = np.array([0.4, 0.3, 0.4, 0.3], dtype=np.float64)
+        # LJ epsilon in kcal/mol
+        epsilons = np.array([0.10, 0.07, 0.10, 0.07], dtype=np.float64)
 
         # Resmap: atoms for each target residue
         resmap_indices = np.array([0, 1], dtype=np.int64)  # Atoms in residue 0
@@ -90,15 +90,15 @@ class TestComputeFingerprints:
 
     def test_zero_energy_at_large_distance(self):
         """Test that energies are zero when atoms are beyond cutoff."""
-        # Place atoms far apart (beyond 1.2 nm LJ cutoff)
+        # Place atoms far apart (beyond 10.0 A cutoff)
         positions = np.array([
             [0.0, 0.0, 0.0],
-            [5.0, 0.0, 0.0],  # 5 nm apart, well beyond cutoffs
+            [50.0, 0.0, 0.0],  # 50 A apart, well beyond 10 A cutoff
         ], dtype=np.float64)
 
         charges = np.array([0.5, -0.5], dtype=np.float64)
-        sigmas = np.array([0.34, 0.34], dtype=np.float64)
-        epsilons = np.array([0.4, 0.4], dtype=np.float64)
+        sigmas = np.array([3.4, 3.4], dtype=np.float64)
+        epsilons = np.array([0.10, 0.10], dtype=np.float64)
 
         resmap_indices = np.array([0], dtype=np.int64)
         resmap_offsets = np.array([0, 1], dtype=np.int64)
@@ -109,7 +109,7 @@ class TestComputeFingerprints:
             resmap_indices, resmap_offsets, binder_indices
         )
 
-        # At 5 nm, both interactions should be zero (beyond cutoffs)
+        # At 50 A, both interactions should be zero (beyond cutoff)
         assert lj_fp[0] == 0.0, f"LJ should be 0 at large distance, got {lj_fp[0]}"
         assert es_fp[0] == 0.0, f"ES should be 0 at large distance, got {es_fp[0]}"
 
@@ -118,16 +118,16 @@ class TestComputeFingerprints:
         # 6 atoms: 2 residues (2 atoms each) as target, 2 atoms as binder
         positions = np.array([
             [0.0, 0.0, 0.0],   # Res 0, atom 0
-            [0.1, 0.0, 0.0],   # Res 0, atom 1
-            [0.5, 0.0, 0.0],   # Res 1, atom 0
-            [0.6, 0.0, 0.0],   # Res 1, atom 1
-            [0.25, 0.3, 0.0],  # Binder atom 0
-            [0.55, 0.3, 0.0],  # Binder atom 1
+            [1.0, 0.0, 0.0],   # Res 0, atom 1
+            [5.0, 0.0, 0.0],   # Res 1, atom 0
+            [6.0, 0.0, 0.0],   # Res 1, atom 1
+            [2.5, 3.0, 0.0],   # Binder atom 0
+            [5.5, 3.0, 0.0],   # Binder atom 1
         ], dtype=np.float64)
 
         charges = np.array([0.5, -0.5, 0.3, -0.3, 0.2, -0.2], dtype=np.float64)
-        sigmas = np.full(6, 0.34, dtype=np.float64)
-        epsilons = np.full(6, 0.4, dtype=np.float64)
+        sigmas = np.full(6, 3.4, dtype=np.float64)
+        epsilons = np.full(6, 0.10, dtype=np.float64)
 
         # Two residues: res0 has atoms 0,1; res1 has atoms 2,3
         resmap_indices = np.array([0, 1, 2, 3], dtype=np.int64)
@@ -149,8 +149,8 @@ class TestComputeFingerprints:
 
     def test_lj_energy_distance_dependence(self):
         """Test that LJ energy changes with distance as expected."""
-        sigmas = np.array([0.3, 0.3], dtype=np.float64)
-        epsilons = np.array([1.0, 1.0], dtype=np.float64)
+        sigmas = np.array([3.0, 3.0], dtype=np.float64)
+        epsilons = np.array([0.25, 0.25], dtype=np.float64)
         charges = np.array([0.0, 0.0], dtype=np.float64)  # No electrostatics
 
         resmap_indices = np.array([0], dtype=np.int64)
@@ -158,7 +158,7 @@ class TestComputeFingerprints:
         binder_indices = np.array([1], dtype=np.int64)
 
         energies = []
-        distances = [0.4, 0.5, 0.6, 0.8, 1.0]  # nm
+        distances = [4.0, 5.0, 6.0, 8.0, 10.0]  # Angstroms
 
         for d in distances:
             positions = np.array([
@@ -182,10 +182,10 @@ class TestComputeFingerprints:
         """Test that electrostatic energy depends on charge signs."""
         positions = np.array([
             [0.0, 0.0, 0.0],
-            [0.5, 0.0, 0.0],  # Within ES cutoff (1.0 nm)
+            [5.0, 0.0, 0.0],  # Within ES cutoff (10.0 A)
         ], dtype=np.float64)
 
-        sigmas = np.array([0.34, 0.34], dtype=np.float64)
+        sigmas = np.array([3.4, 3.4], dtype=np.float64)
         epsilons = np.array([0.0, 0.0], dtype=np.float64)  # No LJ
 
         resmap_indices = np.array([0], dtype=np.int64)
@@ -245,7 +245,7 @@ class TestFingerprintWithRealData:
         # Create positions (simple test positions)
         n_atoms = topo.n_atoms
         np.random.seed(42)
-        positions = np.random.randn(n_atoms, 3) * 2.0  # Random positions in nm
+        positions = np.random.randn(n_atoms, 3) * 20.0  # Random positions in Angstroms
 
         # Binder indices: all atoms not in target residues
         binder_indices = np.arange(target_atom_end, n_atoms, dtype=np.int64)
