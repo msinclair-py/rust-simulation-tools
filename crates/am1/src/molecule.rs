@@ -76,6 +76,15 @@ impl Am1Molecule {
                 total_electrons
             ));
         }
+        if (total_electrons as usize) > 2 * n_basis {
+            return Err(format!(
+                "Charge {} gives {} electrons, exceeding capacity of {} basis orbitals (max {})",
+                charge,
+                total_electrons,
+                n_basis,
+                2 * n_basis
+            ));
+        }
 
         Ok(Self {
             atoms,

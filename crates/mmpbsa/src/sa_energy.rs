@@ -2,10 +2,12 @@
 //!
 //! ΔG_nonpolar = γ · SASA + β
 //!
-//! Uses the Shrake-Rupley SASA engine from `rst_core::sasa`.
+//! Uses the Shrake-Rupley SASA evaluator from `rst_sasa`.
 
-use rst_core::amber::prmtop::AmberTopology;
-use rst_core::sasa::SASAEngine;
+use crate::subsystem::extract_single_subsystem;
+use rst_core::selection::SubsetSelection;
+use rst_core::topology::Topology;
+use rst_sasa::{SasaConfig, SasaModel};
 
 /// Parameters for the SA non-polar solvation calculation.
 #[derive(Debug, Clone)]
@@ -31,6 +33,16 @@ impl Default for SaParams {
     }
 }
 
+impl SaParams {
+    /// SASA probe configuration for this non-polar solvation term.
+    pub fn sasa_config(&self) -> SasaConfig {
+        SasaConfig {
+            probe_radius: self.probe_radius,
+            n_sphere_points: self.n_sphere_points,
+        }
+    }
+}
+
 /// Result of SA energy calculation.
 #[derive(Debug, Clone)]
 pub struct SaEnergy {
@@ -48,22 +60,10 @@ pub struct SaEnergy {
 /// * `topology` - AMBER topology (used for radii and residue mapping)
 /// * `coords` - Atomic coordinates in Angstroms
 /// * `params` - SA calculation parameters
-pub fn compute_sa_energy(
-    topology: &AmberTopology,
-    coords: &[[f64; 3]],
-    params: &SaParams,
-) -> SaEnergy {
-    let residue_indices = topology.atom_residue_indices();
+pub fn compute_sa_energy(topology: &Topology, coords: &[[f64; 3]], params: &SaParams) -> SaEnergy {
+    let model = SasaModel::from_radii(topology.radii(), params.sasa_config());
 
-    let engine = SASAEngine::new(
-        coords,
-        &topology.radii,
-        &residue_indices,
-        params.probe_radius,
-        params.n_sphere_points,
-    );
-
-    let per_atom_sasa = engine.calculate_per_atom_sasa();
+    let per_atom_sasa = model.per_atom(coords);
     let total_sasa: f64 = per_atom_sasa.iter().sum();
     let total = params.surface_tension * total_sasa + params.offset;
 
@@ -74,6 +74,22 @@ pub fn compute_sa_energy(
     }
 }
 
+/// Compute SA non-polar solvation energy on `topology` or an optional subset `selection`,
+/// returning `(energy, warnings)`.
+pub fn compute_sa_energy_subset(
+    topology: &Topology,
+    coords: &[[f64; 3]],
+    params: &SaParams,
+    selection: Option<&SubsetSelection>,
+) -> Result<(SaEnergy, Vec<crate::subsystem::CovalentCutWarning>), crate::subsystem::SubsystemError>
+{
+    let sub = extract_single_subsystem(topology, coords, selection)?;
+    Ok((
+        compute_sa_energy(&sub.topology, &sub.coords, params),
+        sub.warnings,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,43 +97,7 @@ mod tests {
     #[test]
     fn test_single_atom_sa() {
         // Single atom: SASA = 4π(r + probe)²
-        use std::sync::Arc;
-        let top = AmberTopology {
-            n_atoms: 1,
-            n_residues: 1,
-            n_types: 1,
-            atom_names: vec!["C".to_string()],
-            atom_type_indices: vec![0],
-            charges: vec![0.0],
-            charges_amber: vec![0.0],
-            residue_labels: vec!["ALA".to_string()],
-            residue_pointers: vec![0],
-            lj_sigma: Arc::new(vec![]),
-            lj_epsilon: Arc::new(vec![]),
-            atom_sigmas: vec![],
-            atom_epsilons: vec![],
-            bonds: vec![],
-            bond_types: vec![],
-            masses: vec![12.0],
-            radii: vec![1.7],
-            screen: vec![0.72],
-            bond_force_constants: Arc::new(vec![]),
-            bond_equil_values: Arc::new(vec![]),
-            angle_force_constants: Arc::new(vec![]),
-            angle_equil_values: Arc::new(vec![]),
-            dihedral_force_constants: Arc::new(vec![]),
-            dihedral_periodicities: Arc::new(vec![]),
-            dihedral_phases: Arc::new(vec![]),
-            angles: vec![],
-            dihedrals: vec![],
-            num_excluded_atoms: vec![0],
-            excluded_atoms_list: vec![],
-            scee_scale_factor: 1.2,
-            scnb_scale_factor: 2.0,
-            lj_acoef: Arc::new(vec![]),
-            lj_bcoef: Arc::new(vec![]),
-            nb_parm_index: Arc::new(vec![]),
-        };
+        let top = crate::single_atom_topology("C", 0.0, 1.7, 0.72, 12.0);
 
         let coords = [[0.0, 0.0, 0.0]];
         let params = SaParams::default();
@@ -148,6 +128,6 @@ mod tests {
         }
 
         let top = rst_core::amber::prmtop::parse_prmtop(path).expect("Failed to parse prmtop");
-        assert_eq!(top.radii.len(), top.n_atoms);
+        assert_eq!(top.radii().len(), top.n_atoms());
     }
 }

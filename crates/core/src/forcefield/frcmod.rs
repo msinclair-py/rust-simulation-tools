@@ -2,16 +2,20 @@
 //!
 //! The frcmod format contains sections that override or add to a base AMBER
 //! parameter set. Unlike the full parm `.dat` format, frcmod files use explicit
-//! section headers (`MASS`, `BOND`, `ANGL`, `DIHE`, `IMPR`, `NONBON`) and omit
+//! section headers (`MASS`, `BOND`, `ANGL`, `DIHE`, `IMPR`, `NONBON`, `CMAP`) and omit
 //! sections that are not modified (e.g., hydrophilic atoms, H-bond 10-12, and
 //! non-bonded equivalences).
 //!
 //! Typical frcmod files include `frcmod.ff19SB` (amino acid backbone parameters),
 //! `frcmod.opc` (OPC water model), and `frcmod.ionslm_126_opc` (ion parameters).
 
+use super::fields::{
+    parse_four_types, parse_scaling_factors, parse_three_types, parse_two_types, FOUR_TYPES_WIDTH,
+    THREE_TYPES_WIDTH, TWO_TYPES_WIDTH,
+};
 use super::parameters::{
-    AngleParam, AtomType, BondParam, DihedralParam, DihedralTerm, ForceFieldParams, ImproperParam,
-    LjParam,
+    AngleParam, AtomType, BondParam, CmapGrid, DihedralParam, DihedralTerm, ImproperParam, LjParam,
+    ParameterSet,
 };
 
 /// Sections recognized in an frcmod file.
@@ -24,8 +28,7 @@ enum Section {
     Dihedral,
     Improper,
     Nonbon,
-    /// Sections we recognize but skip (e.g., CMAP).
-    Unknown,
+    Cmap,
 }
 
 /// Attempt to classify a line as a section header.
@@ -41,22 +44,22 @@ fn classify_header(line: &str) -> Option<Section> {
         s if s == "DIHE" || s == "DIHEDRAL" => Some(Section::Dihedral),
         s if s == "IMPR" || s == "IMPROPER" => Some(Section::Improper),
         s if s == "NONBON" || s == "NONB" => Some(Section::Nonbon),
-        s if s == "CMAP" || s.starts_with("CMAP") => Some(Section::Unknown),
+        "CMAP" => Some(Section::Cmap),
         _ => None,
     }
 }
 
 /// Parse an AMBER frcmod file and return the contained force field parameters.
 ///
-/// The returned [`ForceFieldParams`] is intended to be merged into a base
-/// parameter set via [`ForceFieldParams::merge`].
+/// The returned [`ParameterSet`] is intended to be merged into a base
+/// parameter set via [`ParameterSet::merge`].
 ///
 /// # Errors
 ///
 /// Returns `Err(String)` when a line within a recognized section cannot be
 /// parsed (malformed numeric fields, missing required columns, etc.).
-pub fn parse_frcmod(content: &str) -> Result<ForceFieldParams, String> {
-    let mut params = ForceFieldParams::new();
+pub fn parse_frcmod(content: &str) -> Result<ParameterSet, String> {
+    let mut params = ParameterSet::new();
     let lines: Vec<&str> = content.lines().collect();
 
     if lines.is_empty() {
@@ -70,6 +73,7 @@ pub fn parse_frcmod(content: &str) -> Result<ForceFieldParams, String> {
     // Accumulator for multi-term dihedrals. When a dihedral line has a negative
     // periodicity (PN < 0), additional terms follow for the same type combination.
     let mut pending_dihedral: Option<DihedralParam> = None;
+    let mut cmap = CmapReader::default();
 
     while idx < lines.len() {
         let line = lines[idx];
@@ -78,8 +82,9 @@ pub fn parse_frcmod(content: &str) -> Result<ForceFieldParams, String> {
         if let Some(section) = classify_header(line) {
             // Flush any pending multi-term dihedral before switching sections.
             if let Some(dih) = pending_dihedral.take() {
-                params.dihedral_params.push(dih);
+                params.insert_dihedral(dih);
             }
+            cmap.finish(&mut params)?;
             current_section = section;
             idx += 1;
             continue;
@@ -88,14 +93,13 @@ pub fn parse_frcmod(content: &str) -> Result<ForceFieldParams, String> {
         // A blank line terminates the current section.
         if line.trim().is_empty() {
             if let Some(dih) = pending_dihedral.take() {
-                params.dihedral_params.push(dih);
+                params.insert_dihedral(dih);
             }
             idx += 1;
             continue;
         }
 
-        // Skip content in unknown sections (e.g., CMAP data).
-        if current_section == Section::Unknown || current_section == Section::Title {
+        if current_section == Section::Title {
             idx += 1;
             continue;
         }
@@ -109,7 +113,8 @@ pub fn parse_frcmod(content: &str) -> Result<ForceFieldParams, String> {
             }
             Section::Improper => parse_improper_line(line, &mut params)?,
             Section::Nonbon => parse_nonbon_line(line, &mut params)?,
-            Section::Title | Section::Unknown => unreachable!(),
+            Section::Cmap => cmap.line(line, &mut params)?,
+            Section::Title => unreachable!(),
         }
 
         idx += 1;
@@ -117,10 +122,125 @@ pub fn parse_frcmod(content: &str) -> Result<ForceFieldParams, String> {
 
     // Flush trailing multi-term dihedral if the file ends without a blank line.
     if let Some(dih) = pending_dihedral.take() {
-        params.dihedral_params.push(dih);
+        params.insert_dihedral(dih);
     }
+    cmap.finish(&mut params)?;
 
     Ok(params)
+}
+
+/// Which `%FLAG` field of a CMAP block the following data lines belong to.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum CmapField {
+    #[default]
+    None,
+    Title,
+    ResList,
+    Parameter,
+}
+
+/// Accumulates one CMAP block at a time:
+///
+/// ```text
+/// %FLAG CMAP_COUNT   1
+/// %FLAG CMAP_TITLE
+/// Gly CMAP
+/// %FLAG CMAP_RESLIST  1
+/// GLY
+/// %FLAG CMAP_RESOLUTION 24
+/// %FLAG CMAP_PARAMETER
+///   0.82366   1.09817 ...   (resolution² values)
+/// ```
+#[derive(Debug, Default)]
+struct CmapReader {
+    open: bool,
+    field: CmapField,
+    title: Option<String>,
+    residues: Vec<String>,
+    resolution: usize,
+    values: Vec<f64>,
+}
+
+impl CmapReader {
+    fn line(&mut self, line: &str, params: &mut ParameterSet) -> Result<(), String> {
+        let trimmed = line.trim();
+        if trimmed.starts_with("%COMMENT") {
+            return Ok(());
+        }
+        if let Some(flag) = trimmed.strip_prefix("%FLAG") {
+            let mut words = flag.split_whitespace();
+            let name = words.next().unwrap_or("");
+            let arg = |w: Option<&str>| -> Result<usize, String> {
+                w.and_then(|v| v.parse().ok())
+                    .ok_or_else(|| format!("CMAP: expected a count after {name}: '{line}'"))
+            };
+            self.field = CmapField::None;
+            match name {
+                "CMAP_COUNT" => {
+                    self.finish(params)?;
+                    self.open = true;
+                }
+                "CMAP_TITLE" => self.field = CmapField::Title,
+                "CMAP_RESLIST" => self.field = CmapField::ResList,
+                "CMAP_RESOLUTION" => self.resolution = arg(words.next())?,
+                "CMAP_PARAMETER" => self.field = CmapField::Parameter,
+                _ => return Err(format!("CMAP: unsupported flag '{trimmed}'")),
+            }
+            return Ok(());
+        }
+        if !self.open {
+            return Err(format!("CMAP: data before %FLAG CMAP_COUNT: '{line}'"));
+        }
+        match self.field {
+            CmapField::Title => {
+                self.title = Some(trimmed.to_string());
+                self.field = CmapField::None;
+            }
+            CmapField::ResList => self
+                .residues
+                .extend(trimmed.split_whitespace().map(str::to_string)),
+            CmapField::Parameter => {
+                for w in trimmed.split_whitespace() {
+                    let v = w
+                        .parse()
+                        .map_err(|_| format!("CMAP: bad grid value '{w}' in '{line}'"))?;
+                    self.values.push(v);
+                }
+            }
+            CmapField::None => return Err(format!("CMAP: unexpected line '{line}'")),
+        }
+        Ok(())
+    }
+
+    /// Validate and store the block being read, if any.
+    fn finish(&mut self, params: &mut ParameterSet) -> Result<(), String> {
+        if !std::mem::take(&mut self.open) {
+            return Ok(());
+        }
+        let block = std::mem::take(self);
+        let title = block.title.ok_or("CMAP: block without CMAP_TITLE")?;
+        // The RESLIST count is advisory: frcmod.ff19SB declares 11 residues
+        // for "Leu CMAP" but lists 12 (CNX), and tleap applies all of them.
+        if block.residues.is_empty() {
+            return Err(format!("CMAP '{title}': empty RESLIST"));
+        }
+        if block.resolution == 0 || block.values.len() != block.resolution * block.resolution {
+            return Err(format!(
+                "CMAP '{title}': expected {}² grid values, found {}",
+                block.resolution,
+                block.values.len()
+            ));
+        }
+        params.push_cmap(
+            CmapGrid {
+                title,
+                resolution: block.resolution,
+                values: block.values,
+            },
+            &block.residues,
+        );
+        Ok(())
+    }
 }
 
 /// Parse a MASS section line.
@@ -130,7 +250,7 @@ pub fn parse_frcmod(content: &str) -> Result<ForceFieldParams, String> {
 /// Polarizability is optional; if absent it defaults to 0.0. Anything after
 /// the numeric fields (or a `!` comment marker) is treated as a comment and
 /// used to populate the hybridization field heuristically.
-fn parse_mass_line(line: &str, params: &mut ForceFieldParams) -> Result<(), String> {
+fn parse_mass_line(line: &str, params: &mut ParameterSet) -> Result<(), String> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() < 2 {
         return Err(format!("MASS line too short: '{line}'"));
@@ -173,16 +293,13 @@ fn parse_mass_line(line: &str, params: &mut ForceFieldParams) -> Result<(), Stri
         .unwrap_or("")
         .to_string();
 
-    params.atom_types.insert(
-        name.clone(),
-        AtomType {
-            name,
-            element,
-            mass,
-            polarizability,
-            hybridization,
-        },
-    );
+    params.insert_atom_type(AtomType {
+        name,
+        element,
+        mass,
+        polarizability,
+        hybridization,
+    });
 
     Ok(())
 }
@@ -191,33 +308,24 @@ fn parse_mass_line(line: &str, params: &mut ForceFieldParams) -> Result<(), Stri
 ///
 /// Format: `type1-type2  force_constant  eq_length`
 ///
-/// Atom types are exactly 2 characters each, separated by a dash. The type
-/// field occupies columns 0..5 in the canonical format, but we parse robustly
-/// by splitting on `-`.
-fn parse_bond_line(line: &str, params: &mut ForceFieldParams) -> Result<(), String> {
-    // The type pair is at the start, separated by '-'.
-    let dash_pos = line
-        .find('-')
-        .ok_or_else(|| format!("No dash in BOND line: '{line}'"))?;
-
-    let type1 = line[..dash_pos].trim().to_string();
-
-    // Everything after the dash: the second type followed by numeric fields.
-    let rest = &line[dash_pos + 1..];
+/// Atom types are fixed-width 2-character columns (`XX-YY`).
+fn parse_bond_line(line: &str, params: &mut ParameterSet) -> Result<(), String> {
+    let (type1, type2) =
+        parse_two_types(line).ok_or_else(|| format!("Bad BOND type field: '{line}'"))?;
+    let rest = line.get(TWO_TYPES_WIDTH..).unwrap_or("");
     let tokens: Vec<&str> = rest.split_whitespace().collect();
-    if tokens.len() < 3 {
+    if tokens.len() < 2 {
         return Err(format!("BOND line too short after types: '{line}'"));
     }
 
-    let type2 = tokens[0].to_string();
-    let force_constant: f64 = tokens[1]
+    let force_constant: f64 = tokens[0]
         .parse()
         .map_err(|e| format!("Bad force constant on BOND line '{line}': {e}"))?;
-    let eq_length: f64 = tokens[2]
+    let eq_length: f64 = tokens[1]
         .parse()
         .map_err(|e| format!("Bad eq_length on BOND line '{line}': {e}"))?;
 
-    params.bond_params.push(BondParam {
+    params.insert_bond(BondParam {
         type1,
         type2,
         force_constant,
@@ -230,9 +338,10 @@ fn parse_bond_line(line: &str, params: &mut ForceFieldParams) -> Result<(), Stri
 /// Parse an ANGL (ANGLE) section line.
 ///
 /// Format: `type1-type2-type3  force_constant  eq_angle`
-fn parse_angle_line(line: &str, params: &mut ForceFieldParams) -> Result<(), String> {
-    let types_and_rest = split_angle_types(line)?;
-    let (type1, type2, type3, numeric_part) = types_and_rest;
+fn parse_angle_line(line: &str, params: &mut ParameterSet) -> Result<(), String> {
+    let (type1, type2, type3) =
+        parse_three_types(line).ok_or_else(|| format!("Bad ANGL type field: '{line}'"))?;
+    let numeric_part = line.get(THREE_TYPES_WIDTH..).unwrap_or("");
 
     let tokens: Vec<&str> = numeric_part.split_whitespace().collect();
     if tokens.len() < 2 {
@@ -246,7 +355,7 @@ fn parse_angle_line(line: &str, params: &mut ForceFieldParams) -> Result<(), Str
         .parse()
         .map_err(|e| format!("Bad eq_angle on ANGL line '{line}': {e}"))?;
 
-    params.angle_params.push(AngleParam {
+    params.insert_angle(AngleParam {
         type1,
         type2,
         type3,
@@ -255,87 +364,6 @@ fn parse_angle_line(line: &str, params: &mut ForceFieldParams) -> Result<(), Str
     });
 
     Ok(())
-}
-
-/// Split a three-type field (e.g., `N -C -2C`) into its component types and
-/// the remaining numeric portion of the line.
-///
-/// The type field consists of three atom type names separated by dashes, where
-/// each name may contain spaces around it (AMBER fixed-width formatting).
-fn split_angle_types(line: &str) -> Result<(String, String, String, &str), String> {
-    let parts: Vec<&str> = line.splitn(4, '-').collect();
-    if parts.len() < 3 {
-        return Err(format!("Cannot parse 3-type field from: '{line}'"));
-    }
-
-    let type1 = parts[0].trim().to_string();
-
-    // The third part contains type3 followed by the numeric fields.
-    let type2 = parts[1].trim().to_string();
-
-    // parts[2] may be "type3  70.0  116.60" or parts may extend to parts[3]
-    // if the third type itself contains no further dashes. In AMBER frcmod,
-    // dashes only separate types, so we rejoin parts[2..] and split on
-    // the first whitespace gap after the type name.
-    let remainder = if parts.len() > 3 {
-        // There was an extra dash -- rejoin (this shouldn't happen for angles
-        // but be safe).
-        let rejoined = parts[2..].join("-");
-        let type3_end = rejoined
-            .find(|c: char| c.is_whitespace())
-            .ok_or_else(|| format!("Cannot find numeric fields on ANGL line: '{line}'"))?;
-        let type3 = rejoined[..type3_end].trim().to_string();
-        let numeric = &line[line.len() - (rejoined.len() - type3_end)..];
-        return Ok((type1, type2, type3, numeric));
-    } else {
-        parts[2]
-    };
-
-    let type3_end = remainder
-        .find(|c: char| c.is_ascii_digit() || c == '.')
-        .ok_or_else(|| format!("Cannot find numeric fields on ANGL line: '{line}'"))?;
-
-    // The type3 name is everything before the first digit, trimmed.
-    let type3 = remainder[..type3_end].trim().to_string();
-    // The numeric portion starts at that digit.
-    let numeric_start = line.len() - remainder.len() + type3_end;
-    let numeric = &line[numeric_start..];
-
-    Ok((type1, type2, type3, numeric))
-}
-
-/// Split a four-type dihedral/improper field (e.g., `X -HW-OW-X `) into
-/// component types and return the remaining numeric portion.
-fn split_four_types(line: &str) -> Result<(String, String, String, String, &str), String> {
-    let parts: Vec<&str> = line.splitn(5, '-').collect();
-    if parts.len() < 4 {
-        return Err(format!("Cannot parse 4-type field from: '{line}'"));
-    }
-
-    let type1 = parts[0].trim().to_string();
-    let type2 = parts[1].trim().to_string();
-    let type3 = parts[2].trim().to_string();
-
-    // parts[3] contains type4 followed by numeric fields (or parts[4] if there
-    // was a 5th dash, which shouldn't happen).
-    let remainder = if parts.len() > 4 {
-        let rejoined = parts[3..].join("-");
-        let _ = rejoined; // fall through -- shouldn't happen for 4-type fields
-        parts[3]
-    } else {
-        parts[3]
-    };
-
-    // Find the type4 name and where the numeric fields begin.
-    let trimmed = remainder.trim_start();
-    let first_space = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-    let type4 = trimmed[..first_space].to_string();
-
-    let numeric_start_in_remainder = remainder.len() - trimmed.len() + first_space;
-    let numeric_start = line.len() - remainder.len() + numeric_start_in_remainder;
-    let numeric = &line[numeric_start..];
-
-    Ok((type1, type2, type3, type4, numeric))
 }
 
 /// Parse a DIHE (DIHEDRAL) section line.
@@ -347,9 +375,11 @@ fn split_four_types(line: &str) -> Result<(String, String, String, String, &str)
 fn parse_dihedral_line(
     line: &str,
     pending: &mut Option<DihedralParam>,
-    params: &mut ForceFieldParams,
+    params: &mut ParameterSet,
 ) -> Result<(), String> {
-    let (type1, type2, type3, type4, numeric) = split_four_types(line)?;
+    let (type1, type2, type3, type4) =
+        parse_four_types(line).ok_or_else(|| format!("Bad 4-type field: '{line}'"))?;
+    let numeric = line.get(FOUR_TYPES_WIDTH..).unwrap_or("");
 
     let tokens: Vec<&str> = numeric.split_whitespace().collect();
     if tokens.len() < 4 {
@@ -373,10 +403,14 @@ fn parse_dihedral_line(
     let periodicity = pn_raw.abs();
     let more_terms = pn_raw < 0.0;
 
+    let (scee, scnb) = parse_scaling_factors(&tokens[4..], params.scee, params.scnb);
+
     let term = DihedralTerm {
         force_constant: pk,
         periodicity,
         phase,
+        scee,
+        scnb,
     };
 
     // Determine if this line continues a pending multi-term dihedral.
@@ -391,12 +425,12 @@ fn parse_dihedral_line(
 
         if !more_terms {
             // This is the last term -- flush.
-            params.dihedral_params.push(pending.take().unwrap());
+            params.insert_dihedral(pending.take().unwrap());
         }
     } else {
         // Flush any previously pending dihedral for a different type combo.
         if let Some(prev) = pending.take() {
-            params.dihedral_params.push(prev);
+            params.insert_dihedral(prev);
         }
 
         let dih = DihedralParam {
@@ -411,7 +445,7 @@ fn parse_dihedral_line(
         if more_terms {
             *pending = Some(dih);
         } else {
-            params.dihedral_params.push(dih);
+            params.insert_dihedral(dih);
         }
     }
 
@@ -424,8 +458,10 @@ fn parse_dihedral_line(
 ///
 /// Unlike proper dihedrals, impropers have no IDIVF field and are always
 /// single-term in frcmod files.
-fn parse_improper_line(line: &str, params: &mut ForceFieldParams) -> Result<(), String> {
-    let (type1, type2, type3, type4, numeric) = split_four_types(line)?;
+fn parse_improper_line(line: &str, params: &mut ParameterSet) -> Result<(), String> {
+    let (type1, type2, type3, type4) =
+        parse_four_types(line).ok_or_else(|| format!("Bad 4-type field: '{line}'"))?;
+    let numeric = line.get(FOUR_TYPES_WIDTH..).unwrap_or("");
 
     let tokens: Vec<&str> = numeric.split_whitespace().collect();
     if tokens.len() < 3 {
@@ -443,7 +479,9 @@ fn parse_improper_line(line: &str, params: &mut ForceFieldParams) -> Result<(), 
         .parse()
         .map_err(|e| format!("Bad PN on IMPR line '{line}': {e}"))?;
 
-    params.improper_params.push(ImproperParam {
+    let (scee, scnb) = parse_scaling_factors(&tokens[3..], params.scee, params.scnb);
+
+    params.insert_improper(ImproperParam {
         type1,
         type2,
         type3,
@@ -451,6 +489,8 @@ fn parse_improper_line(line: &str, params: &mut ForceFieldParams) -> Result<(), 
         force_constant,
         phase,
         periodicity,
+        scee,
+        scnb,
     });
 
     Ok(())
@@ -463,7 +503,7 @@ fn parse_improper_line(line: &str, params: &mut ForceFieldParams) -> Result<(), 
 /// The atom type may include charge indicators (e.g., `Na+`, `Cl-`, `Fe3+`).
 /// Fields are separated by arbitrary whitespace. Anything after the two
 /// numeric columns is treated as an optional comment and discarded.
-fn parse_nonbon_line(line: &str, params: &mut ForceFieldParams) -> Result<(), String> {
+fn parse_nonbon_line(line: &str, params: &mut ParameterSet) -> Result<(), String> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() < 3 {
         return Err(format!("NONBON line too short: '{line}'"));
@@ -477,14 +517,76 @@ fn parse_nonbon_line(line: &str, params: &mut ForceFieldParams) -> Result<(), St
         .parse()
         .map_err(|e| format!("Bad epsilon on NONBON line '{line}': {e}"))?;
 
-    params.lj_params.insert(
-        atom_type.clone(),
-        LjParam {
-            atom_type,
-            radius,
-            well_depth,
-        },
-    );
+    params.insert_lj(LjParam {
+        atom_type,
+        radius,
+        well_depth,
+    });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forcefield::data;
+
+    #[test]
+    fn ff19sb_cmap_grids_are_parsed() {
+        let p = parse_frcmod(data::FRCMOD_FF19SB).unwrap();
+        let (gly, g) = p.cmap("GLY").unwrap();
+        assert_eq!(g.title, "Gly CMAP");
+        assert_eq!(g.resolution, 24);
+        assert_eq!(g.values.len(), 576);
+        assert_eq!(g.values[0], 0.82366);
+        let (leu, l) = p.cmap("PHE").unwrap();
+        assert_eq!(l.title, "Leu CMAP");
+        assert!(gly < leu);
+        assert_eq!(p.cmap("HIE").unwrap().0, leu);
+        assert!(p.cmap("ACE").is_none());
+    }
+
+    #[test]
+    fn cmap_value_count_is_checked() {
+        let bad = "t\nCMAP\n%FLAG CMAP_COUNT 1\n%FLAG CMAP_TITLE\nX\n%FLAG CMAP_RESLIST 1\nALA\n\
+                   %FLAG CMAP_RESOLUTION 2\n%FLAG CMAP_PARAMETER\n 1.0 2.0 3.0\n";
+        assert!(parse_frcmod(bad).unwrap_err().contains("grid values"));
+    }
+
+    #[test]
+    fn dihedral_and_improper_parse_per_term_scee_scnb_and_overlay_precedence() {
+        let base_text = "\
+base
+DIHE
+cD-cD-cD-cD    1    0.100    0.000   3.0    SCEE=1.2 SCNB=2.0
+cA-cA-cA-cA    1    0.200    0.000   2.0
+
+IMPR
+cD-cD-cD-cA         1.10   180.00   2.00    SCEE=1.0 SCNB=4.0
+cA-cA-cA-cD         1.10   180.00   2.00
+";
+        let overlay_text = "\
+override
+DIHE
+cD-cD-cD-cD    1    0.100    0.000  -5.0    SCEE=1.2 SCNB=6.0  comment
+cD-cD-cD-cD    1    0.300    0.000   3.0    SCNB=5.0
+";
+        let mut base = parse_frcmod(base_text).unwrap();
+        let overlay = parse_frcmod(overlay_text).unwrap();
+        base.overlay(&overlay);
+
+        let cd = base.dihedral("cD", "cD", "cD", "cD").unwrap();
+        assert_eq!(cd.terms.len(), 2);
+        assert_eq!((cd.terms[0].scee, cd.terms[0].scnb), (1.2, 6.0));
+        assert_eq!((cd.terms[1].scee, cd.terms[1].scnb), (1.2, 5.0));
+
+        let ca = base.dihedral("cA", "cA", "cA", "cA").unwrap();
+        assert_eq!((ca.terms[0].scee, ca.terms[0].scnb), (1.2, 2.0));
+
+        let imp_scaled = base.improper("cD", "cD", "cD", "cA").unwrap();
+        assert_eq!((imp_scaled.scee, imp_scaled.scnb), (1.0, 4.0));
+
+        let imp_default = base.improper("cA", "cA", "cA", "cD").unwrap();
+        assert_eq!((imp_default.scee, imp_default.scnb), (1.2, 2.0));
+    }
 }

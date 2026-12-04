@@ -1,23 +1,20 @@
 //! AMBER inpcrd/rst7 coordinate file parser.
 //!
 //! Parses AMBER coordinate/restart files to extract atomic positions.
-//! Coordinates are converted from Angstrom to nm.
+//! Positions and box lengths are returned in Å, as stored in the file (ADR-0002).
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-
-/// Angstrom to nm conversion factor
-pub const ANGSTROM_TO_NM: f64 = 0.1;
 
 /// Parsed AMBER coordinate data.
 #[derive(Debug, Clone)]
 pub struct AmberCoordinates {
     /// Number of atoms
     pub n_atoms: usize,
-    /// Atomic coordinates in nm, shape (n_atoms, 3)
+    /// Atomic coordinates in Å, shape (n_atoms, 3)
     pub positions: Vec<[f64; 3]>,
-    /// Box dimensions in nm (if present)
+    /// Box dimensions in Å (if present)
     pub box_dimensions: Option<[f64; 3]>,
     /// Box angles in degrees (if present)
     pub box_angles: Option<[f64; 3]>,
@@ -35,7 +32,7 @@ pub struct AmberCoordinates {
 /// * `path` - Path to the inpcrd file
 ///
 /// # Returns
-/// * `Ok(AmberCoordinates)` - Parsed coordinates in nm
+/// * `Ok(AmberCoordinates)` - Parsed coordinates in Å
 /// * `Err(String)` - Error message if parsing fails
 pub fn parse_inpcrd<P: AsRef<Path>>(path: P) -> Result<AmberCoordinates, String> {
     let file =
@@ -78,7 +75,7 @@ pub fn parse_inpcrd<P: AsRef<Path>>(path: P) -> Result<AmberCoordinates, String>
                 let val: f64 = val_str
                     .parse()
                     .map_err(|e| format!("Failed to parse coordinate '{}': {}", val_str, e))?;
-                values.push(val * ANGSTROM_TO_NM);
+                values.push(val);
             }
             pos += 12;
         }
@@ -92,7 +89,7 @@ pub fn parse_inpcrd<P: AsRef<Path>>(path: P) -> Result<AmberCoordinates, String>
                 let val: f64 = word
                     .parse()
                     .map_err(|e| format!("Failed to parse coordinate: {}", e))?;
-                values.push(val * ANGSTROM_TO_NM);
+                values.push(val);
             }
         }
 
@@ -113,19 +110,14 @@ pub fn parse_inpcrd<P: AsRef<Path>>(path: P) -> Result<AmberCoordinates, String>
             .collect();
 
         if box_vals.len() >= 3 {
-            let box_dimensions = Some([
-                box_vals[0] * ANGSTROM_TO_NM,
-                box_vals[1] * ANGSTROM_TO_NM,
-                box_vals[2] * ANGSTROM_TO_NM,
-            ]);
+            let box_dimensions = Some([box_vals[0], box_vals[1], box_vals[2]]);
             let box_angles = if box_vals.len() >= 6 {
                 Some([box_vals[3], box_vals[4], box_vals[5]])
             } else {
                 Some([90.0, 90.0, 90.0])
             };
 
-            let positions: Vec<[f64; 3]> =
-                values.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+            let positions: Vec<[f64; 3]> = values.as_chunks::<3>().0.to_vec();
 
             return Ok(AmberCoordinates {
                 n_atoms,
@@ -144,7 +136,7 @@ pub fn parse_inpcrd<P: AsRef<Path>>(path: P) -> Result<AmberCoordinates, String>
         ));
     }
 
-    let positions: Vec<[f64; 3]> = values.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let positions: Vec<[f64; 3]> = values.as_chunks::<3>().0.to_vec();
 
     Ok(AmberCoordinates {
         n_atoms,

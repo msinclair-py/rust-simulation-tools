@@ -194,7 +194,7 @@ fn format_atom_record(
     // 77-78: element (right-justified, 2 chars)
     // 79-80: charge (2 spaces)
     format!(
-        "{:<6}{:>5} {}{} {:>3} {}{:>4}{}   {:>8.3}{:>8.3}{:>8.3}{:>6.2}{:>6.2}          {:>2}  \n",
+        "{:<6}{:>5} {}{}{:>3} {}{:>4}{}   {:>8.3}{:>8.3}{:>8.3}{:>6.2}{:>6.2}          {:>2}  \n",
         record_name,
         serial_w,
         atom_field,

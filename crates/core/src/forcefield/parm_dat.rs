@@ -18,14 +18,17 @@
 //! 10. **MOD4/NONBON** -- Lennard-Jones parameters (until `END`)
 
 use super::parameters::{
-    AngleParam, AtomType, BondParam, DihedralParam, DihedralTerm, ForceFieldParams, ImproperParam,
-    LjParam, NbEquiv,
+    AngleParam, AtomType, BondParam, DihedralParam, DihedralTerm, ImproperParam, LjParam, NbEquiv,
+    ParameterSet,
 };
 
 use crate::forcefield::atom_types::element_from_type;
+use crate::forcefield::fields::{
+    parse_four_types, parse_scaling_factors, parse_three_types, parse_two_types,
+};
 
 /// Parse the complete contents of an AMBER parm `.dat` file into a
-/// [`ForceFieldParams`] structure.
+/// [`ParameterSet`] structure.
 ///
 /// The input should be the full text content of a file such as `parm19.dat`
 /// or `gaff2.dat`. All sections are parsed sequentially; blank lines act as
@@ -35,8 +38,8 @@ use crate::forcefield::atom_types::element_from_type;
 ///
 /// Returns `Err(String)` if a required section is missing, a line cannot be
 /// parsed, or the file structure does not match the expected format.
-pub fn parse_parm_dat(content: &str) -> Result<ForceFieldParams, String> {
-    let mut params = ForceFieldParams::new();
+pub fn parse_parm_dat(content: &str) -> Result<ParameterSet, String> {
+    let mut params = ParameterSet::new();
     let lines: Vec<&str> = content.lines().collect();
 
     if lines.is_empty() {
@@ -99,7 +102,7 @@ pub fn parse_parm_dat(content: &str) -> Result<ForceFieldParams, String> {
 fn parse_mass_section(
     lines: &[&str],
     start: usize,
-    params: &mut ForceFieldParams,
+    params: &mut ParameterSet,
 ) -> Result<usize, String> {
     let mut idx = start;
     while idx < lines.len() {
@@ -139,16 +142,13 @@ fn parse_mass_section(
 
         let element = element_from_type(atom_type).unwrap_or("").to_string();
 
-        params.atom_types.insert(
-            atom_type.to_string(),
-            AtomType {
-                name: atom_type.to_string(),
-                element,
-                mass,
-                polarizability,
-                hybridization: String::new(),
-            },
-        );
+        params.insert_atom_type(AtomType {
+            name: atom_type.to_string(),
+            element,
+            mass,
+            polarizability,
+            hybridization: String::new(),
+        });
 
         idx += 1;
     }
@@ -163,7 +163,7 @@ fn parse_mass_section(
 fn parse_bond_section(
     lines: &[&str],
     start: usize,
-    params: &mut ForceFieldParams,
+    params: &mut ParameterSet,
 ) -> Result<usize, String> {
     let mut idx = start;
     while idx < lines.len() {
@@ -192,7 +192,7 @@ fn parse_bond_section(
             .parse()
             .map_err(|e| format!("Bad bond eq_length on line {}: {}", idx + 1, e))?;
 
-        params.bond_params.push(BondParam {
+        params.insert_bond(BondParam {
             type1: t1,
             type2: t2,
             force_constant,
@@ -211,7 +211,7 @@ fn parse_bond_section(
 fn parse_angle_section(
     lines: &[&str],
     start: usize,
-    params: &mut ForceFieldParams,
+    params: &mut ParameterSet,
 ) -> Result<usize, String> {
     let mut idx = start;
     while idx < lines.len() {
@@ -240,7 +240,7 @@ fn parse_angle_section(
             .parse()
             .map_err(|e| format!("Bad angle eq_angle on line {}: {}", idx + 1, e))?;
 
-        params.angle_params.push(AngleParam {
+        params.insert_angle(AngleParam {
             type1: t1,
             type2: t2,
             type3: t3,
@@ -265,7 +265,7 @@ fn parse_angle_section(
 fn parse_dihedral_section(
     lines: &[&str],
     start: usize,
-    params: &mut ForceFieldParams,
+    params: &mut ParameterSet,
 ) -> Result<usize, String> {
     let mut idx = start;
     while idx < lines.len() {
@@ -301,10 +301,14 @@ fn parse_dihedral_section(
             .parse()
             .map_err(|e| format!("Bad dihedral PN on line {}: {}", idx + 1, e))?;
 
+        let (scee, scnb) = parse_scaling_factors(&tokens[4..], params.scee, params.scnb);
+
         let mut terms = vec![DihedralTerm {
             force_constant: pk,
             periodicity: pn.abs(),
             phase,
+            scee,
+            scnb,
         }];
 
         idx += 1;
@@ -337,10 +341,15 @@ fn parse_dihedral_section(
                     Err(_) => break,
                 };
 
+                let (c_scee, c_scnb) =
+                    parse_scaling_factors(&c_tokens[4..], params.scee, params.scnb);
+
                 terms.push(DihedralTerm {
                     force_constant: c_pk,
                     periodicity: c_pn.abs(),
                     phase: c_phase,
+                    scee: c_scee,
+                    scnb: c_scnb,
                 });
 
                 idx += 1;
@@ -352,7 +361,7 @@ fn parse_dihedral_section(
             }
         }
 
-        params.dihedral_params.push(DihedralParam {
+        params.insert_dihedral(DihedralParam {
             type1: t1,
             type2: t2,
             type3: t3,
@@ -374,7 +383,7 @@ fn parse_dihedral_section(
 fn parse_improper_section(
     lines: &[&str],
     start: usize,
-    params: &mut ForceFieldParams,
+    params: &mut ParameterSet,
 ) -> Result<usize, String> {
     let mut idx = start;
     while idx < lines.len() {
@@ -407,7 +416,9 @@ fn parse_improper_section(
             .parse()
             .map_err(|e| format!("Bad improper PN on line {}: {}", idx + 1, e))?;
 
-        params.improper_params.push(ImproperParam {
+        let (scee, scnb) = parse_scaling_factors(&tokens[3..], params.scee, params.scnb);
+
+        params.insert_improper(ImproperParam {
             type1: t1,
             type2: t2,
             type3: t3,
@@ -415,6 +426,8 @@ fn parse_improper_section(
             force_constant,
             periodicity,
             phase,
+            scee,
+            scnb,
         });
 
         idx += 1;
@@ -468,7 +481,7 @@ fn skip_hbond_section(lines: &[&str], start: usize) -> usize {
 /// Each line contains a list of atom types that share the same vdW
 /// parameters. The section ends at a blank line or when the `MOD4` header
 /// is reached.
-fn parse_nb_equiv_section(lines: &[&str], start: usize, params: &mut ForceFieldParams) -> usize {
+fn parse_nb_equiv_section(lines: &[&str], start: usize, params: &mut ParameterSet) -> usize {
     let mut idx = start;
     while idx < lines.len() {
         let line = lines[idx];
@@ -484,7 +497,7 @@ fn parse_nb_equiv_section(lines: &[&str], start: usize, params: &mut ForceFieldP
         // This should be a line of space-separated atom type names.
         let types: Vec<String> = trimmed.split_whitespace().map(String::from).collect();
         if types.len() > 1 {
-            params.nb_equivalences.push(NbEquiv { types });
+            params.push_nb_equivalence(NbEquiv { types });
         }
         idx += 1;
     }
@@ -501,7 +514,7 @@ fn parse_nb_equiv_section(lines: &[&str], start: usize, params: &mut ForceFieldP
 fn parse_lj_section(
     lines: &[&str],
     start: usize,
-    params: &mut ForceFieldParams,
+    params: &mut ParameterSet,
 ) -> Result<usize, String> {
     let mut idx = start;
 
@@ -518,13 +531,8 @@ fn parse_lj_section(
         let line = lines[idx];
         let trimmed = line.trim();
 
-        if trimmed == "END" {
+        if trimmed == "END" || trimmed.is_empty() {
             return Ok(idx + 1);
-        }
-
-        if trimmed.is_empty() {
-            idx += 1;
-            continue;
         }
 
         // Strip inline comments starting with `!`.
@@ -548,14 +556,11 @@ fn parse_lj_section(
             .parse()
             .map_err(|e| format!("Bad LJ well_depth on line {}: {}", idx + 1, e))?;
 
-        params.lj_params.insert(
-            atom_type.to_string(),
-            LjParam {
-                atom_type: atom_type.to_string(),
-                radius,
-                well_depth,
-            },
-        );
+        params.insert_lj(LjParam {
+            atom_type: atom_type.to_string(),
+            radius,
+            well_depth,
+        });
 
         idx += 1;
     }
@@ -568,55 +573,6 @@ fn parse_lj_section(
 // ---------------------------------------------------------------------------
 // Atom type field parsers
 // ---------------------------------------------------------------------------
-
-/// Parse two atom types separated by `-` from the first 5 characters.
-///
-/// The format is `XX-YY` where each type is 2 characters wide and the
-/// separator `-` sits at position 2.
-fn parse_two_types(line: &str) -> Option<(String, String)> {
-    if line.len() < 5 {
-        return None;
-    }
-    let t1 = line.get(..2)?.trim().to_string();
-    let t2 = line.get(3..5)?.trim().to_string();
-    if t1.is_empty() || t2.is_empty() {
-        return None;
-    }
-    Some((t1, t2))
-}
-
-/// Parse three atom types separated by `-` from the first 8 characters.
-///
-/// Format: `XX-YY-ZZ`
-fn parse_three_types(line: &str) -> Option<(String, String, String)> {
-    if line.len() < 8 {
-        return None;
-    }
-    let t1 = line.get(..2)?.trim().to_string();
-    let t2 = line.get(3..5)?.trim().to_string();
-    let t3 = line.get(6..8)?.trim().to_string();
-    if t1.is_empty() || t2.is_empty() || t3.is_empty() {
-        return None;
-    }
-    Some((t1, t2, t3))
-}
-
-/// Parse four atom types separated by `-` from the first 11 characters.
-///
-/// Format: `XX-YY-ZZ-WW`
-fn parse_four_types(line: &str) -> Option<(String, String, String, String)> {
-    if line.len() < 11 {
-        return None;
-    }
-    let t1 = line.get(..2)?.trim().to_string();
-    let t2 = line.get(3..5)?.trim().to_string();
-    let t3 = line.get(6..8)?.trim().to_string();
-    let t4 = line.get(9..11)?.trim().to_string();
-    if t1.is_empty() || t2.is_empty() || t3.is_empty() || t4.is_empty() {
-        return None;
-    }
-    Some((t1, t2, t3, t4))
-}
 
 // ---------------------------------------------------------------------------
 // Utility helpers
@@ -669,4 +625,66 @@ fn looks_like_equiv_line(line: &str) -> bool {
             && t.chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '*' || c == '+')
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forcefield::data;
+
+    #[test]
+    fn dihedral_and_improper_parse_per_term_scee_scnb_or_default() {
+        let content = "\
+test parm
+cD 12.01
+cA 12.01
+
+cD cA
+cD-cD  300.0  1.52
+
+cD-cD-cD   60.0  109.5
+
+cD-cD-cD-cD    1    0.100    0.000  -5.0    SCEE=1.2 SCNB=6.0  comment
+cD-cD-cD-cD    1    0.300    0.000   3.0    SCEE=1.5 SCNB=6.0  comment
+cA-cA-cA-cA    1    0.200    0.000   2.0    no scaling tags here
+
+cD-cD-cD-cA         1.10   180.00   2.00    SCEE=1.0 SCNB=3.0
+cA-cA-cA-cD         1.10   180.00   2.00
+
+MOD4      RE
+  cD  1.9080  0.1094
+  cA  1.9080  0.1094
+END
+";
+        let ps = parse_parm_dat(content).unwrap();
+
+        let scaled = ps.dihedral("cD", "cD", "cD", "cD").unwrap();
+        assert_eq!(scaled.terms.len(), 2);
+        assert_eq!((scaled.terms[0].scee, scaled.terms[0].scnb), (1.2, 6.0));
+        assert_eq!((scaled.terms[1].scee, scaled.terms[1].scnb), (1.5, 6.0));
+
+        let unscaled = ps.dihedral("cA", "cA", "cA", "cA").unwrap();
+        assert_eq!(unscaled.terms.len(), 1);
+        assert_eq!((unscaled.terms[0].scee, unscaled.terms[0].scnb), (1.2, 2.0));
+
+        let imp_scaled = ps.improper("cD", "cD", "cD", "cA").unwrap();
+        assert_eq!((imp_scaled.scee, imp_scaled.scnb), (1.0, 3.0));
+
+        let imp_default = ps.improper("cA", "cA", "cA", "cD").unwrap();
+        assert_eq!((imp_default.scee, imp_default.scnb), (1.2, 2.0));
+    }
+
+    #[test]
+    fn lipid21_dat_carries_custom_scnb_on_cd_torsion() {
+        let ps = parse_parm_dat(data::LIPID21_DAT).unwrap();
+        let cd = ps.dihedral("cD", "cD", "cD", "cD").unwrap();
+        assert_eq!(cd.terms.len(), 5);
+        for term in &cd.terms {
+            assert_eq!((term.scee, term.scnb), (1.2, 6.0));
+        }
+        let ca = ps.dihedral("cA", "cA", "cA", "cA").unwrap();
+        for term in &ca.terms {
+            assert_eq!((term.scee, term.scnb), (1.2, 2.0));
+        }
+    }
 }

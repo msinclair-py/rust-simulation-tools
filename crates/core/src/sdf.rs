@@ -477,40 +477,11 @@ pub fn parse_mol_file(path: &Path) -> Result<SdfMolecule, String> {
 // ============================================================================
 
 impl SdfMolecule {
-    /// Get the atomic number for an element symbol.
-    pub fn atomic_number(element: &str) -> u8 {
-        match element.to_uppercase().trim() {
-            "H" => 1,
-            "HE" => 2,
-            "LI" => 3,
-            "BE" => 4,
-            "B" => 5,
-            "C" => 6,
-            "N" => 7,
-            "O" => 8,
-            "F" => 9,
-            "NE" => 10,
-            "NA" => 11,
-            "MG" => 12,
-            "AL" => 13,
-            "SI" => 14,
-            "P" => 15,
-            "S" => 16,
-            "CL" => 17,
-            "AR" => 18,
-            "K" => 19,
-            "CA" => 20,
-            "BR" => 35,
-            "I" => 53,
-            _ => 0,
-        }
-    }
-
     /// Get atomic numbers for all atoms.
     pub fn atomic_numbers(&self) -> Vec<u8> {
         self.atoms
             .iter()
-            .map(|a| Self::atomic_number(&a.element))
+            .map(|a| crate::element::atomic_number(&a.element))
             .collect()
     }
 

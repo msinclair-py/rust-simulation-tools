@@ -7,7 +7,7 @@ use std::path::Path;
 
 use super::data;
 use super::frcmod::parse_frcmod;
-use super::parameters::ForceFieldParams;
+use super::parameters::ParameterSet;
 use super::parm_dat::parse_parm_dat;
 use super::residue_lib::{parse_lib, ResidueLibrary};
 
@@ -18,7 +18,7 @@ pub type PdbResMap = Vec<(u8, String, String)>;
 /// A fully loaded force field with parameters and residue templates.
 #[derive(Debug, Clone)]
 pub struct LoadedForceField {
-    pub params: ForceFieldParams,
+    pub params: ParameterSet,
     pub residue_lib: ResidueLibrary,
     pub pdb_res_map: PdbResMap,
 }
@@ -26,7 +26,7 @@ pub struct LoadedForceField {
 impl LoadedForceField {
     pub fn new() -> Self {
         Self {
-            params: ForceFieldParams::new(),
+            params: ParameterSet::new(),
             residue_lib: ResidueLibrary::new(),
             pdb_res_map: Vec::new(),
         }
@@ -36,11 +36,11 @@ impl LoadedForceField {
     pub fn load_protein_ff19sb(&mut self) -> Result<(), String> {
         // Parse base parameters
         let base = parse_parm_dat(data::PARM19_DAT)?;
-        self.params.merge(&base);
+        self.params.overlay(&base);
 
         // Parse ff19SB modifications
         let frcmod = parse_frcmod(data::FRCMOD_FF19SB)?;
-        self.params.merge(&frcmod);
+        self.params.overlay(&frcmod);
 
         // Parse amino acid libraries
         let amino = parse_lib(data::AMINO19_LIB)?;
@@ -113,7 +113,7 @@ impl LoadedForceField {
     /// Load the Lipid21 force field (lipid21.dat + lipid21.lib).
     pub fn load_lipid21(&mut self) -> Result<(), String> {
         let lipid_params = parse_parm_dat(data::LIPID21_DAT)?;
-        self.params.merge(&lipid_params);
+        self.params.overlay(&lipid_params);
 
         let lipid_lib = parse_lib(data::LIPID21_LIB)?;
         self.residue_lib.merge(&lipid_lib);
@@ -125,7 +125,7 @@ impl LoadedForceField {
     /// Note: GAFF2 has no residue library - molecules are loaded via mol2 files.
     pub fn load_gaff2(&mut self) -> Result<(), String> {
         let gaff2 = parse_parm_dat(data::GAFF2_DAT)?;
-        self.params.merge(&gaff2);
+        self.params.overlay(&gaff2);
         Ok(())
     }
 
@@ -133,15 +133,27 @@ impl LoadedForceField {
     pub fn load_water_opc(&mut self) -> Result<(), String> {
         // OPC water parameters
         let opc = parse_frcmod(data::FRCMOD_OPC)?;
-        self.params.merge(&opc);
+        self.params.overlay(&opc);
 
         // Li/Merz ion parameters for OPC
         let ions = parse_frcmod(data::FRCMOD_IONS_OPC)?;
-        self.params.merge(&ions);
+        self.params.overlay(&ions);
 
         // Solvent box templates
         let solvents = parse_lib(data::SOLVENTS_LIB)?;
         self.residue_lib.merge(&solvents);
+        // As leaprc.water.opc does (`WAT = OPC`, `HOH = OPC`), so water read
+        // from a PDB gets the OPC template, including its virtual site.
+        let opc = self
+            .residue_lib
+            .get("OPC")
+            .cloned()
+            .ok_or("solvents.lib has no OPC template")?;
+        for alias in ["WAT", "HOH"] {
+            self.residue_lib
+                .templates
+                .insert(alias.to_string(), opc.clone());
+        }
 
         // Ion residue templates
         let atomic_ions = parse_lib(data::ATOMIC_IONS_LIB)?;
@@ -164,7 +176,7 @@ impl LoadedForceField {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
         let params = parse_frcmod(&content)?;
-        self.params.merge(&params);
+        self.params.overlay(&params);
         Ok(())
     }
 
@@ -173,7 +185,7 @@ impl LoadedForceField {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
         let params = parse_parm_dat(&content)?;
-        self.params.merge(&params);
+        self.params.overlay(&params);
         Ok(())
     }
 

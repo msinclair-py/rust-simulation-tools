@@ -1,14 +1,11 @@
 //! DCD trajectory file reader.
 //!
 //! Reads CHARMM/NAMD/X-PLOR DCD binary trajectory format.
-//! Coordinates are converted from Angstrom to nm.
+//! Positions and box lengths are returned in Å, as stored in the file (ADR-0002).
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-
-/// Angstrom to nm conversion factor
-pub const ANGSTROM_TO_NM: f64 = 0.1;
 
 // ============================================================================
 // Data Structures
@@ -42,6 +39,69 @@ pub struct DcdHeader {
     pub first_frame_offset: u64,
     /// Size in bytes of each frame (for seeking)
     pub frame_size: usize,
+}
+
+/// Which frames to read: `start..end` (end exclusive, clamped to the
+/// trajectory length; `None` means to the end), every `stride`-th frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRange {
+    pub start: usize,
+    pub end: Option<usize>,
+    pub stride: usize,
+}
+
+impl Default for FrameRange {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            end: None,
+            stride: 1,
+        }
+    }
+}
+
+/// One frame read from a DCD file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DcdFrame {
+    /// Index of this frame in the file.
+    pub index: usize,
+    /// Positions in Å.
+    pub positions: Vec<[f64; 3]>,
+    /// Unit cell `[a, b, c, alpha, beta, gamma]` (Å, degrees), if stored.
+    pub unit_cell: Option<[f64; 6]>,
+}
+
+impl DcdFrame {
+    /// Box edge lengths `[a, b, c]` in Å, if the frame has a unit cell.
+    pub fn box_lengths(&self) -> Option<[f64; 3]> {
+        self.unit_cell.map(|c| [c[0], c[1], c[2]])
+    }
+}
+
+/// Iterator over a [`FrameRange`] of a [`DcdReader`]; see [`DcdReader::frames`].
+pub struct Frames<'a> {
+    reader: &'a mut DcdReader,
+    indices: std::iter::StepBy<std::ops::Range<usize>>,
+}
+
+impl Iterator for Frames<'_> {
+    type Item = Result<DcdFrame, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let index = self.indices.next()?;
+        let frame = self.reader.seek_frame(index).and_then(|()| {
+            let (positions, unit_cell) = self
+                .reader
+                .read_frame()?
+                .ok_or_else(|| format!("Frame {} not found", index))?;
+            Ok(DcdFrame {
+                index,
+                positions,
+                unit_cell,
+            })
+        });
+        Some(frame.map_err(|e| format!("Failed to read frame {}: {}", index, e)))
+    }
 }
 
 /// DCD trajectory reader with streaming capability.
@@ -81,7 +141,8 @@ impl DcdReader {
         self.header.n_atoms
     }
 
-    /// Read the next frame, returning positions in nm.
+    /// Read the next frame: positions in Å and, if present, the unit cell as
+    /// `[a, b, c, alpha, beta, gamma]` (lengths in Å, angles in degrees).
     /// Returns None if at end of trajectory.
     pub fn read_frame(&mut self) -> Result<Option<(Vec<[f64; 3]>, Option<[f64; 6]>)>, String> {
         if self.current_frame >= self.header.n_frames {
@@ -110,6 +171,29 @@ impl DcdReader {
             .map_err(|e| format!("Seek failed: {}", e))?;
         self.current_frame = frame;
         Ok(())
+    }
+
+    /// Iterate over the frames selected by `range`.
+    ///
+    /// Errors if `stride` is zero or the clamped range is empty.
+    pub fn frames(&mut self, range: FrameRange) -> Result<Frames<'_>, String> {
+        if range.stride == 0 {
+            return Err("stride must be at least 1".to_string());
+        }
+        let end = range
+            .end
+            .unwrap_or(self.header.n_frames)
+            .min(self.header.n_frames);
+        if range.start >= end {
+            return Err(format!(
+                "start_frame ({}) must be less than end_frame ({})",
+                range.start, end
+            ));
+        }
+        Ok(Frames {
+            reader: self,
+            indices: (range.start..end).step_by(range.stride),
+        })
     }
 
     /// Read all frames into memory.
@@ -391,15 +475,7 @@ fn read_frame_internal<R: Read>(
         let c = read_f64(reader)?;
         let _block_end = read_block_size(reader, is_big_endian)?;
 
-        // Convert box lengths to nm, keep angles in degrees
-        Some([
-            a * ANGSTROM_TO_NM,
-            b * ANGSTROM_TO_NM,
-            c * ANGSTROM_TO_NM,
-            alpha,
-            beta,
-            gamma,
-        ])
+        Some([a, b, c, alpha, beta, gamma])
     } else {
         None
     };
@@ -425,15 +501,8 @@ fn read_frame_internal<R: Read>(
         .collect::<Result<Vec<_>, _>>()?;
     let _z_end = read_block_size(reader, is_big_endian)?;
 
-    // Combine into positions array (converting to nm)
     let positions: Vec<[f64; 3]> = (0..n_atoms)
-        .map(|i| {
-            [
-                x_coords[i] as f64 * ANGSTROM_TO_NM,
-                y_coords[i] as f64 * ANGSTROM_TO_NM,
-                z_coords[i] as f64 * ANGSTROM_TO_NM,
-            ]
-        })
+        .map(|i| [x_coords[i] as f64, y_coords[i] as f64, z_coords[i] as f64])
         .collect();
 
     Ok((positions, box_info))

@@ -25,7 +25,8 @@
 use std::path::Path;
 
 use rst_core::amber::inpcrd_writer::{write_inpcrd, InpcrdData};
-use rst_core::amber::prmtop_writer::{write_prmtop, PrmtopData};
+use rst_core::amber::prmtop_writer::write_prmtop;
+use rst_core::element;
 use rst_core::forcefield::atom_types::element_from_type;
 use rst_core::forcefield::loader::LoadedForceField;
 use rst_core::forcefield::residue_lib::ResidueTemplate;
@@ -33,9 +34,10 @@ use rst_core::mmcif::{parse_mmcif_file, CifStructure};
 use rst_core::mol2::{parse_mol2_file, Mol2Molecule};
 use rst_core::pdb::{parse_pdb_file, PdbStructure};
 use rst_core::pdb_writer::{write_pdb, PdbCryst1, PdbWriteAtom, PdbWriteData};
+use rst_core::topology::Topology;
 
 use crate::ions::{add_ions, IonConfig, IonCount};
-use crate::parameterize::{generate_inpcrd_data, generate_prmtop_data};
+use crate::parameterize::{build_topology, generate_inpcrd_data};
 use crate::solvate::{solvate_box, SolvateConfig};
 use crate::system::{Atom, System};
 
@@ -133,40 +135,13 @@ impl SystemBuilder {
     /// * `path` - Path to the input file (.sdf, .mol, or .mol2).
     /// * `net_charge` - Net molecular charge.
     pub fn load_ligand(&self, path: &Path, net_charge: i32) -> Result<System, String> {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-
-        let ac_mol = match ext.as_str() {
-            "sdf" | "mol" => {
-                let mols = rst_core::sdf::parse_sdf_file(path)?;
-                if mols.is_empty() {
-                    return Err("No molecules found in SDF file".into());
-                }
-                rst_antechamber::molecule::AcMolecule::from_sdf(&mols[0])
-            }
-            "mol2" => {
-                let mol2_input = parse_mol2_file(path)?;
-                rst_antechamber::molecule::AcMolecule::from_mol2(&mol2_input)
-            }
-            _ => {
-                return Err(format!(
-                    "Unsupported ligand format '{}'. Use .sdf, .mol, or .mol2",
-                    ext
-                ));
-            }
-        };
-
         let config = rst_antechamber::AntechamberConfig {
             net_charge,
             charge_method: rst_antechamber::ChargeMethod::Am1Bcc,
         };
-
-        let result = rst_antechamber::run_antechamber(ac_mol, &config)?;
-        let mol2_out = rst_antechamber::to_mol2(&result);
-        mol2_to_system(&mol2_out)
+        let result =
+            rst_antechamber::parameterize_file(path, &config).map_err(|e| e.to_string())?;
+        mol2_to_system(&rst_antechamber::to_mol2(&result))
     }
 
     /// Load an mmCIF file and convert to a [`System`].
@@ -222,7 +197,8 @@ impl SystemBuilder {
     /// # Arguments
     /// * `system` - System to solvate (modified in place).
     /// * `buffer` - Buffer distance in Angstroms on each side of the solute.
-    /// * `closeness` - Minimum distance between solute and solvent atoms (Angstroms).
+    /// * `closeness` - Scale factor on the sum of solute and solvent van der
+    ///   Waals radii below which a water is rejected (tleap's default is 1.0).
     pub fn solvate_box(
         &self,
         system: &mut System,
@@ -237,7 +213,10 @@ impl SystemBuilder {
             .ok_or("No water box template found. Did you call load_water_opc()?")?;
 
         let config = SolvateConfig { buffer, closeness };
-        solvate_box(system, water_template, &config)
+        let params = &self.ff.params;
+        solvate_box(system, water_template, &config, &|t| {
+            params.lj(t).map(|lj| lj.radius)
+        })
     }
 
     /// Add ions to a solvated system by replacing water molecules.
@@ -358,13 +337,13 @@ impl SystemBuilder {
             .and_then(|n| n.to_str())
             .unwrap_or("system");
 
-        let prmtop_data = self.parameterize(system, title)?;
+        let topology = self.parameterize(system, title)?;
         let inpcrd_data = generate_inpcrd_data(system, title);
 
         let prmtop_path = base_path.with_extension("prmtop");
         let inpcrd_path = base_path.with_extension("inpcrd");
 
-        write_prmtop(&prmtop_data, &prmtop_path)?;
+        write_prmtop(&topology, &prmtop_path)?;
         write_inpcrd(&inpcrd_data, &inpcrd_path)?;
 
         log::info!(
@@ -383,8 +362,8 @@ impl SystemBuilder {
             .file_stem()
             .and_then(|n| n.to_str())
             .unwrap_or("system");
-        let prmtop_data = self.parameterize(system, title)?;
-        write_prmtop(&prmtop_data, path)
+        let topology = self.parameterize(system, title)?;
+        write_prmtop(&topology, path)
     }
 
     /// Write only the inpcrd file.
@@ -403,11 +382,10 @@ impl SystemBuilder {
         write_pdb(&pdb_data, path)
     }
 
-    /// Run the parameterization pipeline and return the raw prmtop data.
-    ///
-    /// This is useful when you want to inspect the topology before writing.
-    pub fn parameterize(&self, system: &System, title: &str) -> Result<PrmtopData, String> {
-        generate_prmtop_data(system, &self.ff.params, title)
+    /// Run the parameterization pipeline and return the system's Topology,
+    /// ready to minimize, analyse or write.
+    pub fn parameterize(&self, system: &System, title: &str) -> Result<Topology, String> {
+        build_topology(system, &self.ff.params, title)
     }
 
     /// Generate inpcrd data without writing to disk.
@@ -466,6 +444,12 @@ impl SystemBuilder {
                     );
                 }
             }
+        }
+
+        // A CRYST1 record makes the system periodic.
+        if let Some(cell) = &pdb.unit_cell {
+            system.box_dimensions = Some([cell.a, cell.b, cell.c]);
+            system.box_angles = Some([cell.alpha, cell.beta, cell.gamma]);
         }
 
         Ok(system)
@@ -537,11 +521,11 @@ impl SystemBuilder {
                 // Find matching template atom.
                 if let Some(tmpl_atom) = tmpl.atoms.iter().find(|ta| ta.name == atom_name) {
                     let element = element_from_type(&tmpl_atom.atom_type).unwrap_or("");
-                    let mass = mass_for_element(element);
+                    let mass = element::mass(element);
                     let atomic_number = if tmpl_atom.element_number > 0 {
                         tmpl_atom.element_number
                     } else {
-                        atomic_number_for_element(element)
+                        element::atomic_number(element) as i32
                     };
 
                     let local_idx = atoms.len();
@@ -569,8 +553,8 @@ impl SystemBuilder {
                         atom_type: guess_atom_type(atom_name, &pdb_atom.element),
                         element: pdb_atom.element.clone(),
                         charge: 0.0,
-                        mass: mass_for_element(&pdb_atom.element),
-                        atomic_number: atomic_number_for_element(&pdb_atom.element),
+                        mass: element::mass(&pdb_atom.element),
+                        atomic_number: element::atomic_number(&pdb_atom.element) as i32,
                         position: pdb_atom.position,
                         residue_idx: 0,
                         born_radius: 0.0,
@@ -611,8 +595,8 @@ impl SystemBuilder {
                     atom_type: guess_atom_type(atom_name, &pdb_atom.element),
                     element: pdb_atom.element.clone(),
                     charge: 0.0,
-                    mass: mass_for_element(&pdb_atom.element),
-                    atomic_number: atomic_number_for_element(&pdb_atom.element),
+                    mass: element::mass(&pdb_atom.element),
+                    atomic_number: element::atomic_number(&pdb_atom.element) as i32,
                     position: pdb_atom.position,
                     residue_idx: 0,
                     born_radius: 0.0,
@@ -827,14 +811,14 @@ fn mol2_to_system(mol2: &Mol2Molecule) -> Result<System, String> {
 
 /// Convert a single mol2 atom to a system atom.
 fn mol2_atom_to_system_atom(ma: &rst_core::mol2::Mol2Atom) -> Atom {
-    let element = gaff_type_to_element(&ma.atom_type);
+    let element = element_from_type(&ma.atom_type).unwrap_or("X");
     Atom {
         name: ma.name.clone(),
         atom_type: ma.atom_type.clone(),
         element: element.to_string(),
         charge: ma.charge,
-        mass: mass_for_element(element),
-        atomic_number: atomic_number_for_element(element),
+        mass: element::mass(element),
+        atomic_number: element::atomic_number(element) as i32,
         position: ma.position,
         residue_idx: 0,
         born_radius: 0.0,
@@ -874,11 +858,11 @@ fn build_residue_atoms_from_cif(
 
             if let Some(tmpl_atom) = tmpl.atoms.iter().find(|ta| ta.name == atom_name) {
                 let element = element_from_type(&tmpl_atom.atom_type).unwrap_or("");
-                let mass = mass_for_element(element);
+                let mass = element::mass(element);
                 let atomic_number = if tmpl_atom.element_number > 0 {
                     tmpl_atom.element_number
                 } else {
-                    atomic_number_for_element(element)
+                    element::atomic_number(element) as i32
                 };
 
                 let local_idx = atoms.len();
@@ -905,8 +889,8 @@ fn build_residue_atoms_from_cif(
                     atom_type: guess_atom_type(atom_name, &cif_atom.element),
                     element: cif_atom.element.clone(),
                     charge: 0.0,
-                    mass: mass_for_element(&cif_atom.element),
-                    atomic_number: atomic_number_for_element(&cif_atom.element),
+                    mass: element::mass(&cif_atom.element),
+                    atomic_number: element::atomic_number(&cif_atom.element) as i32,
                     position: cif_atom.position,
                     residue_idx: 0,
                     born_radius: 0.0,
@@ -937,8 +921,8 @@ fn build_residue_atoms_from_cif(
                 atom_type: guess_atom_type(atom_name, &cif_atom.element),
                 element: cif_atom.element.clone(),
                 charge: 0.0,
-                mass: mass_for_element(&cif_atom.element),
-                atomic_number: atomic_number_for_element(&cif_atom.element),
+                mass: element::mass(&cif_atom.element),
+                atomic_number: element::atomic_number(&cif_atom.element) as i32,
                 position: cif_atom.position,
                 residue_idx: 0,
                 born_radius: 0.0,
@@ -1118,89 +1102,5 @@ fn guess_atom_type(atom_name: &str, element: &str) -> String {
         "S" => "S".to_string(),
         "P" => "P".to_string(),
         _ => element.to_string(),
-    }
-}
-
-/// Derive element from a GAFF2 atom type.
-///
-/// GAFF2 types are lowercase and start with the element letter(s).
-fn gaff_type_to_element(gaff_type: &str) -> &str {
-    // Try the forcefield module first.
-    if let Some(elem) = element_from_type(gaff_type) {
-        return elem;
-    }
-
-    // Fallback: parse the first character(s) of the type name.
-    let bytes = gaff_type.as_bytes();
-    if bytes.is_empty() {
-        return "X";
-    }
-    match bytes[0] {
-        b'c' => "C",
-        b'n' => "N",
-        b'o' => "O",
-        b'h' => "H",
-        b's' => "S",
-        b'p' => "P",
-        b'f' => "F",
-        b'i' => "I",
-        b'b' if bytes.len() > 1 && bytes[1] == b'r' => "Br",
-        _ => "X",
-    }
-}
-
-/// Look up atomic mass for a given element symbol.
-fn mass_for_element(element: &str) -> f64 {
-    match element {
-        "H" => 1.008,
-        "He" => 4.003,
-        "Li" => 6.941,
-        "C" => 12.011,
-        "N" => 14.007,
-        "O" => 15.999,
-        "F" => 18.998,
-        "Na" => 22.990,
-        "Mg" => 24.305,
-        "P" => 30.974,
-        "S" => 32.065,
-        "Cl" => 35.453,
-        "K" => 39.098,
-        "Ca" => 40.078,
-        "Fe" => 55.845,
-        "Zn" => 65.380,
-        "Br" => 79.904,
-        "Rb" => 85.468,
-        "I" => 126.904,
-        "Cs" => 132.905,
-        "" => 0.0,
-        _ => 0.0,
-    }
-}
-
-/// Look up atomic number for a given element symbol.
-fn atomic_number_for_element(element: &str) -> i32 {
-    match element {
-        "H" => 1,
-        "He" => 2,
-        "Li" => 3,
-        "C" => 6,
-        "N" => 7,
-        "O" => 8,
-        "F" => 9,
-        "Na" => 11,
-        "Mg" => 12,
-        "P" => 15,
-        "S" => 16,
-        "Cl" => 17,
-        "K" => 19,
-        "Ca" => 20,
-        "Fe" => 26,
-        "Zn" => 30,
-        "Br" => 35,
-        "Rb" => 37,
-        "I" => 53,
-        "Cs" => 55,
-        "" => 0,
-        _ => 0,
     }
 }

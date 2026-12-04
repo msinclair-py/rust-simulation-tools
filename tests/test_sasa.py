@@ -7,8 +7,11 @@ from rust_simulation_tools import (
     calculate_residue_sasa,
     calculate_total_sasa,
     calculate_sasa_trajectory,
+    compute_sasa_from_topology,
+    compute_sasa_trajectory_from_topology,
     get_vdw_radius,
     get_radii_array,
+    read_prmtop,
 )
 
 
@@ -21,6 +24,8 @@ class TestImports:
         assert callable(calculate_residue_sasa)
         assert callable(calculate_total_sasa)
         assert callable(calculate_sasa_trajectory)
+        assert callable(compute_sasa_from_topology)
+        assert callable(compute_sasa_trajectory_from_topology)
         assert callable(get_vdw_radius)
         assert callable(get_radii_array)
 
@@ -341,6 +346,272 @@ class TestPerformance:
         assert result['total'] > 0, "Total SASA should be positive"
         assert len(result['per_atom']) == n_atoms
         assert len(result['per_residue']) == n_atoms
+
+
+@pytest.fixture
+def three_atom_topology(tmp_path):
+    """Minimal 3-atom, 2-residue topology with known radii (1.7, 1.5, 1.7 Å)."""
+    pointers = [0] * 28
+    pointers[0] = 3   # NATOM
+    pointers[1] = 1   # NTYPES
+    pointers[11] = 2  # NRES
+    pointers_str = " ".join(str(x) for x in pointers)
+
+    prmtop_text = f"""%VERSION  VERSION_STAMP = V0001.000
+%FLAG TITLE
+%FORMAT(20a4)
+three_atom_test
+%FLAG POINTERS
+%FORMAT(10I8)
+{pointers_str}
+%FLAG ATOM_NAME
+%FORMAT(20a4)
+C1  O1  C2  
+%FLAG CHARGE
+%FORMAT(5E16.8)
+  0.0  0.0  0.0
+%FLAG ATOM_TYPE_INDEX
+%FORMAT(10I8)
+  1  1  1
+%FLAG RADII
+%FORMAT(5E16.8)
+  1.7  1.5  1.7
+%FLAG RESIDUE_LABEL
+%FORMAT(20a4)
+RES1RES2
+%FLAG RESIDUE_POINTER
+%FORMAT(10I8)
+  1  3
+%FLAG NONBONDED_PARM_INDEX
+%FORMAT(10I8)
+  1
+%FLAG LENNARD_JONES_ACOEF
+%FORMAT(5E16.8)
+  0.0
+%FLAG LENNARD_JONES_BCOEF
+%FORMAT(5E16.8)
+  0.0
+"""
+    path = tmp_path / "three_atom.prmtop"
+    path.write_text(prmtop_text)
+    return read_prmtop(str(path))
+
+
+class TestTopologySasa:
+    """Test topology-backed SASA entry points."""
+
+    def test_compute_sasa_from_topology_isolated_and_occluded(self, three_atom_topology):
+        """compute_sasa_from_topology matches analytical isolated areas and calculate_sasa."""
+        isolated_coords = np.array([
+            [0.0, 0.0, 0.0],
+            [100.0, 0.0, 0.0],
+            [200.0, 0.0, 0.0],
+        ])
+        isolated = compute_sasa_from_topology(three_atom_topology, isolated_coords)
+
+        area_17 = 4 * np.pi * (1.7 + 1.4) ** 2
+        area_15 = 4 * np.pi * (1.5 + 1.4) ** 2
+        np.testing.assert_allclose(
+            isolated["per_atom"], [area_17, area_15, area_17], rtol=0.02
+        )
+        np.testing.assert_allclose(
+            isolated["per_residue"], [area_17 + area_15, area_17], rtol=0.02
+        )
+        np.testing.assert_allclose(
+            isolated["total"], 2 * area_17 + area_15, rtol=0.02
+        )
+
+        occluded_coords = np.array([
+            [0.0, 0.0, 0.0],
+            [2.5, 0.0, 0.0],
+            [3.2, 1.5, 0.0],
+        ])
+        from_topo = compute_sasa_from_topology(
+            three_atom_topology, occluded_coords, probe_radius=1.2, n_sphere_points=480
+        )
+        direct = calculate_sasa(
+            occluded_coords,
+            np.array([1.7, 1.5, 1.7]),
+            np.array([0, 0, 1]),
+            probe_radius=1.2,
+            n_sphere_points=480,
+        )
+        np.testing.assert_allclose(from_topo["per_atom"], direct["per_atom"])
+        np.testing.assert_allclose(from_topo["per_residue"], direct["per_residue"])
+        assert from_topo["total"] == pytest.approx(direct["total"])
+
+    def test_compute_sasa_trajectory_from_topology(self, three_atom_topology):
+        """compute_sasa_trajectory_from_topology matches analytical areas and calculate_sasa_trajectory."""
+        traj = np.array([
+            [
+                [0.0, 0.0, 0.0],
+                [100.0, 0.0, 0.0],
+                [200.0, 0.0, 0.0],
+            ],
+            [
+                [0.0, 0.0, 0.0],
+                [2.5, 0.0, 0.0],
+                [3.2, 1.5, 0.0],
+            ],
+        ])
+        from_topo = compute_sasa_trajectory_from_topology(
+            three_atom_topology, traj, probe_radius=1.4, n_sphere_points=960
+        )
+
+        area_17 = 4 * np.pi * (1.7 + 1.4) ** 2
+        area_15 = 4 * np.pi * (1.5 + 1.4) ** 2
+        assert from_topo["per_atom"].shape == (6,)
+        assert from_topo["total"].shape == (2,)
+        assert len(from_topo["per_residue"]) == 2
+        np.testing.assert_allclose(
+            from_topo["per_atom"][:3], [area_17, area_15, area_17], rtol=0.02
+        )
+        assert from_topo["per_residue"][0][0] == pytest.approx(area_17 + area_15, rel=0.02)
+        assert from_topo["per_residue"][0][1] == pytest.approx(area_17, rel=0.02)
+        assert from_topo["total"][1] < from_topo["total"][0]
+
+        direct = calculate_sasa_trajectory(
+            traj,
+            np.array([1.7, 1.5, 1.7]),
+            np.array([0, 0, 1]),
+            probe_radius=1.4,
+            n_sphere_points=960,
+        )
+        np.testing.assert_allclose(from_topo["per_atom"], direct["per_atom"])
+        np.testing.assert_allclose(from_topo["total"], direct["total"])
+        for frame_idx in range(2):
+            assert set(from_topo["per_residue"][frame_idx].keys()) == {0, 1}
+            for res_idx in (0, 1):
+                assert from_topo["per_residue"][frame_idx][res_idx] == pytest.approx(
+                    direct["per_residue"][frame_idx][res_idx]
+                )
+
+    def test_subset_sasa_isolated_vs_in_context_and_solvent_stripping(self, tmp_path):
+        """Subset SASA supports Selection, VMD str, atom/residue indices, and isolated vs occluded modes."""
+        pointers = [0] * 28
+        pointers[0] = 4   # NATOM
+        pointers[1] = 1   # NTYPES
+        pointers[11] = 4  # NRES
+        pointers_str = " ".join(str(x) for x in pointers)
+        prmtop_text = f"""%VERSION  VERSION_STAMP = V0001.000
+%FLAG TITLE
+%FORMAT(20a4)
+solvated_sasa
+%FLAG POINTERS
+%FORMAT(10I8)
+{pointers_str}
+%FLAG ATOM_NAME
+%FORMAT(20a4)
+CA  C1  O   Na+ 
+%FLAG CHARGE
+%FORMAT(5E16.8)
+  0.0  0.0  0.0  0.0
+%FLAG ATOM_TYPE_INDEX
+%FORMAT(10I8)
+  1  1  1  1
+%FLAG RADII
+%FORMAT(5E16.8)
+  1.7  1.7  1.7  1.7
+%FLAG RESIDUE_LABEL
+%FORMAT(20a4)
+ALA LIG WAT Na+ 
+%FLAG RESIDUE_POINTER
+%FORMAT(10I8)
+  1  2  3  4
+%FLAG NONBONDED_PARM_INDEX
+%FORMAT(10I8)
+  1
+%FLAG LENNARD_JONES_ACOEF
+%FORMAT(5E16.8)
+  0.0
+%FLAG LENNARD_JONES_BCOEF
+%FORMAT(5E16.8)
+  0.0
+"""
+        path = tmp_path / "solvated_sasa.prmtop"
+        path.write_text(prmtop_text)
+        topo = read_prmtop(str(path))
+
+        r_ext = 3.1
+        coords = np.array([
+            [0.0, 0.0, 0.0],     # res 0 ALA
+            [r_ext, 0.0, 0.0],   # res 1 LIG
+            [-r_ext, 0.0, 0.0],  # res 2 WAT (solvent -> stripped from default context)
+            [0.0, r_ext, 0.0],   # res 3 Na+ (mobile ion -> stripped from default context)
+        ])
+        full_sphere = 4 * np.pi * r_ext**2
+        one_cap_occluded = 3 * np.pi * r_ext**2
+
+        lig_sel = topo.select("resname LIG")
+        iso = compute_sasa_from_topology(topo, coords, selection=lig_sel, in_context=False, n_sphere_points=2000)
+        assert iso["per_atom"].shape == (1,)
+        assert iso["per_residue"].shape == (4,)
+        assert iso["total"] == pytest.approx(full_sphere, rel=0.015)
+        assert iso["per_residue"][1] == pytest.approx(iso["total"])
+        assert iso["per_residue"][0] == 0.0
+        assert iso["per_residue"][2] == 0.0
+
+        with pytest.raises(ValueError, match="in_context"):
+            compute_sasa_from_topology(topo, coords, selection=lig_sel, in_context=False, context="all")
+        with pytest.raises(ValueError, match="target selection"):
+            compute_sasa_from_topology(topo, coords, in_context=True)
+
+        # In-context on ALA: occluded by LIG (3π R²), NOT by WAT or Na+!
+        occ = compute_sasa_from_topology(
+            topo, coords, residue_indices=[0], in_context=True, n_sphere_points=2000
+        )
+        assert occ["per_residue"].shape == (4,)
+        assert occ["total"] == pytest.approx(one_cap_occluded, rel=0.015)
+
+        # Custom context="all" includes WAT and Na+ as occluders
+        occ_all = compute_sasa_from_topology(
+            topo, coords, selection="resname ALA", in_context=True, context="all", n_sphere_points=2000
+        )
+        assert occ_all["total"] < one_cap_occluded * 0.7
+
+        # Trajectory subset SASA (2 frames: close vs separated)
+        far_coords = coords.copy()
+        far_coords[1] = [100.0, 0.0, 0.0]
+        traj = np.stack([coords, far_coords])
+        traj_occ = compute_sasa_trajectory_from_topology(
+            topo, traj, selection=[0], in_context=True, n_sphere_points=2000
+        )
+        assert traj_occ["per_atom"].shape == (2,)
+        assert traj_occ["total"][0] == pytest.approx(one_cap_occluded, rel=0.015)
+        assert traj_occ["total"][1] == pytest.approx(full_sphere, rel=0.015)
+        assert set(traj_occ["per_residue"][0].keys()) == {0}
+
+        # Array-level calculate_sasa / calculate_total_sasa subset modes (Selection, atom indices, context)
+        arr_iso = calculate_total_sasa(
+            coords, np.full(4, 1.7), selection=lig_sel, in_context=False, n_sphere_points=2000
+        )
+        arr_total_occ = calculate_total_sasa(
+            coords,
+            np.full(4, 1.7),
+            selection=[0],
+            in_context=True,
+            context=[1],
+            n_sphere_points=2000,
+        )
+        arr_occ = calculate_sasa(
+            coords, np.full(4, 1.7), np.arange(4), selection=[0], in_context=True, context=[1], n_sphere_points=2000
+        )
+        assert arr_iso == pytest.approx(full_sphere, rel=0.015)
+        assert arr_total_occ == pytest.approx(one_cap_occluded, rel=0.015)
+        assert arr_occ["total"] == pytest.approx(one_cap_occluded, rel=0.015)
+        assert arr_occ["per_residue"].shape == (4,)
+
+        # Non-ascending and duplicate indices in array-backed calculate_sasa canonicalize cleanly
+        canon = calculate_sasa(
+            coords, np.array([1.7, 1.2, 1.7, 1.7]), np.arange(4), selection=[1, 0, 1], n_sphere_points=2000
+        )
+        expected_canon = calculate_sasa(
+            coords, np.array([1.7, 1.2, 1.7, 1.7]), np.arange(4), selection=[0, 1], n_sphere_points=2000
+        )
+        np.testing.assert_allclose(canon["per_atom"], expected_canon["per_atom"])
+
+        with pytest.raises(ValueError, match="target selection"):
+            calculate_total_sasa(coords, np.full(4, 1.7), in_context=True)
 
 
 if __name__ == "__main__":

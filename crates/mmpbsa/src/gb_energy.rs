@@ -5,8 +5,11 @@
 //!
 //! Supports AMBER igb=1 (HCT), igb=2 (OBC-I), and igb=5 (OBC-II).
 
+use crate::subsystem::extract_single_subsystem;
 use rayon::prelude::*;
-use rst_core::amber::prmtop::AmberTopology;
+use rst_core::selection::SubsetSelection;
+use rst_core::topology::Topology;
+use rst_core::units::COULOMB_KCAL_ANGSTROM;
 
 /// GB model variant corresponding to AMBER's igb parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,16 +144,12 @@ pub(crate) fn compute_kappa(salt_conc: f64, solvent_dielectric: f64, temperature
 /// Compute effective Born radii using HCT pairwise descreening with optional OBC corrections.
 ///
 /// Coordinates must be in Angstroms. Returns Born radii in Angstroms.
-fn compute_born_radii(
-    topology: &AmberTopology,
-    coords: &[[f64; 3]],
-    params: &GbParams,
-) -> Vec<f64> {
-    let n = topology.n_atoms;
+fn compute_born_radii(topology: &Topology, coords: &[[f64; 3]], params: &GbParams) -> Vec<f64> {
+    let n = topology.n_atoms();
     let offset = params.offset;
 
     // Intrinsic radii with offset subtracted
-    let rho: Vec<f64> = topology.radii.iter().map(|r| r - offset).collect();
+    let rho: Vec<f64> = topology.radii().iter().map(|r| r - offset).collect();
 
     // Compute HCT descreening sum for each atom (parallelized over atoms)
     let cutoff_sq = params.cutoff * params.cutoff;
@@ -180,7 +179,7 @@ fn compute_born_radii(
                     continue;
                 }
 
-                let sj = topology.screen[j] * rho[j];
+                let sj = topology.screen()[j] * rho[j];
 
                 // Skip if atom j is completely inside atom i's intrinsic sphere
                 if rho_i >= r + sj {
@@ -241,7 +240,7 @@ fn compute_born_radii(
             let psi2 = psi_rho * psi_rho;
             let psi3 = psi2 * psi_rho;
             let tanh_val = (alpha * psi_rho - beta * psi2 + gamma * psi3).tanh();
-            let inv_r = 1.0 / rho_i - tanh_val / topology.radii[i];
+            let inv_r = 1.0 / rho_i - tanh_val / topology.radii()[i];
             born_radii[i] = if inv_r > 0.0 {
                 1.0 / inv_r
             } else {
@@ -276,17 +275,17 @@ fn compute_born_radii(
 /// When salt_concentration = 0 (κ = 0), this reduces to:
 ///   E_GB = -½(1/ε_in - 1/ε_out) Σ_{i,j} q_i·q_j / f_GB
 ///
-/// Charges are taken from `charges_amber` (AMBER internal units where
-/// q_amber = q_real × 18.2223, so q_i·q_j already yields kcal·Å/mol when
-/// divided by distance).
+/// Charges are in elementary charges; the sum is scaled by AMBER's Coulomb
+/// constant to give kcal/mol.
 /// Compute GB energy given pre-computed Born radii.
 fn compute_gb_energy_from_radii(
-    topology: &AmberTopology,
+    topology: &Topology,
     coords: &[[f64; 3]],
     params: &GbParams,
     born_radii: &[f64],
 ) -> f64 {
-    let n = topology.n_atoms;
+    let n = topology.n_atoms();
+    let q = topology.charges();
     let kappa = compute_kappa(
         params.salt_concentration,
         params.solvent_dielectric,
@@ -308,7 +307,7 @@ fn compute_gb_energy_from_radii(
     // Self-energy terms (O(N), kept serial)
     let mut energy = 0.0;
     for i in 0..n {
-        let qi = topology.charges_amber[i];
+        let qi = q[i];
         let self_energy = if no_salt {
             dielectric_no_salt * qi * qi / born_radii[i]
         } else {
@@ -322,10 +321,10 @@ fn compute_gb_energy_from_radii(
     let cross_energy: f64 = (0..n)
         .into_par_iter()
         .map(|i| {
-            let qi = topology.charges_amber[i];
+            let qi = q[i];
             let mut sum = 0.0;
             for j in (i + 1)..n {
-                let qj = topology.charges_amber[j];
+                let qj = q[j];
 
                 let dx = coords[i][0] - coords[j][0];
                 let dy = coords[i][1] - coords[j][1];
@@ -351,17 +350,29 @@ fn compute_gb_energy_from_radii(
         })
         .sum();
     energy += cross_energy;
-    energy
+    COULOMB_KCAL_ANGSTROM * energy
 }
 
-pub fn compute_gb_energy(
-    topology: &AmberTopology,
-    coords: &[[f64; 3]],
-    params: &GbParams,
-) -> GbEnergy {
+pub fn compute_gb_energy(topology: &Topology, coords: &[[f64; 3]], params: &GbParams) -> GbEnergy {
     let born_radii = compute_born_radii(topology, coords, params);
     let total = compute_gb_energy_from_radii(topology, coords, params, &born_radii);
     GbEnergy { total, born_radii }
+}
+
+/// Compute GB solvation energy on `topology` or an optional subset `selection`,
+/// returning `(energy, warnings)`.
+pub fn compute_gb_energy_subset(
+    topology: &Topology,
+    coords: &[[f64; 3]],
+    params: &GbParams,
+    selection: Option<&SubsetSelection>,
+) -> Result<(GbEnergy, Vec<crate::subsystem::CovalentCutWarning>), crate::subsystem::SubsystemError>
+{
+    let sub = extract_single_subsystem(topology, coords, selection)?;
+    Ok((
+        compute_gb_energy(&sub.topology, &sub.coords, params),
+        sub.warnings,
+    ))
 }
 
 /// Compute GB energy with optional Born radii caching.
@@ -370,7 +381,7 @@ pub fn compute_gb_energy(
 /// (RMSD < threshold), those radii are reused. Otherwise, radii are
 /// recomputed and the cache is updated.
 pub fn compute_gb_energy_cached(
-    topology: &AmberTopology,
+    topology: &Topology,
     coords: &[[f64; 3]],
     params: &GbParams,
     cache: &mut GbCache,
@@ -407,59 +418,12 @@ mod tests {
         assert_eq!(compute_kappa(-1.0, 78.3, 300.0), 0.0);
     }
 
-    fn minimal_topology() -> AmberTopology {
-        use std::sync::Arc;
-        AmberTopology {
-            n_atoms: 0,
-            n_residues: 0,
-            n_types: 0,
-            atom_names: vec![],
-            atom_type_indices: vec![],
-            charges: vec![],
-            charges_amber: vec![],
-            residue_labels: vec![],
-            residue_pointers: vec![],
-            lj_sigma: Arc::new(vec![]),
-            lj_epsilon: Arc::new(vec![]),
-            atom_sigmas: vec![],
-            atom_epsilons: vec![],
-            bonds: vec![],
-            bond_types: vec![],
-            masses: vec![],
-            radii: vec![],
-            screen: vec![],
-            bond_force_constants: Arc::new(vec![]),
-            bond_equil_values: Arc::new(vec![]),
-            angle_force_constants: Arc::new(vec![]),
-            angle_equil_values: Arc::new(vec![]),
-            dihedral_force_constants: Arc::new(vec![]),
-            dihedral_periodicities: Arc::new(vec![]),
-            dihedral_phases: Arc::new(vec![]),
-            angles: vec![],
-            dihedrals: vec![],
-            num_excluded_atoms: vec![],
-            excluded_atoms_list: vec![],
-            scee_scale_factor: 1.2,
-            scnb_scale_factor: 2.0,
-            lj_acoef: Arc::new(vec![]),
-            lj_bcoef: Arc::new(vec![]),
-            nb_parm_index: Arc::new(vec![]),
-        }
-    }
-
     #[test]
     fn test_single_ion_gb() {
         // Single ion with charge q in GB: E = -0.5 * (1 - 1/ε) * q² / R
         // Born radius of a single isolated atom = its intrinsic radius (no descreening)
-        let mut top = minimal_topology();
-        top.n_atoms = 1;
-        top.charges_amber = vec![18.2223]; // 1.0 e in AMBER units
-        top.radii = vec![1.5]; // 1.5 Å intrinsic radius
-        top.screen = vec![0.8];
-        top.atom_names = vec!["Na".to_string()];
-        top.atom_type_indices = vec![0];
-        top.masses = vec![23.0];
-        top.n_types = 1;
+        // 1.0 e, 1.5 Å intrinsic radius
+        let top = crate::single_atom_topology("Na", 1.0, 1.5, 0.8, 23.0);
 
         let coords = [[0.0, 0.0, 0.0]];
         let params = GbParams {
@@ -504,14 +468,14 @@ mod tests {
         let top = rst_core::amber::prmtop::parse_prmtop(path).expect("Failed to parse prmtop");
 
         // Verify GB parameters are populated
-        assert_eq!(top.radii.len(), top.n_atoms);
-        assert_eq!(top.screen.len(), top.n_atoms);
+        assert_eq!(top.radii().len(), top.n_atoms());
+        assert_eq!(top.screen().len(), top.n_atoms());
         assert!(
-            top.radii.iter().all(|&r| r > 0.0),
+            top.radii().iter().all(|&r| r > 0.0),
             "All radii should be positive"
         );
         assert!(
-            top.screen.iter().all(|&s| s >= 0.0),
+            top.screen().iter().all(|&s| s >= 0.0),
             "All screen params should be non-negative"
         );
     }

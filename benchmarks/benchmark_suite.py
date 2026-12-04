@@ -521,10 +521,9 @@ def benchmark_mmpbsa_components(bench: Benchmark) -> BenchmarkGroup:
         print(f"  Skipping MM-PBSA benchmarks: {e}")
         return group
 
-    # Load topology and coordinates
+    # Load topology and coordinates (already in Angstroms)
     topo = read_prmtop(str(prmtop_path))
-    positions, _box = read_inpcrd(str(inpcrd_path))
-    coords = (positions * 10.0).astype(np.float64)  # nm to Angstrom
+    coords, _box = read_inpcrd(str(inpcrd_path))
 
     n_atoms = len(coords)
 

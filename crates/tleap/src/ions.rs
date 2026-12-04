@@ -6,6 +6,7 @@
 //! enforced to prevent clustering.
 
 use crate::system::{Atom, System};
+use rst_core::element;
 use rst_core::forcefield::atom_types::element_from_type;
 use rst_core::forcefield::residue_lib::ResidueLibrary;
 
@@ -99,76 +100,20 @@ fn template_charge(lib: &ResidueLibrary, ion_name: &str) -> Result<f64, String> 
     Ok(template.atoms.iter().map(|a| a.charge).sum())
 }
 
-/// Look up the mass for a given element symbol.
-///
-/// Returns a reasonable default (0.0) only for unrecognized elements.
-fn mass_for_element(element: &str) -> f64 {
-    match element {
-        "H" => 1.008,
-        "He" => 4.003,
-        "Li" => 6.941,
-        "C" => 12.011,
-        "N" => 14.007,
-        "O" => 15.999,
-        "F" => 18.998,
-        "Na" => 22.990,
-        "Mg" => 24.305,
-        "P" => 30.974,
-        "S" => 32.065,
-        "Cl" => 35.453,
-        "K" => 39.098,
-        "Ca" => 40.078,
-        "Fe" => 55.845,
-        "Zn" => 65.380,
-        "Br" => 79.904,
-        "Rb" => 85.468,
-        "I" => 126.904,
-        "Cs" => 132.905,
-        _ => 0.0,
-    }
-}
-
-/// Atomic number for a given element symbol.
-fn atomic_number_for_element(element: &str) -> i32 {
-    match element {
-        "H" => 1,
-        "He" => 2,
-        "Li" => 3,
-        "C" => 6,
-        "N" => 7,
-        "O" => 8,
-        "F" => 9,
-        "Na" => 11,
-        "Mg" => 12,
-        "P" => 15,
-        "S" => 16,
-        "Cl" => 17,
-        "K" => 19,
-        "Ca" => 20,
-        "Fe" => 26,
-        "Zn" => 30,
-        "Br" => 35,
-        "Rb" => 37,
-        "I" => 53,
-        "Cs" => 55,
-        _ => 0,
-    }
-}
-
 /// A candidate water molecule: its residue index and oxygen position.
 struct WaterCandidate {
     residue_idx: usize,
     oxygen_pos: [f64; 3],
 }
 
-/// Count the number of water residues (name == `"WAT"`) in the system.
+/// Count the number of water residues in the system.
 fn count_water_residues(system: &System) -> usize {
-    system.residues.iter().filter(|r| r.name == "WAT").count()
+    system.residues.iter().filter(|r| r.is_water()).count()
 }
 
 /// Collect all water molecules from the system.
 ///
-/// A water molecule is identified by residue name `"WAT"`. The oxygen atom is
+/// A water molecule is a residue for which [`Residue::is_water`] holds. The oxygen atom is
 /// taken as the first atom in the residue whose name starts with `'O'`, whose
 /// element is `"O"`, or whose atomic number is 8. Falls back to the first atom
 /// of the residue if no oxygen is found.
@@ -176,7 +121,7 @@ fn collect_waters(system: &System) -> Vec<WaterCandidate> {
     let mut waters = Vec::new();
 
     for (res_idx, res) in system.residues.iter().enumerate() {
-        if res.name != "WAT" {
+        if !res.is_water() {
             continue;
         }
 
@@ -349,11 +294,11 @@ pub fn add_ions(
             element_from_type(ion_name).unwrap_or("X")
         })
         .to_string();
-    let ion_mass = mass_for_element(&ion_element);
+    let ion_mass = element::mass(&ion_element);
     let ion_atomic_number = if ion_element_number > 0 {
         ion_element_number
     } else {
-        atomic_number_for_element(&ion_element)
+        element::atomic_number(&ion_element) as i32
     };
 
     // Total charge of the ion template (sum of all atoms, but for monatomic
@@ -445,6 +390,12 @@ pub fn add_ions(
         ion_mass,
         ion_atomic_number,
     );
+
+    // Keep water last, as tleap does and AMBER's SOLVENT_POINTERS expect:
+    // the new ions go after the solute and any earlier ions, before water.
+    let (water, rest): (Vec<usize>, Vec<usize>) =
+        (0..system.residues.len()).partition(|&r| system.residues[r].is_water());
+    system.reorder_residues(&[rest, water].concat());
 
     let n_placed = replacements.len();
     log::info!(
@@ -551,10 +502,14 @@ fn apply_replacements(
             screen: 0.0,
         };
 
+        // Give each ion a residue number after every existing one, so PDB
+        // readers (tleap) don't merge consecutive same-named ions. (Ions
+        // replace waters, so the residue count alone can repeat a number.)
+        let seq_num = system.residues.iter().map(|r| r.seq_num).max().unwrap_or(0) + 1;
         system.add_residue(
             ion_name,
             ' ', // chain_id: ions typically have no chain
-            0,   // seq_num: will be renumbered later if needed
+            seq_num,
             vec![ion_atom],
             vec![], // monatomic ion has no internal bonds
         );

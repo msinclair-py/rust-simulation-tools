@@ -38,6 +38,8 @@ maturin develop --release
 
 ## Quick Start
 
+> **Units:** All Python and Rust APIs use AMBER units uniformly — lengths in **Å**, surface areas in **Å²**, energies in **kcal/mol**, and partial charges in **elementary charge units (`e`)**.
+
 ### Load a System
 
 ```python
@@ -148,6 +150,10 @@ print(f"Per-residue: {sasa['per_residue'].shape}")     # ndarray (n_residues,), 
 
 # Trajectory: total -> ndarray (n_frames,), per_residue -> list of per-frame dicts
 traj_sasa = compute_sasa_trajectory_from_topology(topo, trajectory)
+
+# Subset SASA: isolated (default) or occluded by surrounding solute (in_context=True)
+protein_sasa = compute_sasa_from_topology(topo, coords, selection="protein")
+pocket_sasa = compute_sasa_from_topology(topo, coords, selection="resid 45-60", in_context=True)
 ```
 
 ### Trajectory Alignment
@@ -163,10 +169,11 @@ aligned = kabsch_align(trajectory, trajectory[0], backbone.indices)
 ### Trajectory Unwrapping
 
 ```python
-from rust_simulation_tools import unwrap_dcd
+from rust_simulation_tools import unwrap_dcd, unwrap_system
 
-# Remove periodic boundary artifacts
+# Remove periodic boundary artifacts (optional topology or fragment_indices keeps fragments whole)
 unwrapped, boxes = unwrap_dcd("trajectory.dcd")
+unwrapped = unwrap_system(trajectory, boxes, topology=topo)
 ```
 
 ### Interaction Fingerprints
@@ -182,7 +189,7 @@ session.set_binder_residues(range(10, 100))      # interaction partner
 
 # Iterate over frames
 for lj_fp, es_fp in session:
-    print(f"LJ: {lj_fp.sum():.2f}, ES: {es_fp.sum():.2f} kJ/mol")
+    print(f"LJ: {lj_fp.sum():.2f}, ES: {es_fp.sum():.2f} kcal/mol")
 
 # Switch perspective: fingerprint binder residues instead
 session.set_fingerprint_mode(FingerprintMode.Binder)
@@ -353,12 +360,12 @@ from in-memory arrays. See `examples/example_ipsae.py`.
 
 | Function | Description |
 |----------|-------------|
-| `compute_sasa_from_topology(topo, coords)` | SASA using topology for radii |
-| `compute_sasa_trajectory_from_topology(topo, trajectory)` | Per-frame SASA over a trajectory |
-| `calculate_sasa(coords, radii, residue_indices)` | SASA with explicit radii |
+| `compute_sasa_from_topology(topo, coords, ..., selection=None, residue_indices=None, in_context=False)` | SASA using Topology radii (full Topology or isolated/occluded subset) |
+| `compute_sasa_trajectory_from_topology(topo, trajectory, ..., selection=None, in_context=False)` | Per-frame SASA over a trajectory |
+| `calculate_sasa(coords, radii, residue_indices, ..., selection=None, in_context=False)` | SASA with explicit radii |
 | `kabsch_align(trajectory, reference, align_indices)` | RMSD-minimizing alignment |
 | `unwrap_dcd(path)` | Remove PBC artifacts from DCD |
-| `unwrap_system(trajectory, boxes)` | Remove PBC artifacts |
+| `unwrap_system(trajectory, boxes, fragment_indices=None, topology=None)` | Remove PBC artifacts |
 | `FingerprintSession(prmtop, trajectory)` | Per-residue LJ/electrostatic fingerprints |
 
 ### Minimization
@@ -380,10 +387,10 @@ from in-memory arrays. See `examples/example_ipsae.py`.
 | `compute_binding_energy(...)` | Trajectory-averaged binding energy |
 | `compute_binding_energy_single_frame(...)` | Single frame binding energy |
 | `decompose_binding_energy(...)` | Per-residue energy decomposition |
-| `compute_mm_energy(topo, coords)` | Molecular mechanics energy |
-| `compute_gb_energy(topo, coords, params)` | GB solvation energy |
-| `compute_pb_energy(topo, coords, params)` | PB solvation energy |
-| `compute_sa_energy(topo, coords, params)` | Nonpolar surface-area energy |
+| `compute_mm_energy(topo, coords, selection=None, residue_indices=None)` | Molecular mechanics energy (full Topology or subset) |
+| `compute_gb_energy(topo, coords, params=None, selection=None, residue_indices=None)` | GB solvation energy |
+| `compute_pb_energy(topo, coords, params=None, solute_residues=None, selection=None, residue_indices=None)` | PB solvation energy |
+| `compute_sa_energy(topo, coords, params=None, selection=None, residue_indices=None)` | Nonpolar surface-area energy |
 | `interaction_entropy(frames, temperature)` | Interaction-entropy correction |
 | `quasi_harmonic_entropy(...)` | Quasi-harmonic entropy estimate |
 

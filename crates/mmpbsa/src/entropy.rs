@@ -311,6 +311,7 @@ mod tests {
                 delta_polar: 10.0,
                 delta_sa: -1.0,
                 delta_total: -41.0,
+                ..FrameEnergy::default()
             })
             .collect();
 
@@ -336,6 +337,7 @@ mod tests {
                     delta_polar: 0.0,
                     delta_sa: 0.0,
                     delta_total: e,
+                    ..FrameEnergy::default()
                 }
             })
             .collect();
@@ -359,6 +361,7 @@ mod tests {
             delta_polar: 0.0,
             delta_sa: 0.0,
             delta_total: -50.0,
+            ..FrameEnergy::default()
         }];
         assert!(interaction_entropy(&one_frame, 298.15).is_none());
     }

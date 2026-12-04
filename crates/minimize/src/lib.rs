@@ -5,7 +5,6 @@
 
 #![allow(clippy::needless_range_loop)]
 
-pub mod bonded;
 pub mod config;
 pub mod force;
 pub mod io;
@@ -15,3 +14,5 @@ pub mod nonbonded;
 pub mod pbc;
 pub mod pme;
 pub mod restraints;
+
+pub use io::{minimize_file, MinimizeFileError};

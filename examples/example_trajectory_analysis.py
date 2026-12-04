@@ -94,12 +94,18 @@ print(f"  Last frame backbone RMSD: {orig_rmsd:.2f} -> {aligned_rmsd:.2f} A")
 # Selection-based analysis
 # -----------------------------------------------------------------------------
 
-# SASA for protein only (using selection for atom indices)
+# SASA for protein only (isolated subset mode ignores explicit solvent)
 protein = topo.select("protein", coordinates=trajectory[0])
+protein_sasa = compute_sasa_from_topology(topo, trajectory[0], selection=protein)
 print(f"\nProtein selection: {protein.n_atoms} atoms")
 print(f"  Center of geometry: {protein.positions.mean(axis=0)}")
+print(f"  Isolated protein SASA: {protein_sasa['total']:.1f} A^2")
 
-# Per-residue SASA for binding site
+# In-context (occluded) SASA for binding site within the solute complex
 binding_site = topo.select("resid 45-60")
+pocket_sasa = compute_sasa_from_topology(
+    topo, trajectory[0], selection=binding_site, in_context=True
+)
 print(f"\nBinding site (resid 45-60): {binding_site.n_atoms} atoms")
 print(f"  Residues: {list(binding_site.unique_residue_names)}")
+print(f"  In-context pocket SASA: {pocket_sasa['total']:.1f} A^2")

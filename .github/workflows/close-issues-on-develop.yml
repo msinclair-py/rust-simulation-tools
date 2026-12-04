@@ -1,0 +1,34 @@
+name: Close issues referenced on develop
+
+# GitHub only auto-closes "Closes #N" issues on merges into the default
+# branch (main). Feature PRs are squash-merged into develop, so close the
+# referenced issues here instead.
+
+on:
+  push:
+    branches: [ develop ]
+
+permissions:
+  issues: write
+
+jobs:
+  close:
+    name: Close referenced issues
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close issues named by closing keywords
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          jq -r '.commits[] | .id as $id | .message
+                 | [scan("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\\s+#([0-9]+)")[0]]
+                 | unique[] | "\(.) \($id)"' "$GITHUB_EVENT_PATH" \
+            | sort -n -u -k1,1 \
+            | while read -r number sha; do
+                state=$(gh issue view "$number" --json state --jq .state 2>/dev/null) || continue
+                if [ "$state" = "OPEN" ]; then
+                  gh issue close "$number" --reason completed \
+                    --comment "Closed by ${sha:0:7} on \`develop\`."
+                fi
+              done

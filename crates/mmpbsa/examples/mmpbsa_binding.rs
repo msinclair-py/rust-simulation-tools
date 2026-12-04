@@ -56,7 +56,8 @@ fn main() {
     let topology = parse_prmtop(&prmtop_path).expect("Failed to parse prmtop");
     println!(
         "Loaded topology: {} atoms, {} residues",
-        topology.n_atoms, topology.n_residues
+        topology.n_atoms(),
+        topology.n_residues()
     );
 
     // -------------------------------------------------------------------------
@@ -78,6 +79,7 @@ fn main() {
         stride: 1,
         start_frame: 0,
         end_frame: usize::MAX,
+        ..BindingConfig::default()
     };
 
     // -------------------------------------------------------------------------

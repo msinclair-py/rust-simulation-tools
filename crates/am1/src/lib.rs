@@ -52,6 +52,12 @@ pub fn compute_am1_charges(
     charge: i32,
 ) -> Result<Vec<f64>, String> {
     let result = compute_am1(atomic_numbers, coords, charge, None)?;
+    if !result.converged {
+        return Err(format!(
+            "AM1 SCF failed to converge after {} iterations (rms density change: {:.3e})",
+            result.n_iterations, result.rms_density_change
+        ));
+    }
     Ok(result.charges)
 }
 

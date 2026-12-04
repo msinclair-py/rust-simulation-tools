@@ -66,6 +66,13 @@ pub struct Residue {
     pub atom_range: std::ops::Range<usize>,
 }
 
+impl Residue {
+    /// Whether this residue is a water molecule.
+    pub fn is_water(&self) -> bool {
+        rst_core::residues::is_water_residue(&self.name)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Molecule
 // ---------------------------------------------------------------------------
@@ -339,6 +346,44 @@ impl System {
         self.atoms = new_atoms;
         self.bonds = new_bonds;
         self.residues = new_residues;
+    }
+
+    /// Reorder residues: `order[k]` is the old index of the residue that
+    /// becomes residue `k`. Atoms move with their residues; bonds and atom
+    /// residue indices are remapped. `order` must be a permutation.
+    pub fn reorder_residues(&mut self, order: &[usize]) {
+        assert_eq!(
+            order.len(),
+            self.residues.len(),
+            "order must cover every residue"
+        );
+        let mut old_to_new_atom = vec![usize::MAX; self.atoms.len()];
+        let mut atoms = Vec::with_capacity(self.atoms.len());
+        let mut residues = Vec::with_capacity(self.residues.len());
+        for (new_res, &old_res) in order.iter().enumerate() {
+            let res = &self.residues[old_res];
+            let start = atoms.len();
+            for old_atom in res.atom_range.clone() {
+                old_to_new_atom[old_atom] = atoms.len();
+                let mut atom = self.atoms[old_atom].clone();
+                atom.residue_idx = new_res;
+                atoms.push(atom);
+            }
+            residues.push(Residue {
+                atom_range: start..atoms.len(),
+                ..res.clone()
+            });
+        }
+        assert!(
+            old_to_new_atom.iter().all(|&i| i != usize::MAX),
+            "order must be a permutation of the residues"
+        );
+        for b in &mut self.bonds {
+            b.atom1 = old_to_new_atom[b.atom1];
+            b.atom2 = old_to_new_atom[b.atom2];
+        }
+        self.atoms = atoms;
+        self.residues = residues;
     }
 
     /// Identify connected components (molecules) from the bond graph.

@@ -7,7 +7,7 @@
 //! # Sub-modules
 //!
 //! - [`atom_types`] - Atom type definitions and element lookup utilities
-//! - [`parameters`] - Force field parameter structures (`ForceFieldParams`, `BondParam`, etc.)
+//! - [`parameters`] - Force field parameter structures (`ParameterSet`, `BondParam`, etc.)
 //! - [`parm_dat`] - Parser for AMBER parm .dat files (parm19.dat, gaff2.dat)
 //! - [`frcmod`] - Parser for AMBER frcmod files
 //! - [`residue_lib`] - Parser for AMBER .lib/.off residue template files
@@ -16,6 +16,7 @@
 
 pub mod atom_types;
 pub mod data;
+mod fields;
 pub mod frcmod;
 pub mod loader;
 pub mod parameters;
@@ -26,7 +27,7 @@ pub mod residue_lib;
 pub use atom_types::element_from_type;
 pub use loader::LoadedForceField;
 pub use parameters::{
-    AngleParam, AtomType, BondParam, DihedralParam, DihedralTerm, ForceFieldParams, ImproperParam,
-    LjParam, NbEquiv,
+    AngleParam, AtomType, BondParam, CmapGrid, DihedralParam, DihedralTerm, ImproperParam, LjParam,
+    NbEquiv, ParameterSet,
 };
 pub use residue_lib::{ResidueLibrary, ResidueTemplate};

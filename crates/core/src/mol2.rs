@@ -509,3 +509,160 @@ pub fn parse_mol2_file(path: &Path) -> Result<Mol2Molecule, String> {
         .map_err(|e| format!("Failed to read mol2 file '{}': {}", path.display(), e))?;
     parse_mol2(&content)
 }
+
+/// Format a [`Mol2Molecule`] as a TRIPOS mol2 string.
+pub fn format_mol2(mol: &Mol2Molecule) -> String {
+    use std::fmt::Write as FmtWrite;
+
+    let mut content = String::new();
+
+    writeln!(content, "@<TRIPOS>MOLECULE").unwrap();
+    writeln!(content, "{}", mol.name).unwrap();
+    writeln!(
+        content,
+        "{:>5}{:>6}{:>6}{:>6}{:>6}",
+        mol.atoms.len(),
+        mol.bonds.len(),
+        mol.substructures.len(),
+        0,
+        0
+    )
+    .unwrap();
+    writeln!(content, "SMALL").unwrap();
+    writeln!(content, "USER_CHARGES").unwrap();
+    writeln!(content).unwrap();
+
+    writeln!(content, "@<TRIPOS>ATOM").unwrap();
+    for atom in &mol.atoms {
+        writeln!(
+            content,
+            "{:>7} {:<8} {:>10.4} {:>10.4} {:>10.4} {:<8} {:>5} {:<8} {:>10.6}",
+            atom.id,
+            atom.name,
+            atom.position[0],
+            atom.position[1],
+            atom.position[2],
+            atom.atom_type,
+            atom.residue_id,
+            atom.residue_name,
+            atom.charge,
+        )
+        .unwrap();
+    }
+
+    writeln!(content, "@<TRIPOS>BOND").unwrap();
+    for (i, bond) in mol.bonds.iter().enumerate() {
+        writeln!(
+            content,
+            "{:>6}{:>5}{:>5} {}",
+            i + 1,
+            bond.atom1 + 1,
+            bond.atom2 + 1,
+            bond.bond_type,
+        )
+        .unwrap();
+    }
+
+    if !mol.substructures.is_empty() {
+        writeln!(content, "@<TRIPOS>SUBSTRUCTURE").unwrap();
+        for sub in &mol.substructures {
+            writeln!(
+                content,
+                "{:>7} {:<8} {:>5} TEMP              0 ****  ****    0 ROOT",
+                sub.id,
+                sub.name,
+                sub.root_atom + 1,
+            )
+            .unwrap();
+        }
+    }
+
+    content
+}
+
+/// Write a [`Mol2Molecule`] to a TRIPOS mol2 file on disk.
+pub fn write_mol2_file(mol: &Mol2Molecule, path: &Path) -> Result<(), String> {
+    std::fs::write(path, format_mol2(mol))
+        .map_err(|e| format!("Failed to write mol2 file '{}': {}", path.display(), e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_molecule() -> Mol2Molecule {
+        Mol2Molecule {
+            name: "LIG".to_string(),
+            atoms: vec![
+                Mol2Atom {
+                    id: 1,
+                    name: "C1".to_string(),
+                    position: [1.2345, -2.5, 0.0],
+                    atom_type: "ca".to_string(),
+                    residue_id: 1,
+                    residue_name: "LIG".to_string(),
+                    charge: -0.123456,
+                },
+                Mol2Atom {
+                    id: 2,
+                    name: "H1".to_string(),
+                    position: [2.3145, -2.5, 0.0],
+                    atom_type: "ha".to_string(),
+                    residue_id: 1,
+                    residue_name: "LIG".to_string(),
+                    charge: 0.123456,
+                },
+            ],
+            bonds: vec![Mol2Bond {
+                atom1: 0,
+                atom2: 1,
+                bond_type: "1".to_string(),
+            }],
+            substructures: vec![Mol2Substructure {
+                id: 1,
+                name: "LIG".to_string(),
+                root_atom: 0,
+            }],
+        }
+    }
+
+    #[test]
+    fn format_mol2_produces_valid_tripos_and_roundtrips() {
+        let mol = sample_molecule();
+        let text = format_mol2(&mol);
+
+        assert!(text.contains("@<TRIPOS>MOLECULE"));
+        assert!(text.contains("@<TRIPOS>ATOM"));
+        assert!(text.contains("@<TRIPOS>BOND"));
+        assert!(text.contains("@<TRIPOS>SUBSTRUCTURE"));
+
+        let parsed = parse_mol2(&text).expect("formatted mol2 should parse cleanly");
+        assert_eq!(parsed.name, "LIG");
+        assert_eq!(parsed.atoms.len(), 2);
+        assert_eq!(parsed.atoms[0].name, "C1");
+        assert_eq!(parsed.atoms[0].atom_type, "ca");
+        assert!((parsed.atoms[0].position[0] - 1.2345).abs() < 1e-4);
+        assert!((parsed.atoms[0].charge - (-0.123456)).abs() < 1e-6);
+        assert_eq!(parsed.bonds.len(), 1);
+        assert_eq!(parsed.bonds[0].atom1, 0);
+        assert_eq!(parsed.bonds[0].atom2, 1);
+        assert_eq!(parsed.bonds[0].bond_type, "1");
+        assert_eq!(parsed.substructures.len(), 1);
+        assert_eq!(parsed.substructures[0].name, "LIG");
+        assert_eq!(parsed.substructures[0].root_atom, 0);
+    }
+
+    #[test]
+    fn write_mol2_file_roundtrips_through_parse_mol2_file() {
+        let mol = sample_molecule();
+        let path =
+            std::env::temp_dir().join(format!("rst_mol2_roundtrip_{}.mol2", std::process::id()));
+        write_mol2_file(&mol, &path).expect("write_mol2_file should succeed");
+        let parsed = parse_mol2_file(&path).expect("parse_mol2_file should succeed");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(parsed.name, "LIG");
+        assert_eq!(parsed.atoms.len(), 2);
+        assert_eq!(parsed.bonds.len(), 1);
+    }
+}

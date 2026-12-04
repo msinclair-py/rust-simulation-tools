@@ -2,7 +2,6 @@
 //!
 //! Covers:
 //! - Kabsch alignment (single frame, trajectory)
-//! - SASA calculation (KD-tree, Shrake-Rupley)
 //! - Trajectory unwrapping
 //!
 //! Run with: cargo bench -p rst-core
@@ -10,7 +9,6 @@
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use rst_core::kabsch::{compute_centroid, compute_kabsch_rotation, kabsch_align};
-use rst_core::sasa::{generate_fibonacci_sphere, SASAEngine};
 use rst_core::wrapping::unwrap_system;
 
 // ============================================================================
@@ -100,26 +98,6 @@ fn generate_wrapped_trajectory(
     (trajectory, box_dimensions)
 }
 
-/// Generate atomic radii for SASA calculations.
-fn generate_radii(n_atoms: usize) -> Vec<f64> {
-    (0..n_atoms)
-        .map(|i| {
-            // Mix of carbon, nitrogen, oxygen-like radii
-            match i % 4 {
-                0 => 1.70, // C
-                1 => 1.55, // N
-                2 => 1.52, // O
-                _ => 1.20, // H
-            }
-        })
-        .collect()
-}
-
-/// Generate residue indices for SASA calculations.
-fn generate_residue_indices(n_atoms: usize, atoms_per_residue: usize) -> Vec<usize> {
-    (0..n_atoms).map(|i| i / atoms_per_residue).collect()
-}
-
 // ============================================================================
 // Kabsch Alignment Benchmarks
 // ============================================================================
@@ -182,97 +160,6 @@ fn bench_kabsch(c: &mut Criterion) {
 }
 
 // ============================================================================
-// SASA Benchmarks
-// ============================================================================
-
-fn bench_sasa(c: &mut Criterion) {
-    let mut group = c.benchmark_group("sasa");
-
-    // Fibonacci sphere generation
-    for n_points in [92, 162, 642, 960, 2000] {
-        group.bench_with_input(
-            BenchmarkId::new("fibonacci_sphere", n_points),
-            &n_points,
-            |b, &n| {
-                b.iter(|| generate_fibonacci_sphere(black_box(n)));
-            },
-        );
-    }
-
-    // Engine construction (includes KD-tree build)
-    for n_atoms in [100, 300, 1000, 3000] {
-        let coords = generate_helix_coords(n_atoms);
-        let radii = generate_radii(n_atoms);
-        let residue_indices = generate_residue_indices(n_atoms, 10);
-
-        group.bench_with_input(
-            BenchmarkId::new("engine_construction", n_atoms),
-            &(&coords, &radii, &residue_indices),
-            |b, &(coords, radii, res_idx)| {
-                b.iter(|| {
-                    SASAEngine::new(
-                        black_box(coords),
-                        black_box(radii),
-                        black_box(res_idx),
-                        1.4,
-                        960,
-                    )
-                });
-            },
-        );
-    }
-
-    // Full SASA calculation
-    for n_atoms in [100, 300, 1000] {
-        let coords = generate_helix_coords(n_atoms);
-        let radii = generate_radii(n_atoms);
-        let residue_indices = generate_residue_indices(n_atoms, 10);
-        let engine = SASAEngine::new(&coords, &radii, &residue_indices, 1.4, 960);
-
-        group.throughput(Throughput::Elements(n_atoms as u64));
-
-        group.bench_with_input(
-            BenchmarkId::new("per_atom_sasa", n_atoms),
-            &engine,
-            |b, engine| {
-                b.iter(|| engine.calculate_per_atom_sasa());
-            },
-        );
-
-        group.bench_with_input(
-            BenchmarkId::new("per_residue_sasa", n_atoms),
-            &engine,
-            |b, engine| {
-                b.iter(|| engine.calculate_per_residue_sasa());
-            },
-        );
-    }
-
-    // Effect of sphere point count on SASA calculation time
-    {
-        let n_atoms = 300;
-        let coords = generate_helix_coords(n_atoms);
-        let radii = generate_radii(n_atoms);
-        let residue_indices = generate_residue_indices(n_atoms, 10);
-
-        for n_points in [92, 162, 642, 960] {
-            let engine = SASAEngine::new(&coords, &radii, &residue_indices, 1.4, n_points);
-            let label = format!("{}pts", n_points);
-
-            group.bench_with_input(
-                BenchmarkId::new("varying_precision", &label),
-                &engine,
-                |b, engine| {
-                    b.iter(|| engine.calculate_per_atom_sasa());
-                },
-            );
-        }
-    }
-
-    group.finish();
-}
-
-// ============================================================================
 // Unwrapping Benchmarks
 // ============================================================================
 
@@ -289,7 +176,7 @@ fn bench_unwrap(c: &mut Criterion) {
             BenchmarkId::new("unwrap_system", &label),
             &(&trajectory, &box_dimensions),
             |b, &(traj, box_dims)| {
-                b.iter(|| unwrap_system(black_box(traj), black_box(box_dims)));
+                b.iter(|| unwrap_system(black_box(traj), black_box(box_dims), None, None));
             },
         );
     }
@@ -304,24 +191,6 @@ fn bench_unwrap(c: &mut Criterion) {
 fn bench_scaling(c: &mut Criterion) {
     let mut group = c.benchmark_group("scaling");
     group.sample_size(20);
-
-    // SASA scaling (expected O(n) with KD-tree optimization)
-    for n_atoms in [100, 200, 400, 800, 1600] {
-        let coords = generate_helix_coords(n_atoms);
-        let radii = generate_radii(n_atoms);
-        let residue_indices = generate_residue_indices(n_atoms, 10);
-        let engine = SASAEngine::new(&coords, &radii, &residue_indices, 1.4, 960);
-
-        group.throughput(Throughput::Elements(n_atoms as u64));
-
-        group.bench_with_input(
-            BenchmarkId::new("sasa_scaling", n_atoms),
-            &engine,
-            |b, engine| {
-                b.iter(|| engine.calculate_per_atom_sasa());
-            },
-        );
-    }
 
     // Kabsch alignment scaling (fixed frames, varying atoms)
     for n_atoms in [100, 200, 400, 800, 1600] {
@@ -366,11 +235,5 @@ fn bench_scaling(c: &mut Criterion) {
 // Criterion Configuration
 // ============================================================================
 
-criterion_group!(
-    benches,
-    bench_kabsch,
-    bench_sasa,
-    bench_unwrap,
-    bench_scaling,
-);
+criterion_group!(benches, bench_kabsch, bench_unwrap, bench_scaling,);
 criterion_main!(benches);

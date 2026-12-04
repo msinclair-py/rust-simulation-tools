@@ -148,8 +148,8 @@ fn test_methanol_pipeline() {
     // BCC types
     assert_eq!(mol.atoms[0].bcc_type, 11); // C sp3
     assert_eq!(mol.atoms[1].bcc_type, 31); // O generic
-    for i in 2..6 {
-        assert_eq!(mol.atoms[i].bcc_type, 91);
+    for atom in &mol.atoms[2..6] {
+        assert_eq!(atom.bcc_type, 91);
     } // H
 
     // O should be negative, C slightly positive after BCC
@@ -233,14 +233,14 @@ fn test_benzene_pipeline() {
     );
 
     // All carbons should be aromatic (ca) with BCC type 16
-    for i in 0..6 {
-        assert_eq!(mol.atoms[i].gaff2_type, "ca", "Benzene C{} type", i + 1);
-        assert_eq!(mol.atoms[i].bcc_type, 16, "Benzene C{} BCC type", i + 1);
+    for (i, atom) in mol.atoms[0..6].iter().enumerate() {
+        assert_eq!(atom.gaff2_type, "ca", "Benzene C{} type", i + 1);
+        assert_eq!(atom.bcc_type, 16, "Benzene C{} BCC type", i + 1);
     }
     // All H should be ha with BCC type 91
-    for i in 6..12 {
-        assert_eq!(mol.atoms[i].gaff2_type, "ha", "Benzene H{} type", i - 5);
-        assert_eq!(mol.atoms[i].bcc_type, 91, "Benzene H{} BCC type", i - 5);
+    for (i, atom) in mol.atoms[6..12].iter().enumerate() {
+        assert_eq!(atom.gaff2_type, "ha", "Benzene H{} type", i + 1);
+        assert_eq!(atom.bcc_type, 91, "Benzene H{} BCC type", i + 1);
     }
 
     // Benzene charges should be symmetric: C ~ -0.13, H ~ +0.13
@@ -287,8 +287,8 @@ fn test_methylamine_pipeline() {
     // BCC types: C=11, N=21 (not 23!), H=91
     assert_eq!(mol.atoms[0].bcc_type, 11);
     assert_eq!(mol.atoms[1].bcc_type, 21); // N with 3 bonds, no double bond
-    for i in 2..7 {
-        assert_eq!(mol.atoms[i].bcc_type, 91);
+    for atom in &mol.atoms[2..7] {
+        assert_eq!(atom.bcc_type, 91);
     }
 
     // N should be strongly negative (BCC correction ~ -0.57)
