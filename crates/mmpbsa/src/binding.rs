@@ -95,9 +95,9 @@ pub struct BindingConfig {
     pub receptor_residues: Vec<usize>,
     /// 0-based residue indices for the ligand (used when `ligand_selection` is `None`).
     pub ligand_residues: Vec<usize>,
-    /// Optional general fragment selection for the receptor (overrides `receptor_residues`).
+    /// Optional general subset selection for the receptor (overrides `receptor_residues`).
     pub receptor_selection: Option<SubsetSelection>,
-    /// Optional general fragment selection for the ligand (overrides `ligand_residues`).
+    /// Optional general subset selection for the ligand (overrides `ligand_residues`).
     pub ligand_selection: Option<SubsetSelection>,
     /// Whether covalent bonds crossing between receptor and ligand are permitted.
     pub allow_covalent_cuts: bool,
@@ -220,10 +220,8 @@ fn reimage_complex(coords: &mut [[f64; 3]], bonds: &[Bond], box_dims: [f64; 3]) 
                     // Unwrap neighbor relative to current atom using minimum image
                     for d in 0..3 {
                         let diff = coords[neighbor][d] - coords[current][d];
-                        if diff > box_dims[d] * 0.5 {
-                            coords[neighbor][d] -= box_dims[d];
-                        } else if diff < -box_dims[d] * 0.5 {
-                            coords[neighbor][d] += box_dims[d];
+                        if diff.abs() > box_dims[d] * 0.5 {
+                            coords[neighbor][d] -= (diff / box_dims[d]).round() * box_dims[d];
                         }
                     }
                     queue.push_back(neighbor);
@@ -245,10 +243,8 @@ fn reimage_complex(coords: &mut [[f64; 3]], bonds: &[Bond], box_dims: [f64; 3]) 
         let mut shift = [0.0; 3];
         for d in 0..3 {
             let diff = comp_center[d] - ref_center[d];
-            if diff > box_dims[d] * 0.5 {
-                shift[d] = -box_dims[d];
-            } else if diff < -box_dims[d] * 0.5 {
-                shift[d] = box_dims[d];
+            if diff.abs() > box_dims[d] * 0.5 {
+                shift[d] = -(diff / box_dims[d]).round() * box_dims[d];
             }
         }
         for &atom in comp {
@@ -503,7 +499,15 @@ pub fn compute_binding_energy(
                             batch: &mut Vec<Vec<[f64; 3]>>|
      -> Result<(), String> {
         if pipeline.is_none() {
-            pipeline = Some(prepare_pipeline(complex_top, config, Some(&raw_coords))?);
+            let init_coords: std::borrow::Cow<'_, [[f64; 3]]> = match box_dims {
+                Some(b) if raw_coords.len() == complex_top.n_atoms() => {
+                    let mut reimaged = raw_coords.clone();
+                    reimage_complex(&mut reimaged, complex_top.bonds(), b);
+                    std::borrow::Cow::Owned(reimaged)
+                }
+                _ => std::borrow::Cow::Borrowed(&raw_coords),
+            };
+            pipeline = Some(prepare_pipeline(complex_top, config, Some(&init_coords))?);
         }
         let pipe = pipeline.as_ref().unwrap();
         let mut coords = pipe.sub.extract_frame_coords(&raw_coords)?;

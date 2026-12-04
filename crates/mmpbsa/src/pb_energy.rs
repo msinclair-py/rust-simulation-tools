@@ -434,15 +434,19 @@ pub fn compute_pb_energy(topology: &Topology, coords: &[[f64; 3]], params: &PbPa
     }
 }
 
-/// Compute PB polar solvation energy on `topology` or an optional fragment `selection`.
+/// Compute PB polar solvation energy on `topology` or an optional subset `selection`,
+/// returning `(energy, warnings)`.
 pub fn compute_pb_energy_subset(
     topology: &Topology,
     coords: &[[f64; 3]],
     params: &PbParams,
     selection: Option<&SubsetSelection>,
-) -> Result<PbEnergy, String> {
-    let (sub_top, sub_coords) = extract_single_subsystem(topology, coords, selection)?;
-    Ok(compute_pb_energy(&sub_top, &sub_coords, params))
+) -> Result<(PbEnergy, Vec<String>), String> {
+    let sub = extract_single_subsystem(topology, coords, selection)?;
+    Ok((
+        compute_pb_energy(&sub.topology, &sub.coords, params),
+        sub.warnings,
+    ))
 }
 
 /// Compute PB polar solvation energy, automatically stripping solvent if
@@ -457,7 +461,7 @@ pub fn compute_pb_energy_solvated(
     solute_residues: Option<&[usize]>,
 ) -> Result<PbEnergy, String> {
     let target = solute_residues.map(|r| SubsetSelection::Residues(r.to_vec()));
-    compute_pb_energy_subset(topology, coords, params, target.as_ref())
+    Ok(compute_pb_energy_subset(topology, coords, params, target.as_ref())?.0)
 }
 
 #[cfg(test)]

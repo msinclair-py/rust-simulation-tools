@@ -22,63 +22,70 @@ pub fn extract_coords_into(coords: &[[f64; 3]], atom_indices: &[usize], buf: &mu
     buf.extend(atom_indices.iter().map(|&i| coords[i]));
 }
 
-/// Extract a single subsystem `(sub_topology, sub_coords)` for optional `selection`.
+/// Extracted single-state [`Topology`], coordinates, and boundary covalent-cut warnings.
+pub struct SingleSubsystem<'a> {
+    pub topology: Cow<'a, Topology>,
+    pub coords: Cow<'a, [[f64; 3]]>,
+    pub warnings: Vec<String>,
+}
+
+/// Extract a single subsystem `(sub_topology, sub_coords, warnings)` for optional `selection`.
 ///
-/// When `selection` is `None`, validates coordinate length and borrows `topology` and `coords`.
-/// When `selection` is `Some`, canonicalizes selected atoms (so residues remain contiguous),
-/// extracts the sub-topology, and slices full-system coordinates (or accepts pre-sliced
-/// coordinates matching the selected atoms).
+/// Requires `coords.len() == topology.n_atoms()`. When `selection` is `Some`, canonicalizes
+/// selected atoms (so residues remain contiguous), extracts the sub-topology, slices
+/// full-system coordinates, and records a warning if covalent bonds to unselected atoms
+/// are severed.
 pub fn extract_single_subsystem<'a>(
     topology: &'a Topology,
     coords: &'a [[f64; 3]],
     selection: Option<&SubsetSelection>,
-) -> Result<(Cow<'a, Topology>, Cow<'a, [[f64; 3]]>), String> {
+) -> Result<SingleSubsystem<'a>, String> {
     let n_atoms = topology.n_atoms();
+    if coords.len() != n_atoms {
+        return Err(format!(
+            "Coordinate count ({}) does not match topology atom count ({n_atoms})",
+            coords.len()
+        ));
+    }
     let Some(target) = selection else {
-        if coords.len() != n_atoms {
-            return Err(format!(
-                "Coordinate count ({}) does not match topology atom count ({n_atoms})",
-                coords.len()
-            ));
-        }
-        return Ok((Cow::Borrowed(topology), Cow::Borrowed(coords)));
+        return Ok(SingleSubsystem {
+            topology: Cow::Borrowed(topology),
+            coords: Cow::Borrowed(coords),
+            warnings: Vec::new(),
+        });
     };
 
-    let ref_coords = (coords.len() == n_atoms).then_some(coords);
-    let raw_atoms = target.resolve_atoms(topology, ref_coords)?;
-    if raw_atoms.is_empty() {
+    let canonical_atoms = target.resolve_canonical(topology, Some(coords))?;
+    if canonical_atoms.is_empty() {
         return Err("Subset selection matched 0 atoms".to_string());
     }
-    let canonical_atoms: Vec<usize> = {
-        let set: BTreeSet<usize> = raw_atoms.iter().copied().collect();
-        set.into_iter().collect()
-    };
+
+    let mut in_subset = vec![false; n_atoms];
+    for &a in &canonical_atoms {
+        in_subset[a] = true;
+    }
+    let severed_bonds = topology
+        .bonds()
+        .iter()
+        .filter(|b| in_subset[b.i] != in_subset[b.j])
+        .count();
+    let mut warnings = Vec::new();
+    if severed_bonds > 0 {
+        let msg = format!(
+            "MM-PBSA: subset selection severs {severed_bonds} covalent bond(s) to unselected topology atoms; boundary bonded terms and 1-2/1-3/1-4 exclusions are omitted in single-state evaluation."
+        );
+        log::warn!("{msg}");
+        warnings.push(msg);
+    }
+
     let sub_top = topology.subset(&canonical_atoms)?;
+    let sub_coords = extract_coords(coords, &canonical_atoms);
 
-    let sub_coords = if coords.len() == n_atoms {
-        Cow::Owned(extract_coords(coords, &canonical_atoms))
-    } else if coords.len() == canonical_atoms.len() {
-        if raw_atoms == canonical_atoms {
-            Cow::Borrowed(coords)
-        } else {
-            let pos_in_raw: HashMap<usize, usize> =
-                raw_atoms.iter().enumerate().map(|(i, &a)| (a, i)).collect();
-            Cow::Owned(
-                canonical_atoms
-                    .iter()
-                    .map(|a| coords[pos_in_raw[a]])
-                    .collect(),
-            )
-        }
-    } else {
-        return Err(format!(
-            "Coordinate count ({}) does not match topology ({n_atoms}) or selected fragment ({} atoms)",
-            coords.len(),
-            canonical_atoms.len(),
-        ));
-    };
-
-    Ok((Cow::Owned(sub_top), sub_coords))
+    Ok(SingleSubsystem {
+        topology: Cow::Owned(sub_top),
+        coords: Cow::Owned(sub_coords),
+        warnings,
+    })
 }
 
 /// One solute residue's 0-based index in the original [`Topology`] paired with
@@ -263,7 +270,7 @@ pub(crate) fn build_complex_subsystem_targets(
     }
     if env_cuts > 0 {
         let msg = format!(
-            "MM-PBSA: excising fragment severs {env_cuts} covalent bond(s) to unselected topology atoms; internal bonded terms within the excised fragment cancel identically in 1-trajectory ΔG."
+            "MM-PBSA: excising subset severs {env_cuts} covalent bond(s) to unselected topology atoms; internal bonded terms within the excised subset cancel identically in 1-trajectory ΔG."
         );
         log::warn!("{msg}");
         warnings.push(msg);
@@ -427,10 +434,13 @@ mod tests {
         ];
 
         for target in &targets {
-            let mm = compute_mm_energy_subset(&topo, &coords, Some(target)).unwrap();
-            let gb = compute_gb_energy_subset(&topo, &coords, &gb_params, Some(target)).unwrap();
-            let sa = compute_sa_energy_subset(&topo, &coords, &sa_params, Some(target)).unwrap();
-            let pb = compute_pb_energy_subset(&topo, &coords, &pb_params, Some(target)).unwrap();
+            let (mm, _) = compute_mm_energy_subset(&topo, &coords, Some(target)).unwrap();
+            let (gb, _) =
+                compute_gb_energy_subset(&topo, &coords, &gb_params, Some(target)).unwrap();
+            let (sa, _) =
+                compute_sa_energy_subset(&topo, &coords, &sa_params, Some(target)).unwrap();
+            let (pb, _) =
+                compute_pb_energy_subset(&topo, &coords, &pb_params, Some(target)).unwrap();
 
             assert!((mm.total() - expected_mm.total()).abs() < 1e-10);
             assert!((gb.total - expected_gb.total).abs() < 1e-10);

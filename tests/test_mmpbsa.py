@@ -587,8 +587,8 @@ class TestSaParamsConfig:
         assert sa_large.total_sasa != sa_small.total_sasa
 
 
-class TestFragmentSelectionsAndCovalentCuts:
-    """Tests for fragment/Selection support, interleaved subset errors, and covalent cut guards."""
+class TestSubsetSelectionsAndCovalentCuts:
+    """Tests for subset/Selection support, interleaved subset errors, and covalent cut guards."""
 
     def test_extract_subtopology_rejects_interleaved_residue_atoms(self):
         topo = read_prmtop(str(SOLVATED_PEPTIDE_PRMTOP))
@@ -623,18 +623,23 @@ class TestFragmentSelectionsAndCovalentCuts:
         # Reverse atom list interleaves/permutes across residues 3 and 2; canonical resolver aligns both!
         reversed_atoms = list(reversed(atom_idx))
 
+        # Excising residues [2, 3] out of peptide chain 0..8 severs 2 covalent bonds -> emits RuntimeWarning!
         for kwargs in [
             {"selection": sel_obj},
             {"selection": "resid 3-4"},
             {"selection": reversed_atoms},
             {"residue_indices": target_res},
         ]:
-            assert compute_mm_energy(topo, coords, **kwargs).total() == pytest.approx(exp_mm, abs=1e-8)
-            assert compute_gb_energy(topo, coords, **kwargs).total == pytest.approx(exp_gb, abs=1e-8)
-            assert compute_sa_energy(topo, coords, **kwargs).total == pytest.approx(exp_sa, abs=1e-8)
-            assert compute_pb_energy(topo, coords, pb_params, **kwargs).total == pytest.approx(
-                exp_pb, abs=1e-8
-            )
+            with pytest.warns(RuntimeWarning, match="subset selection severs"):
+                assert compute_mm_energy(topo, coords, **kwargs).total() == pytest.approx(exp_mm, abs=1e-8)
+            with pytest.warns(RuntimeWarning, match="subset selection severs"):
+                assert compute_gb_energy(topo, coords, **kwargs).total == pytest.approx(exp_gb, abs=1e-8)
+            with pytest.warns(RuntimeWarning, match="subset selection severs"):
+                assert compute_sa_energy(topo, coords, **kwargs).total == pytest.approx(exp_sa, abs=1e-8)
+            with pytest.warns(RuntimeWarning, match="subset selection severs"):
+                assert compute_pb_energy(topo, coords, pb_params, **kwargs).total == pytest.approx(
+                    exp_pb, abs=1e-8
+                )
 
     def test_binding_and_decomposition_with_selections_residue_preservation_and_covalent_cuts(self):
         topo = read_prmtop(str(SOLVATED_PEPTIDE_PRMTOP))
@@ -676,13 +681,13 @@ class TestFragmentSelectionsAndCovalentCuts:
 
         # Pocket excision: non-adjacent residues [1] vs [5] have covalent cuts to [0, 2] and [4, 6],
         # NOT to each other, so allow_covalent_cuts=False succeeds and emits a RuntimeWarning!
-        with pytest.warns(RuntimeWarning, match="excising fragment severs"):
+        with pytest.warns(RuntimeWarning, match="excising subset severs"):
             excised = compute_binding_energy_single_frame(
                 topo, coords, receptor_selection="resid 2", ligand_selection="resid 6"
             )
         assert np.isfinite(excised.delta_total)
 
-        with pytest.warns(RuntimeWarning, match="excising fragment severs"):
+        with pytest.warns(RuntimeWarning, match="excising subset severs"):
             excised_decomp = decompose_binding_energy(
                 topo, coords, receptor_selection="resid 2", ligand_selection="resid 6"
             )

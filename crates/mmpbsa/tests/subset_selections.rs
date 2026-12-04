@@ -2,10 +2,12 @@ use rst_core::selection::{select_full, SubsetSelection};
 use rst_core::topology::{Atom, Bond, BondType, LjTable, Topology, TopologyBuilder};
 use rst_mmpbsa::binding::{
     compute_binding_energy, compute_binding_energy_single_frame, BindingConfig, SolvationMethod,
+    TrajectoryFormat,
 };
 use rst_mmpbsa::decomposition::decompose_binding_energy_selections;
-use rst_mmpbsa::gb_energy::GbParams;
-use rst_mmpbsa::sa_energy::SaParams;
+use rst_mmpbsa::gb_energy::{compute_gb_energy_subset, GbParams};
+use rst_mmpbsa::mm_energy::compute_mm_energy_subset;
+use rst_mmpbsa::sa_energy::{compute_sa_energy_subset, SaParams};
 
 /// Multi-residue topology with outer protein residues, a binding-pocket residue,
 /// a ligand residue, and explicit water:
@@ -116,6 +118,36 @@ fn binding_and_decomposition_accept_selections_and_preserve_original_residue_ind
     let got_traj = compute_binding_energy(&top, &mdcrd_path, &expr_cfg).unwrap();
     let _ = std::fs::remove_file(&mdcrd_path);
     assert!((got_traj.mean_delta_total - expected.delta_total).abs() < 1e-6);
+
+    // PBC-wrapped trajectory frame 0: shift LIG +50 Å across a 50 Å box boundary so raw distance > 50 Å,
+    // verifying `prepare_pipeline` reimages frame 0 BEFORE evaluating `within 6.0 of resname LIG`!
+    let pbc_mdcrd_path = std::env::temp_dir().join(format!(
+        "rst_mmpbsa_pbc_within_{}.mdcrd",
+        std::process::id()
+    ));
+    {
+        use std::fmt::Write;
+        let mut pbc_coords = coords.clone();
+        pbc_coords[8][0] += 50.0;
+        pbc_coords[9][0] += 50.0;
+        let mut out = String::from("pbc pocket mdcrd\n");
+        let flat: Vec<f64> = pbc_coords.iter().flat_map(|c| c.iter().copied()).collect();
+        for (idx, val) in flat.iter().enumerate() {
+            write!(out, "{val:8.3}").unwrap();
+            if (idx + 1) % 10 == 0 || idx + 1 == flat.len() {
+                out.push('\n');
+            }
+        }
+        writeln!(out, "{:8.3}{:8.3}{:8.3}", 50.0, 50.0, 50.0).unwrap();
+        std::fs::write(&pbc_mdcrd_path, out).unwrap();
+    }
+    let pbc_cfg = BindingConfig {
+        trajectory_format: TrajectoryFormat::Mdcrd { has_box: true },
+        ..expr_cfg.clone()
+    };
+    let got_pbc_traj = compute_binding_energy(&top, &pbc_mdcrd_path, &pbc_cfg).unwrap();
+    let _ = std::fs::remove_file(&pbc_mdcrd_path);
+    assert!((got_pbc_traj.mean_delta_total - expected.delta_total).abs() < 1e-6);
 
     // Decomposition preserves original non-zero-based residue indices (LEU = 2, LIG = 4, NOT 0 and 1!)
     let decomp = decompose_binding_energy_selections(
@@ -353,4 +385,26 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
         .sum();
     assert!((sum_sa - intra_frame.delta_sa).abs() < 1e-10);
     assert!((sum_polar - intra_frame.delta_polar).abs() < 1e-10);
+
+    // 5. Single-state subset evaluators warn when severing covalent bonds and stay silent on intact molecules.
+    let (_, mm_warn) =
+        compute_mm_energy_subset(&top, &coords, Some(&SubsetSelection::Residues(vec![2]))).unwrap();
+    assert_eq!(mm_warn.len(), 1);
+    assert!(mm_warn[0].contains("2 covalent bond"));
+    let (_, gb_warn) = compute_gb_energy_subset(
+        &top,
+        &coords,
+        &GbParams::default(),
+        Some(&SubsetSelection::Residues(vec![2])),
+    )
+    .unwrap();
+    assert_eq!(gb_warn.len(), 1);
+    let (_, sa_warn) = compute_sa_energy_subset(
+        &top,
+        &coords,
+        &SaParams::default(),
+        Some(&SubsetSelection::Residues(vec![4])),
+    )
+    .unwrap();
+    assert!(sa_warn.is_empty());
 }

@@ -151,7 +151,7 @@ print(f"Per-residue: {sasa['per_residue'].shape}")     # ndarray (n_residues,), 
 # Trajectory: total -> ndarray (n_frames,), per_residue -> list of per-frame dicts
 traj_sasa = compute_sasa_trajectory_from_topology(topo, trajectory)
 
-# Fragment SASA: isolated (default) or occluded by surrounding solute (in_context=True)
+# Subset SASA: isolated (default) or occluded by surrounding solute (in_context=True)
 protein_sasa = compute_sasa_from_topology(topo, coords, selection="protein")
 pocket_sasa = compute_sasa_from_topology(topo, coords, selection="resid 45-60", in_context=True)
 ```

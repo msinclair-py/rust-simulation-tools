@@ -267,36 +267,31 @@ fn decompose_binding_energy_impl(
     let total_delta_gb = complex_gb.total - rec_gb.total - lig_gb.total;
     let dielectric_factor =
         -0.5 * (1.0 / gb_params.solute_dielectric - 1.0 / gb_params.solvent_dielectric);
-    let mut rec_gb_weights: Vec<f64> = Vec::with_capacity(rec_sel.atom_indices.len());
-    let mut lig_gb_weights: Vec<f64> = Vec::with_capacity(lig_sel.atom_indices.len());
-    let mut total_weight = 0.0f64;
-
-    for (local_i, &global_i) in rec_sel.atom_indices.iter().enumerate() {
-        let q = q[global_i];
-        let self_complex = dielectric_factor * q * q / complex_gb.born_radii[global_i];
-        let self_isolated = dielectric_factor * q * q / rec_gb.born_radii[local_i];
-        let w = (self_complex - self_isolated).abs();
-        rec_gb_weights.push(w);
-        total_weight += w;
-    }
-    for (local_i, &global_i) in lig_sel.atom_indices.iter().enumerate() {
-        let q = q[global_i];
-        let self_complex = dielectric_factor * q * q / complex_gb.born_radii[global_i];
-        let self_isolated = dielectric_factor * q * q / lig_gb.born_radii[local_i];
-        let w = (self_complex - self_isolated).abs();
-        lig_gb_weights.push(w);
-        total_weight += w;
-    }
+    let born_weights = |atoms: &[usize], sub_radii: &[f64]| -> Vec<f64> {
+        atoms
+            .iter()
+            .enumerate()
+            .map(|(local_i, &global_i)| {
+                let qi = q[global_i];
+                let self_complex = dielectric_factor * qi * qi / complex_gb.born_radii[global_i];
+                let self_isolated = dielectric_factor * qi * qi / sub_radii[local_i];
+                (self_complex - self_isolated).abs()
+            })
+            .collect()
+    };
+    let rec_gb_weights = born_weights(&rec_sel.atom_indices, &rec_gb.born_radii);
+    let lig_gb_weights = born_weights(&lig_sel.atom_indices, &lig_gb.born_radii);
+    let total_weight: f64 = rec_gb_weights.iter().sum::<f64>() + lig_gb_weights.iter().sum::<f64>();
 
     if total_weight > 1e-20 {
-        for (local_i, &global_i) in rec_sel.atom_indices.iter().enumerate() {
-            rec_terms[atom_res[global_i]].polar +=
-                total_delta_gb * (rec_gb_weights[local_i] / total_weight);
-        }
-        for (local_i, &global_i) in lig_sel.atom_indices.iter().enumerate() {
-            lig_terms[atom_res[global_i]].polar +=
-                total_delta_gb * (lig_gb_weights[local_i] / total_weight);
-        }
+        let distribute_gb = |atoms: &[usize], weights: &[f64], terms: &mut [ResidueTerms]| {
+            for (local_i, &global_i) in atoms.iter().enumerate() {
+                terms[atom_res[global_i]].polar +=
+                    total_delta_gb * (weights[local_i] / total_weight);
+            }
+        };
+        distribute_gb(&rec_sel.atom_indices, &rec_gb_weights, &mut rec_terms);
+        distribute_gb(&lig_sel.atom_indices, &lig_gb_weights, &mut lig_terms);
     }
 
     let (complex_sa, rec_sa, lig_sa) = if let Some(pre) = precomputed {
@@ -309,14 +304,14 @@ fn decompose_binding_energy_impl(
         (complex_sa, rec_sa, lig_sa)
     };
 
-    for (local_i, &global_i) in rec_sel.atom_indices.iter().enumerate() {
-        let delta_sasa = complex_sa.per_atom_sasa[global_i] - rec_sa.per_atom_sasa[local_i];
-        rec_terms[atom_res[global_i]].sa += sa_params.surface_tension * delta_sasa;
-    }
-    for (local_i, &global_i) in lig_sel.atom_indices.iter().enumerate() {
-        let delta_sasa = complex_sa.per_atom_sasa[global_i] - lig_sa.per_atom_sasa[local_i];
-        lig_terms[atom_res[global_i]].sa += sa_params.surface_tension * delta_sasa;
-    }
+    let distribute_sa = |atoms: &[usize], sub_sasa: &[f64], terms: &mut [ResidueTerms]| {
+        for (local_i, &global_i) in atoms.iter().enumerate() {
+            let delta_sasa = complex_sa.per_atom_sasa[global_i] - sub_sasa[local_i];
+            terms[atom_res[global_i]].sa += sa_params.surface_tension * delta_sasa;
+        }
+    };
+    distribute_sa(&rec_sel.atom_indices, &rec_sa.per_atom_sasa, &mut rec_terms);
+    distribute_sa(&lig_sel.atom_indices, &lig_sa.per_atom_sasa, &mut lig_terms);
 
     Ok(DecompositionResult {
         receptor_residues: assemble_contributions(&sub.receptor, complex_top, &rec_terms),

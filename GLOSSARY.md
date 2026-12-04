@@ -34,4 +34,4 @@ _Avoid_: cluster, segment (when referring to PBC unwrapping units)
 
 **Subset selection**:
 A target subset of a Topology's atoms or residues — specified by atom indices, residue indices, a `Selection`, or a VMD expression (`SubsetSelection`) — evaluated in isolation or in complex context by SASA and MM-PBSA.
-_Avoid_: mask (except for AMBER restraint masks)
+_Avoid_: mask (except for AMBER restraint masks), fragment (when referring to a SASA or MM-PBSA subset selection)

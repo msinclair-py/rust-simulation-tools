@@ -66,7 +66,7 @@ for res in sorted(decomp.receptor_residues, key=lambda r: r.total())[:5]:
 ## Individual energy terms (lower level)
 
 ```python
-rst.compute_mm_energy(topo, coords, selection=None)        # -> MmEnergy (full or fragment)
+rst.compute_mm_energy(topo, coords, selection=None)        # -> MmEnergy (full or subset)
 rst.compute_gb_energy(topo, coords, gb, selection=None)    # -> GbEnergy
 rst.compute_pb_energy(topo, coords, pb, selection=None)    # -> PbEnergy
 rst.compute_sa_energy(topo, coords, sa, selection=None)    # -> SaEnergy

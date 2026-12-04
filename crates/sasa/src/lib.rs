@@ -44,25 +44,22 @@ impl Default for SasaConfig {
 
 /// Physical environment mode when evaluating SASA on a subset of atoms.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SasaMode {
+pub enum SasaMode<C = Vec<usize>> {
     /// Evaluate selected atoms in isolation, ignoring non-selected atoms.
     Isolated,
     /// Evaluate selected atoms while occluded by surrounding context atoms.
-    /// When `context_atoms` is `None`, the model's default context is used.
-    InContext { context_atoms: Option<Vec<usize>> },
+    /// When `context` is `None`, the model's default context is used.
+    InContext { context: Option<C> },
 }
 
-impl SasaMode {
+impl<C> SasaMode<C> {
     /// Construct a [`SasaMode`] from boolean/optional parameters, rejecting `context` when `!in_context`.
-    pub fn from_options(
-        in_context: bool,
-        context_atoms: Option<Vec<usize>>,
-    ) -> Result<Self, String> {
-        if !in_context && context_atoms.is_some() {
+    pub fn from_options(in_context: bool, context: Option<C>) -> Result<Self, String> {
+        if !in_context && context.is_some() {
             return Err("SASA context requires in_context=true".to_string());
         }
         Ok(if in_context {
-            Self::InContext { context_atoms }
+            Self::InContext { context }
         } else {
             Self::Isolated
         })
@@ -70,31 +67,7 @@ impl SasaMode {
 }
 
 /// Environment mode for [`Topology`]-backed SASA subset evaluation.
-#[derive(Debug, Clone)]
-pub enum TopologySasaMode {
-    /// Evaluate selected atoms in isolation, ignoring non-selected atoms.
-    Isolated,
-    /// Evaluate selected atoms while occluded by default solute context (`None`)
-    /// or an explicit [`SubsetSelection`] (`Some`).
-    InContext(Option<SubsetSelection>),
-}
-
-impl TopologySasaMode {
-    /// Construct from boolean/optional parameters, rejecting `context` when `!in_context`.
-    pub fn from_options(
-        in_context: bool,
-        context: Option<SubsetSelection>,
-    ) -> Result<Self, String> {
-        if !in_context && context.is_some() {
-            return Err("SASA context requires in_context=true".to_string());
-        }
-        Ok(if in_context {
-            Self::InContext(context)
-        } else {
-            Self::Isolated
-        })
-    }
-}
+pub type TopologySasaMode = SasaMode<SubsetSelection>;
 
 /// Target subset specification for array-backed SASA calls.
 #[derive(Debug, Clone)]
@@ -103,13 +76,6 @@ pub enum ArrayTarget {
     Atoms(Vec<usize>),
     /// 0-based residue IDs matched against `residue_indices`.
     Residues(Vec<usize>),
-}
-
-/// Subset + mode configuration for array-backed SASA calls.
-#[derive(Debug, Clone)]
-pub struct ArraySubset {
-    pub target: ArrayTarget,
-    pub mode: SasaMode,
 }
 
 /// Single-frame SASA result in Å².
@@ -274,7 +240,6 @@ pub fn generate_fibonacci_sphere(n_points: usize) -> Vec<[f64; 3]> {
 struct SubsetPlan {
     target_atoms: Vec<usize>,
     occluder_atoms: Vec<usize>,
-    isolated: bool,
 }
 
 /// Reusable Shrake-Rupley SASA evaluator for a molecular system.
@@ -333,7 +298,7 @@ impl SasaModel {
         model
     }
 
-    /// Create a SASA evaluator from a [`Topology`] with optional fragment targeting
+    /// Create a SASA evaluator from a [`Topology`] with optional subset selection
     /// and isolated vs. in-context occlusion.
     pub fn from_topology_selection(
         topology: &Topology,
@@ -344,8 +309,8 @@ impl SasaModel {
     ) -> Result<Self, String> {
         let model = Self::from_topology(topology, config);
         let Some(target_spec) = target else {
-            if matches!(mode, TopologySasaMode::InContext(Some(_))) {
-                return Err("SASA context requires a target selection".to_string());
+            if !matches!(mode, TopologySasaMode::Isolated) {
+                return Err("SASA in_context/context requires a target selection".to_string());
             }
             return Ok(model);
         };
@@ -355,12 +320,12 @@ impl SasaModel {
         }
         let sasa_mode = match mode {
             TopologySasaMode::Isolated => SasaMode::Isolated,
-            TopologySasaMode::InContext(ctx_opt) => {
-                let context_atoms = match ctx_opt {
+            TopologySasaMode::InContext { context: ctx_opt } => {
+                let context = match ctx_opt {
                     Some(ctx_spec) => Some(ctx_spec.resolve_canonical(topology, ref_coords)?),
                     None => None,
                 };
-                SasaMode::InContext { context_atoms }
+                SasaMode::InContext { context }
             }
         };
         model.with_subset(&target_atoms, sasa_mode)
@@ -384,11 +349,11 @@ impl SasaModel {
             }
         }
 
-        let (occluders, isolated) = match mode {
-            SasaMode::Isolated => (target_atoms.to_vec(), true),
-            SasaMode::InContext { context_atoms } => {
+        let occluders = match mode {
+            SasaMode::Isolated => target_atoms.to_vec(),
+            SasaMode::InContext { context } => {
                 let mut set: BTreeSet<usize> = target_atoms.iter().copied().collect();
-                match context_atoms {
+                match context {
                     Some(ctx) => {
                         for idx in ctx {
                             if idx >= n_atoms {
@@ -407,7 +372,7 @@ impl SasaModel {
                         }
                     }
                 }
-                (set.into_iter().collect(), false)
+                set.into_iter().collect()
             }
         };
 
@@ -419,7 +384,6 @@ impl SasaModel {
         self.subset = Some(SubsetPlan {
             target_atoms: target_atoms.to_vec(),
             occluder_atoms: occluders,
-            isolated,
         });
         Ok(self)
     }
@@ -488,24 +452,6 @@ impl SasaModel {
     pub fn per_atom(&self, coords: &[[f64; 3]]) -> Vec<f64> {
         match &self.subset {
             Some(plan) => {
-                if plan.isolated
-                    && coords.len() == plan.target_atoms.len()
-                    && coords.len() != self.radii.len()
-                {
-                    let sliced_radii: Vec<f64> =
-                        plan.target_atoms.iter().map(|&i| self.radii[i]).collect();
-                    let sliced_res: Vec<usize> = plan
-                        .target_atoms
-                        .iter()
-                        .map(|&i| self.residue_indices[i])
-                        .collect();
-                    return SasaModel::new(
-                        &sliced_radii,
-                        &sliced_res,
-                        SasaConfig::new(self.probe_radius, self.n_sphere_points),
-                    )
-                    .per_atom(coords);
-                }
                 let kdtree = KDTree::from_indices(coords, &plan.occluder_atoms);
                 plan.target_atoms
                     .par_iter()
@@ -571,23 +517,13 @@ impl SasaModel {
     fn validate_coords(&self, coords: &[[f64; 3]]) -> Result<(), String> {
         let n_model = self.radii.len();
         if coords.len() == n_model {
-            return Ok(());
+            Ok(())
+        } else {
+            Err(format!(
+                "Coordinate count ({}) does not match model atom count ({n_model})",
+                coords.len()
+            ))
         }
-        if let Some(ref plan) = self.subset {
-            if plan.isolated && coords.len() == plan.target_atoms.len() {
-                return Ok(());
-            }
-            if !plan.isolated {
-                return Err(format!(
-                    "In-context SASA requires full-system coordinates ({n_model} atoms), got {}",
-                    coords.len()
-                ));
-            }
-        }
-        Err(format!(
-            "Coordinate count ({}) does not match model atom count ({n_model})",
-            coords.len()
-        ))
     }
 
     /// Validated single-frame evaluation returning an error on coordinate count mismatch.
@@ -620,8 +556,12 @@ fn build_array_model(
     radii: &[f64],
     residue_indices: Option<&[usize]>,
     config: SasaConfig,
-    subset: Option<ArraySubset>,
+    target: Option<ArrayTarget>,
+    mode: SasaMode,
 ) -> Result<SasaModel, String> {
+    if matches!(target, Some(ArrayTarget::Residues(_))) && residue_indices.is_none() {
+        return Err("SASA target_residues requires residue_indices".to_string());
+    }
     let model = match residue_indices {
         Some(res) => {
             if res.len() != radii.len() {
@@ -635,16 +575,15 @@ fn build_array_model(
         }
         None => SasaModel::from_radii(radii, config),
     };
-    match subset {
-        None => Ok(model),
-        Some(ArraySubset {
-            target: ArrayTarget::Atoms(atoms),
-            mode,
-        }) => model.with_subset(&atoms, mode),
-        Some(ArraySubset {
-            target: ArrayTarget::Residues(residues),
-            mode,
-        }) => model.with_residue_subset(&residues, mode),
+    match target {
+        None => {
+            if !matches!(mode, SasaMode::Isolated) {
+                return Err("SASA in_context/context requires a target selection".to_string());
+            }
+            Ok(model)
+        }
+        Some(ArrayTarget::Atoms(atoms)) => model.with_subset(&atoms, mode),
+        Some(ArrayTarget::Residues(residues)) => model.with_residue_subset(&residues, mode),
     }
 }
 
@@ -654,9 +593,10 @@ pub fn evaluate_sasa(
     radii: &[f64],
     residue_indices: Option<&[usize]>,
     config: SasaConfig,
-    subset: Option<ArraySubset>,
+    target: Option<ArrayTarget>,
+    mode: SasaMode,
 ) -> Result<FrameSasa, String> {
-    build_array_model(radii, residue_indices, config, subset)?.try_evaluate(coords)
+    build_array_model(radii, residue_indices, config, target, mode)?.try_evaluate(coords)
 }
 
 /// Evaluate multi-frame SASA from explicit arrays with optional subset targeting.
@@ -665,13 +605,14 @@ pub fn evaluate_sasa_trajectory(
     radii: &[f64],
     residue_indices: &[usize],
     config: SasaConfig,
-    subset: Option<ArraySubset>,
+    target: Option<ArrayTarget>,
+    mode: SasaMode,
 ) -> Result<Vec<FrameSasa>, String> {
-    build_array_model(radii, Some(residue_indices), config, subset)?
+    build_array_model(radii, Some(residue_indices), config, target, mode)?
         .try_evaluate_trajectory(trajectory)
 }
 
-/// Evaluate single-frame SASA from a [`Topology`] with optional fragment selection and mode.
+/// Evaluate single-frame SASA from a [`Topology`] with optional subset selection and mode.
 pub fn compute_sasa_from_topology(
     topology: &Topology,
     coords: &[[f64; 3]],
@@ -684,7 +625,7 @@ pub fn compute_sasa_from_topology(
         .try_evaluate(coords)
 }
 
-/// Evaluate trajectory SASA from a [`Topology`] with optional fragment selection and mode.
+/// Evaluate trajectory SASA from a [`Topology`] with optional subset selection and mode.
 pub fn compute_sasa_trajectory_from_topology(
     topology: &Topology,
     trajectory: &[Vec<[f64; 3]>],
@@ -875,12 +816,7 @@ mod tests {
             .unwrap()
             .evaluate(&coords);
         let in_context = base
-            .with_subset(
-                &[1],
-                SasaMode::InContext {
-                    context_atoms: None,
-                },
-            )
+            .with_subset(&[1], SasaMode::InContext { context: None })
             .unwrap()
             .evaluate(&coords);
 
@@ -953,7 +889,7 @@ mod tests {
             &coords,
             cfg,
             Some(&SubsetSelection::Residues(vec![0])),
-            TopologySasaMode::InContext(None),
+            TopologySasaMode::InContext { context: None },
         )
         .unwrap();
 
@@ -964,7 +900,9 @@ mod tests {
             Some(&SubsetSelection::Expr(
                 "within 4.0 of resname LIG and resname ALA".into(),
             )),
-            TopologySasaMode::InContext(Some(SubsetSelection::Expr("all".into()))),
+            TopologySasaMode::InContext {
+                context: Some(SubsetSelection::Expr("all".into())),
+            },
         )
         .unwrap();
 
@@ -972,6 +910,33 @@ mod tests {
             TopologySasaMode::from_options(false, Some(SubsetSelection::Expr("all".into())))
                 .is_err()
         );
+        // in_context=true without a target selection must be rejected rather than silently evaluating solvent.
+        assert!(compute_sasa_from_topology(
+            &topo,
+            &coords,
+            cfg,
+            None,
+            TopologySasaMode::InContext { context: None },
+        )
+        .is_err());
+        assert!(evaluate_sasa(
+            &coords,
+            &[1.7, 1.7, 1.7, 1.7],
+            None,
+            cfg,
+            None,
+            SasaMode::InContext { context: None },
+        )
+        .is_err());
+        assert!(evaluate_sasa(
+            &coords,
+            &[1.7, 1.7, 1.7, 1.7],
+            None,
+            cfg,
+            Some(ArrayTarget::Residues(vec![0])),
+            SasaMode::Isolated,
+        )
+        .is_err());
 
         let full_sphere = 4.0 * std::f64::consts::PI * r_ext * r_ext;
         let one_cap_occluded = 3.0 * std::f64::consts::PI * r_ext * r_ext;

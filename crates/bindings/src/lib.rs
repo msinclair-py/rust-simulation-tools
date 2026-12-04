@@ -124,7 +124,7 @@ pub(crate) fn extract_atom_target(obj: &Bound<'_, PyAny>, name: &str) -> PyResul
     }
 }
 
-pub(crate) fn extract_optional_fragment_target(
+pub(crate) fn extract_optional_subset_selection(
     selection: Option<&Bound<'_, PyAny>>,
     residue_indices: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Option<SubsetSelection>> {
@@ -1587,15 +1587,17 @@ fn extract_partner_target(
 #[pyfunction]
 #[pyo3(name = "compute_mm_energy", signature = (topology, coords, selection=None, residue_indices=None))]
 fn compute_mm_energy_py(
+    py: Python<'_>,
     topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     selection: Option<&Bound<'_, PyAny>>,
     residue_indices: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyMmEnergy> {
     let coords_vec = array2_to_coords(&coords.as_array());
-    let target = extract_optional_fragment_target(selection, residue_indices)?;
-    let inner = compute_mm_energy_subset(&topology.inner, &coords_vec, target.as_ref())
+    let target = extract_optional_subset_selection(selection, residue_indices)?;
+    let (inner, warnings) = compute_mm_energy_subset(&topology.inner, &coords_vec, target.as_ref())
         .map_err(PyValueError::new_err)?;
+    emit_py_warnings(py, &warnings)?;
     Ok(PyMmEnergy { inner })
 }
 
@@ -1604,6 +1606,7 @@ fn compute_mm_energy_py(
 #[pyfunction]
 #[pyo3(name = "compute_gb_energy", signature = (topology, coords, gb_params=None, selection=None, residue_indices=None))]
 fn compute_gb_energy_py(
+    py: Python<'_>,
     topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     gb_params: Option<&PyGbParams>,
@@ -1612,10 +1615,11 @@ fn compute_gb_energy_py(
 ) -> PyResult<PyGbEnergy> {
     let coords_vec = array2_to_coords(&coords.as_array());
     let params = gb_params.map(|p| p.inner.clone()).unwrap_or_default();
-    let target = extract_optional_fragment_target(selection, residue_indices)?;
-    let inner =
+    let target = extract_optional_subset_selection(selection, residue_indices)?;
+    let (inner, warnings) =
         gb_energy::compute_gb_energy_subset(&topology.inner, &coords_vec, &params, target.as_ref())
             .map_err(PyValueError::new_err)?;
+    emit_py_warnings(py, &warnings)?;
     Ok(PyGbEnergy { inner })
 }
 
@@ -1624,6 +1628,7 @@ fn compute_gb_energy_py(
 #[pyfunction]
 #[pyo3(name = "compute_sa_energy", signature = (topology, coords, sa_params=None, selection=None, residue_indices=None))]
 fn compute_sa_energy_py(
+    py: Python<'_>,
     topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     sa_params: Option<&PySaParams>,
@@ -1632,10 +1637,11 @@ fn compute_sa_energy_py(
 ) -> PyResult<PySaEnergy> {
     let coords_vec = array2_to_coords(&coords.as_array());
     let params = sa_params.map(|p| p.inner.clone()).unwrap_or_default();
-    let target = extract_optional_fragment_target(selection, residue_indices)?;
-    let inner =
+    let target = extract_optional_subset_selection(selection, residue_indices)?;
+    let (inner, warnings) =
         sa_energy::compute_sa_energy_subset(&topology.inner, &coords_vec, &params, target.as_ref())
             .map_err(PyValueError::new_err)?;
+    emit_py_warnings(py, &warnings)?;
     Ok(PySaEnergy { inner })
 }
 
@@ -1824,6 +1830,7 @@ impl PyPbEnergy {
 #[pyfunction]
 #[pyo3(name = "compute_pb_energy", signature = (topology, coords, pb_params=None, solute_residues=None, selection=None, residue_indices=None))]
 fn compute_pb_energy_py(
+    py: Python<'_>,
     topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     pb_params: Option<&PyPbParams>,
@@ -1838,10 +1845,11 @@ fn compute_pb_energy_py(
     }
     let coords_vec = array2_to_coords(&coords.as_array());
     let params = pb_params.map(|p| p.inner.clone()).unwrap_or_default();
-    let target = extract_optional_fragment_target(selection, solute_residues.or(residue_indices))?;
-    let inner =
+    let target = extract_optional_subset_selection(selection, solute_residues.or(residue_indices))?;
+    let (inner, warnings) =
         pb_energy::compute_pb_energy_subset(&topology.inner, &coords_vec, &params, target.as_ref())
             .map_err(PyValueError::new_err)?;
+    emit_py_warnings(py, &warnings)?;
     Ok(PyPbEnergy { inner })
 }
 

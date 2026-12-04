@@ -359,15 +359,19 @@ pub fn compute_gb_energy(topology: &Topology, coords: &[[f64; 3]], params: &GbPa
     GbEnergy { total, born_radii }
 }
 
-/// Compute GB solvation energy on `topology` or an optional fragment `selection`.
+/// Compute GB solvation energy on `topology` or an optional subset `selection`,
+/// returning `(energy, warnings)`.
 pub fn compute_gb_energy_subset(
     topology: &Topology,
     coords: &[[f64; 3]],
     params: &GbParams,
     selection: Option<&SubsetSelection>,
-) -> Result<GbEnergy, String> {
-    let (sub_top, sub_coords) = extract_single_subsystem(topology, coords, selection)?;
-    Ok(compute_gb_energy(&sub_top, &sub_coords, params))
+) -> Result<(GbEnergy, Vec<String>), String> {
+    let sub = extract_single_subsystem(topology, coords, selection)?;
+    Ok((
+        compute_gb_energy(&sub.topology, &sub.coords, params),
+        sub.warnings,
+    ))
 }
 
 /// Compute GB energy with optional Born radii caching.

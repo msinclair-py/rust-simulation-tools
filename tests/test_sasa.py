@@ -486,8 +486,8 @@ class TestTopologySasa:
                     direct["per_residue"][frame_idx][res_idx]
                 )
 
-    def test_fragment_sasa_isolated_vs_in_context_and_solvent_stripping(self, tmp_path):
-        """Fragment SASA supports Selection, VMD str, atom/residue indices, and isolated vs occluded modes."""
+    def test_subset_sasa_isolated_vs_in_context_and_solvent_stripping(self, tmp_path):
+        """Subset SASA supports Selection, VMD str, atom/residue indices, and isolated vs occluded modes."""
         pointers = [0] * 28
         pointers[0] = 4   # NATOM
         pointers[1] = 1   # NTYPES
@@ -553,6 +553,8 @@ ALA LIG WAT Na+
 
         with pytest.raises(ValueError, match="in_context"):
             compute_sasa_from_topology(topo, coords, selection=lig_sel, in_context=False, context="all")
+        with pytest.raises(ValueError, match="target selection"):
+            compute_sasa_from_topology(topo, coords, in_context=True)
 
         # In-context on ALA: occluded by LIG (3π R²), NOT by WAT or Na+!
         occ = compute_sasa_from_topology(
@@ -567,7 +569,7 @@ ALA LIG WAT Na+
         )
         assert occ_all["total"] < one_cap_occluded * 0.7
 
-        # Trajectory fragment SASA (2 frames: close vs separated)
+        # Trajectory subset SASA (2 frames: close vs separated)
         far_coords = coords.copy()
         far_coords[1] = [100.0, 0.0, 0.0]
         traj = np.stack([coords, far_coords])
@@ -583,12 +585,25 @@ ALA LIG WAT Na+
         arr_iso = calculate_total_sasa(
             coords, np.full(4, 1.7), selection=lig_sel, in_context=False, n_sphere_points=2000
         )
+        arr_total_res = calculate_total_sasa(
+            coords,
+            np.full(4, 1.7),
+            residue_indices=np.arange(4),
+            target_residues=[0],
+            in_context=True,
+            context=[1],
+            n_sphere_points=2000,
+        )
         arr_occ = calculate_sasa(
             coords, np.full(4, 1.7), np.arange(4), target_residues=[0], in_context=True, context=[1], n_sphere_points=2000
         )
         assert arr_iso == pytest.approx(full_sphere, rel=0.015)
+        assert arr_total_res == pytest.approx(one_cap_occluded, rel=0.015)
         assert arr_occ["total"] == pytest.approx(one_cap_occluded, rel=0.015)
         assert arr_occ["per_residue"].shape == (4,)
+
+        with pytest.raises(ValueError, match="target selection"):
+            calculate_total_sasa(coords, np.full(4, 1.7), in_context=True)
 
 
 if __name__ == "__main__":

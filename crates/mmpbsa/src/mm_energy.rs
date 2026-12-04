@@ -1,4 +1,4 @@
-//! Molecular mechanics energy evaluation for a [`Topology`] or fragment subset.
+//! Molecular mechanics energy evaluation for a [`Topology`] or subset selection.
 
 use crate::subsystem::extract_single_subsystem;
 use rst_core::selection::SubsetSelection;
@@ -10,12 +10,13 @@ pub fn compute_mm_energy(topology: &Topology, coords: &[[f64; 3]]) -> MmEnergy {
     MmModel::new(topology).energy(topology, coords)
 }
 
-/// Evaluate molecular mechanics energy on `topology` or an optional fragment `selection`.
+/// Evaluate molecular mechanics energy on `topology` or an optional subset `selection`,
+/// returning `(energy, warnings)`.
 pub fn compute_mm_energy_subset(
     topology: &Topology,
     coords: &[[f64; 3]],
     selection: Option<&SubsetSelection>,
-) -> Result<MmEnergy, String> {
-    let (sub_top, sub_coords) = extract_single_subsystem(topology, coords, selection)?;
-    Ok(compute_mm_energy(&sub_top, &sub_coords))
+) -> Result<(MmEnergy, Vec<String>), String> {
+    let sub = extract_single_subsystem(topology, coords, selection)?;
+    Ok((compute_mm_energy(&sub.topology, &sub.coords), sub.warnings))
 }

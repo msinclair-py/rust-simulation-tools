@@ -74,15 +74,19 @@ pub fn compute_sa_energy(topology: &Topology, coords: &[[f64; 3]], params: &SaPa
     }
 }
 
-/// Compute SA non-polar solvation energy on `topology` or an optional fragment `selection`.
+/// Compute SA non-polar solvation energy on `topology` or an optional subset `selection`,
+/// returning `(energy, warnings)`.
 pub fn compute_sa_energy_subset(
     topology: &Topology,
     coords: &[[f64; 3]],
     params: &SaParams,
     selection: Option<&SubsetSelection>,
-) -> Result<SaEnergy, String> {
-    let (sub_top, sub_coords) = extract_single_subsystem(topology, coords, selection)?;
-    Ok(compute_sa_energy(&sub_top, &sub_coords, params))
+) -> Result<(SaEnergy, Vec<String>), String> {
+    let sub = extract_single_subsystem(topology, coords, selection)?;
+    Ok((
+        compute_sa_energy(&sub.topology, &sub.coords, params),
+        sub.warnings,
+    ))
 }
 
 #[cfg(test)]

@@ -127,13 +127,33 @@ pub fn fragment_indices_from_topology(topology: &Topology) -> Vec<usize> {
     fragments
 }
 
+struct SpanningForest {
+    anchors: Vec<usize>,
+    edges: Vec<(usize, usize)>,
+    /// Multi-component groups sharing a single `fragment_indices` ID when `topology` is present,
+    /// assembled in frame 0 by centroid minimum-image around `components[0]`.
+    complex_groups: Vec<Vec<Vec<usize>>>,
+}
+
+fn geometric_center(coords: &[[f64; 3]], atoms: &[usize]) -> [f64; 3] {
+    let inv_n = 1.0 / (atoms.len() as f64);
+    let mut c = [0.0; 3];
+    for &a in atoms {
+        c[0] += coords[a][0];
+        c[1] += coords[a][1];
+        c[2] += coords[a][2];
+    }
+    [c[0] * inv_n, c[1] * inv_n, c[2] * inv_n]
+}
+
 fn build_spanning_forest(
     num_atoms: usize,
     fragment_indices: Option<&[usize]>,
     topology: Option<&Topology>,
-) -> (Vec<usize>, Vec<(usize, usize)>) {
+) -> SpanningForest {
     let mut anchors = Vec::new();
     let mut edges = Vec::new();
+    let mut complex_groups = Vec::new();
 
     match (fragment_indices, topology) {
         (None, None) => {
@@ -179,29 +199,38 @@ fn build_spanning_forest(
             }
             let mut visited = vec![false; num_atoms];
             for group in groups {
-                let primary_anchor = group[0];
-                let target_frag = frags[primary_anchor];
-                anchors.push(primary_anchor);
+                let target_frag = frags[group[0]];
+                let mut components = Vec::new();
                 for &start in &group {
                     if visited[start] {
                         continue;
                     }
-                    if start != primary_anchor {
-                        edges.push((primary_anchor, start));
-                    }
+                    anchors.push(start);
+                    let mut comp = vec![start];
                     bfs_component(
                         start,
                         &adj,
                         &mut visited,
                         |v| frags[v] == target_frag,
-                        |u, v| edges.push((u, v)),
+                        |u, v| {
+                            edges.push((u, v));
+                            comp.push(v);
+                        },
                     );
+                    components.push(comp);
+                }
+                if components.len() > 1 {
+                    complex_groups.push(components);
                 }
             }
         }
     }
 
-    (anchors, edges)
+    SpanningForest {
+        anchors,
+        edges,
+        complex_groups,
+    }
 }
 
 #[inline]
@@ -268,16 +297,32 @@ pub fn unwrap_system(
         }
     }
 
-    let (anchors, edges) = build_spanning_forest(num_atoms, fragment_indices, topology);
+    let forest = build_spanning_forest(num_atoms, fragment_indices, topology);
     let mut result = Vec::with_capacity(num_frames);
 
-    // Frame 0: make each fragment whole using minimum-image shifts.
+    // Frame 0: make each bonded component whole using minimum-image shifts, then assemble
+    // multi-component fragments by centroid minimum-image around their primary component.
     let mut frame0 = trajectory[0].clone();
     let box0 = &box_dimensions[0];
-    for &(parent, child) in &edges {
+    for &(parent, child) in &forest.edges {
         for d in 0..3 {
             let diff = frame0[child][d] - frame0[parent][d];
             frame0[child][d] += nearest_image_shift(diff, box0[d]);
+        }
+    }
+    for components in &forest.complex_groups {
+        let ref_center = geometric_center(&frame0, &components[0]);
+        for comp in &components[1..] {
+            let comp_center = geometric_center(&frame0, comp);
+            let mut shift = [0.0; 3];
+            for d in 0..3 {
+                shift[d] = nearest_image_shift(comp_center[d] - ref_center[d], box0[d]);
+            }
+            for &atom in comp {
+                frame0[atom][0] += shift[0];
+                frame0[atom][1] += shift[1];
+                frame0[atom][2] += shift[2];
+            }
         }
     }
     result.push(frame0);
@@ -292,14 +337,14 @@ pub fn unwrap_system(
         let curr_raw = &trajectory[frame_idx];
         let mut frame = vec![[0.0; 3]; num_atoms];
 
-        for &anchor in &anchors {
+        for &anchor in &forest.anchors {
             for d in 0..3 {
                 let raw_delta = curr_raw[anchor][d] - prev_raw[anchor][d];
                 let step = raw_delta + nearest_image_shift(raw_delta, box_dims[d]);
                 frame[anchor][d] = prev_unwrapped[anchor][d] + step;
             }
         }
-        for &(parent, child) in &edges {
+        for &(parent, child) in &forest.edges {
             for d in 0..3 {
                 let dr_prev = prev_unwrapped[child][d] - prev_unwrapped[parent][d];
                 let dr_raw = curr_raw[child][d] - curr_raw[parent][d];
@@ -446,5 +491,91 @@ mod tests {
                 frame[1][0] - frame[0][0]
             );
         }
+    }
+
+    #[test]
+    fn unwrap_system_preserves_elongated_receptor_ligand_complex_via_centroid_assembly() {
+        use crate::topology::{Atom, Bond, BondType, LjTable, TopologyBuilder};
+
+        // Elongated 5-atom chain spanning x = 3..47 Å (centroid = 25 Å) in a 70 Å box,
+        // plus a 2-atom ligand bound near the C-terminus at x = 46..48 Å (centroid = 47 Å).
+        // Note: 46 - 3 = 43 > 35 (half-box), so anchor-to-anchor linking would wrongly shift
+        // the ligand by -70 Å out of the pocket; centroid linking (47 - 25 = 22 <= 35) keeps it intact!
+        let mut b = TopologyBuilder::new("elongated_complex");
+        b.set_lj_table(LjTable::from_rmin_half_epsilon(&[(1.7, 0.1)]));
+        let bt = b.add_bond_type(BondType { k: 300.0, r0: 11.0 });
+        b.add_residue("PRO");
+        for i in 0..5 {
+            b.add_atom(Atom {
+                name: format!("C{i}"),
+                amber_type: "C".into(),
+                lj_type: 0,
+                charge: 0.0,
+                atomic_number: 6,
+                mass: 12.0,
+                radius: 1.7,
+                screen: 0.72,
+            });
+            if i > 0 {
+                b.add_bond(Bond {
+                    i: i - 1,
+                    j: i,
+                    ty: bt,
+                });
+            }
+        }
+        b.add_residue("LIG");
+        for i in 0..2 {
+            b.add_atom(Atom {
+                name: format!("L{i}"),
+                amber_type: "C".into(),
+                lj_type: 0,
+                charge: 0.0,
+                atomic_number: 6,
+                mass: 12.0,
+                radius: 1.7,
+                screen: 0.72,
+            });
+        }
+        b.add_bond(Bond { i: 5, j: 6, ty: bt });
+        let topo = b.build().unwrap();
+
+        let intact = vec![vec![
+            [3.0, 0.0, 0.0],
+            [14.0, 0.0, 0.0],
+            [25.0, 0.0, 0.0],
+            [36.0, 0.0, 0.0],
+            [47.0, 0.0, 0.0],
+            [46.0, 2.0, 0.0],
+            [48.0, 2.0, 0.0],
+        ]];
+        let boxes = vec![[70.0, 70.0, 70.0]];
+        let same_complex = [0usize; 7];
+
+        let out_intact = unwrap_system(&intact, &boxes, Some(&same_complex), Some(&topo)).unwrap();
+        assert!((out_intact[0][5][0] - 46.0).abs() < 1e-12);
+        assert!((out_intact[0][6][0] - 48.0).abs() < 1e-12);
+
+        // Also verify when complex is shifted +25 Å so ligand wraps across x = 70 Å to [1.0, 3.0]:
+        // receptor unwrapped = [28, 39, 50, 61, 72] (centroid 50), ligand wrapped = [1, 3] (centroid 2 -> +70 => [71, 73]).
+        let wrapped_across_box = vec![vec![
+            [28.0, 0.0, 0.0],
+            [39.0, 0.0, 0.0],
+            [50.0, 0.0, 0.0],
+            [61.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [3.0, 2.0, 0.0],
+        ]];
+        let out_wrapped = unwrap_system(
+            &wrapped_across_box,
+            &boxes,
+            Some(&same_complex),
+            Some(&topo),
+        )
+        .unwrap();
+        assert!((out_wrapped[0][4][0] - 72.0).abs() < 1e-12);
+        assert!((out_wrapped[0][5][0] - 71.0).abs() < 1e-12);
+        assert!((out_wrapped[0][6][0] - 73.0).abs() < 1e-12);
     }
 }
