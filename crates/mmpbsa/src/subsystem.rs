@@ -1,27 +1,37 @@
-//! Coordinate and sub-topology extraction for receptor/ligand subsystems.
+//! Coordinate and sub-topology extraction for single-state and receptor/ligand subsystems.
 //!
-//! Explicit water and mobile counterion residues (per [`rst_core::residues`])
-//! are stripped from `receptor_residues` and `ligand_residues` before
-//! constructing the effective complex [`Topology`].
+//! Explicit water and mobile counterion residues (per [`rst_core::residues::is_solute_residue`])
+//! are stripped from receptor and ligand selections before constructing the effective
+//! complex [`Topology`].
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use rst_core::residues::{is_mobile_ion_residue, is_water_residue};
-use rst_core::selection::FragmentTarget;
+use rst_core::residues::is_solute_residue;
+use rst_core::selection::SubsetSelection;
 use rst_core::topology::{AtomSelection, Topology};
-use rst_mm::{MmEnergy, MmModel};
+
+/// Extract coordinates for a subset of atoms.
+pub fn extract_coords(coords: &[[f64; 3]], atom_indices: &[usize]) -> Vec<[f64; 3]> {
+    atom_indices.iter().map(|&i| coords[i]).collect()
+}
+
+/// Extract coordinates into an existing buffer, avoiding allocation.
+pub fn extract_coords_into(coords: &[[f64; 3]], atom_indices: &[usize], buf: &mut Vec<[f64; 3]>) {
+    buf.clear();
+    buf.extend(atom_indices.iter().map(|&i| coords[i]));
+}
 
 /// Extract a single subsystem `(sub_topology, sub_coords)` for optional `selection`.
 ///
 /// When `selection` is `None`, validates coordinate length and borrows `topology` and `coords`.
 /// When `selection` is `Some`, canonicalizes selected atoms (so residues remain contiguous),
 /// extracts the sub-topology, and slices full-system coordinates (or accepts pre-sliced
-/// coordinates when input atom order is already ascending).
+/// coordinates matching the selected atoms).
 pub fn extract_single_subsystem<'a>(
     topology: &'a Topology,
     coords: &'a [[f64; 3]],
-    selection: Option<&FragmentTarget>,
+    selection: Option<&SubsetSelection>,
 ) -> Result<(Cow<'a, Topology>, Cow<'a, [[f64; 3]]>), String> {
     let n_atoms = topology.n_atoms();
     let Some(target) = selection else {
@@ -37,7 +47,7 @@ pub fn extract_single_subsystem<'a>(
     let ref_coords = (coords.len() == n_atoms).then_some(coords);
     let raw_atoms = target.resolve_atoms(topology, ref_coords)?;
     if raw_atoms.is_empty() {
-        return Err("Fragment selection matched 0 atoms".to_string());
+        return Err("Subset selection matched 0 atoms".to_string());
     }
     let canonical_atoms: Vec<usize> = {
         let set: BTreeSet<usize> = raw_atoms.iter().copied().collect();
@@ -71,28 +81,6 @@ pub fn extract_single_subsystem<'a>(
     Ok((Cow::Owned(sub_top), sub_coords))
 }
 
-/// Evaluate molecular mechanics energy on `topology` or an optional fragment `selection`.
-pub fn compute_mm_energy_subset(
-    topology: &Topology,
-    coords: &[[f64; 3]],
-    selection: Option<&FragmentTarget>,
-) -> Result<MmEnergy, String> {
-    let (sub_top, sub_coords) = extract_single_subsystem(topology, coords, selection)?;
-    Ok(MmModel::new(&sub_top).energy(&sub_top, &sub_coords))
-}
-
-/// Extract coordinates for a subset of atoms.
-pub fn extract_coords(coords: &[[f64; 3]], atom_indices: &[usize]) -> Vec<[f64; 3]> {
-    atom_indices.iter().map(|&i| coords[i]).collect()
-}
-
-/// Extract coordinates into an existing buffer, avoiding allocation.
-/// Buffer is resized if necessary but retains capacity between calls.
-pub fn extract_coords_into(coords: &[[f64; 3]], atom_indices: &[usize], buf: &mut Vec<[f64; 3]>) {
-    buf.clear();
-    buf.extend(atom_indices.iter().map(|&i| coords[i]));
-}
-
 /// One solute residue's 0-based index in the original [`Topology`] paired with
 /// its 0-based index in the extracted complex [`Topology`].
 #[derive(Debug, Clone, Copy)]
@@ -117,6 +105,7 @@ pub(crate) struct ComplexSubsystem {
     pub complex_atom_indices: Option<Vec<usize>>,
     pub receptor: PartnerSubsystem,
     pub ligand: PartnerSubsystem,
+    pub warnings: Vec<String>,
 }
 
 impl ComplexSubsystem {
@@ -153,7 +142,7 @@ impl ComplexSubsystem {
 
 fn resolve_partner_solute(
     topology: &Topology,
-    target: &FragmentTarget,
+    target: &SubsetSelection,
     ref_coords: Option<&[[f64; 3]]>,
     role: &str,
 ) -> Result<(Vec<usize>, Vec<usize>), String> {
@@ -165,10 +154,7 @@ fn resolve_partner_solute(
     let labels = topology.residue_labels();
     let kept_atoms: Vec<usize> = raw_atoms
         .into_iter()
-        .filter(|&a| {
-            let label = &labels[atom_res[a]];
-            !is_water_residue(label) && !is_mobile_ion_residue(label)
-        })
+        .filter(|&a| is_solute_residue(&labels[atom_res[a]]))
         .collect();
     if kept_atoms.is_empty() {
         return Err(format!(
@@ -177,12 +163,11 @@ fn resolve_partner_solute(
     }
 
     let ordered_residues: Vec<usize> = match target {
-        FragmentTarget::Residues(residues) => {
-            let mut seen = std::collections::HashSet::new();
+        SubsetSelection::Residues(residues) => {
+            let mut seen = HashSet::new();
             let mut out = Vec::new();
             for &r in residues {
-                let label = &labels[r];
-                if !is_water_residue(label) && !is_mobile_ion_residue(label) && seen.insert(r) {
+                if is_solute_residue(&labels[r]) && seen.insert(r) {
                     out.push(r);
                 }
             }
@@ -195,28 +180,6 @@ fn resolve_partner_solute(
     };
 
     Ok((kept_atoms, ordered_residues))
-}
-
-fn build_atom_selection(complex_top: &Topology, complex_atoms: Vec<usize>) -> AtomSelection {
-    let atom_res = complex_top.atom_residue_indices();
-    let labels = complex_top.residue_labels();
-    let mut residue_offsets = Vec::new();
-    let mut residue_labels = Vec::new();
-    let mut last_res = None;
-    for (pos, &a) in complex_atoms.iter().enumerate() {
-        let r = atom_res[a];
-        if last_res != Some(r) {
-            residue_offsets.push(pos);
-            residue_labels.push(labels[r].clone());
-            last_res = Some(r);
-        }
-    }
-    residue_offsets.push(complex_atoms.len());
-    AtomSelection {
-        atom_indices: complex_atoms,
-        residue_offsets,
-        residue_labels,
-    }
 }
 
 fn build_partner_from_atoms(
@@ -237,14 +200,14 @@ fn build_partner_from_atoms(
             complex: orig_to_complex_res.map_or(original, |m| m[&original]),
         })
         .collect();
-    let sel = build_atom_selection(complex_top, complex_atoms);
+    let sel = complex_top.atom_selection_from_atoms(complex_atoms);
     PartnerSubsystem { sel, residues }
 }
 
 pub(crate) fn build_complex_subsystem_targets(
     topology: &Topology,
-    receptor_target: &FragmentTarget,
-    ligand_target: &FragmentTarget,
+    receptor_target: &SubsetSelection,
+    ligand_target: &SubsetSelection,
     ref_coords: Option<&[[f64; 3]]>,
     allow_covalent_cuts: bool,
 ) -> Result<ComplexSubsystem, String> {
@@ -254,13 +217,13 @@ pub(crate) fn build_complex_subsystem_targets(
     let (lig_atoms, lig_residues) =
         resolve_partner_solute(topology, ligand_target, ref_coords, "ligand")?;
 
-    let rec_set: std::collections::HashSet<usize> = rec_atoms.iter().copied().collect();
-    let lig_set: std::collections::HashSet<usize> = lig_atoms.iter().copied().collect();
+    let rec_set: HashSet<usize> = rec_atoms.iter().copied().collect();
+    let lig_set: HashSet<usize> = lig_atoms.iter().copied().collect();
     if rec_atoms.iter().any(|a| lig_set.contains(a)) {
         return Err("Receptor and ligand selections overlap (share atoms)".to_string());
     }
 
-    let mut partner_cuts = 0usize;
+    let mut partner_bonds = 0usize;
     let mut env_cuts = 0usize;
     for b in topology.bonds() {
         let i_rec = rec_set.contains(&b.i);
@@ -268,26 +231,42 @@ pub(crate) fn build_complex_subsystem_targets(
         let i_lig = lig_set.contains(&b.i);
         let j_lig = lig_set.contains(&b.j);
         if (i_rec && j_lig) || (i_lig && j_rec) {
-            partner_cuts += 1;
+            partner_bonds += 1;
         } else if (i_rec || i_lig) != (j_rec || j_lig) {
             env_cuts += 1;
         }
     }
 
-    if partner_cuts > 0 {
+    // Also check 1-2, 1-3, and 1-4 excluded pairs across partners so omitting 1-2 linker
+    // atoms cannot silently break covalent exclusions unless allow_covalent_cuts=true.
+    let mut partner_excluded = 0usize;
+    for (i, j) in topology.excluded_pairs() {
+        if (rec_set.contains(&i) && lig_set.contains(&j))
+            || (lig_set.contains(&i) && rec_set.contains(&j))
+        {
+            partner_excluded += 1;
+        }
+    }
+
+    let mut warnings = Vec::new();
+    if partner_excluded > 0 {
         if !allow_covalent_cuts {
             return Err(format!(
-                "Receptor and ligand selections are connected by {partner_cuts} covalent bond(s); set allow_covalent_cuts=true to evaluate across covalent cuts"
+                "Receptor and ligand selections are connected by covalent interactions ({partner_bonds} bond(s), {partner_excluded} 1-2/1-3/1-4 pair(s)); set allow_covalent_cuts=true to evaluate across covalent cuts"
             ));
         }
-        log::warn!(
-            "MM-PBSA: severing {partner_cuts} covalent bond(s) between receptor and ligand (allow_covalent_cuts=true); cross-boundary bonded terms do not cancel in 1-trajectory ΔMM."
+        let msg = format!(
+            "MM-PBSA: severing covalent interactions between receptor and ligand ({partner_bonds} bond(s), {partner_excluded} 1-2/1-3/1-4 pair(s); allow_covalent_cuts=true); cross-boundary bonded terms do not cancel in 1-trajectory ΔMM."
         );
+        log::warn!("{msg}");
+        warnings.push(msg);
     }
     if env_cuts > 0 {
-        log::warn!(
+        let msg = format!(
             "MM-PBSA: excising fragment severs {env_cuts} covalent bond(s) to unselected topology atoms; internal bonded terms within the excised fragment cancel identically in 1-trajectory ΔG."
         );
+        log::warn!("{msg}");
+        warnings.push(msg);
     }
 
     let complex_atoms: Vec<usize> = {
@@ -306,6 +285,7 @@ pub(crate) fn build_complex_subsystem_targets(
             complex_atom_indices: None,
             receptor,
             ligand,
+            warnings,
         });
     }
 
@@ -355,6 +335,7 @@ pub(crate) fn build_complex_subsystem_targets(
         complex_atom_indices: Some(complex_atoms),
         receptor,
         ligand,
+        warnings,
     })
 }
 
@@ -362,11 +343,11 @@ pub(crate) fn build_complex_subsystem_targets(
 mod tests {
     use super::*;
     use crate::gb_energy::{compute_gb_energy, compute_gb_energy_subset, GbParams};
+    use crate::mm_energy::{compute_mm_energy, compute_mm_energy_subset};
     use crate::pb_energy::{compute_pb_energy, compute_pb_energy_subset, PbParams};
     use crate::sa_energy::{compute_sa_energy, compute_sa_energy_subset, SaParams};
-    use rst_core::selection::{select_full, FragmentTarget};
+    use rst_core::selection::select_full;
     use rst_core::topology::{Angle, AngleType, Atom, Bond, BondType, LjTable, TopologyBuilder};
-    use rst_mm::MmModel;
 
     fn three_residue_topology() -> Topology {
         let mut b = TopologyBuilder::new("three_res");
@@ -381,15 +362,12 @@ mod tests {
             radius,
             screen: 0.72,
         };
-        // Residue 0: ALA (atoms 0, 1)
         b.add_residue("ALA");
         b.add_atom(mk("N", 1, -0.3, 1.55));
         b.add_atom(mk("CA", 0, 0.3, 1.70));
-        // Residue 1: GLY (atoms 2, 3)
         b.add_residue("GLY");
         b.add_atom(mk("N", 1, -0.25, 1.55));
         b.add_atom(mk("CA", 0, 0.25, 1.70));
-        // Residue 2: WAT (atoms 4, 5)
         b.add_residue("WAT");
         b.add_atom(mk("O", 1, -0.8, 1.52));
         b.add_atom(mk("H1", 0, 0.8, 1.20));
@@ -427,7 +405,7 @@ mod tests {
         let manual_top = topo.subset(&[0, 1, 2, 3]).unwrap();
         let manual_coords = extract_coords(&coords, &[0, 1, 2, 3]);
 
-        let expected_mm = MmModel::new(&manual_top).energy(&manual_top, &manual_coords);
+        let expected_mm = compute_mm_energy(&manual_top, &manual_coords);
         let gb_params = GbParams::default();
         let expected_gb = compute_gb_energy(&manual_top, &manual_coords, &gb_params);
         let sa_params = SaParams::default();
@@ -442,11 +420,10 @@ mod tests {
 
         let sel_obj = select_full(&topo, "resname ALA or resname GLY").unwrap();
         let targets = [
-            FragmentTarget::Residues(vec![0, 1]),
-            FragmentTarget::from(sel_obj),
-            FragmentTarget::Expr("within 6.0 of resid 1".into()),
-            // Interleaved across residues 1 and 0: canonical resolver sorts & slices together!
-            FragmentTarget::Atoms(vec![3, 0, 2, 1]),
+            SubsetSelection::Residues(vec![0, 1]),
+            SubsetSelection::from(sel_obj),
+            SubsetSelection::Expr("within 6.0 of resid 1".into()),
+            SubsetSelection::Atoms(vec![3, 0, 2, 1]),
         ];
 
         for target in &targets {

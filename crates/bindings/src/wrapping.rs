@@ -7,7 +7,7 @@ use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
 
 use rst_core::trajectory::dcd::FrameRange;
-use rst_core::wrapping::{unwrap_dcd_fragments, unwrap_system_fragments, UnwrapDcdError};
+use rst_core::wrapping::{unwrap_dcd, unwrap_system, UnwrapDcdError};
 
 use crate::{
     array2_to_coords, array3_to_trajectory, extract_usize_vec, trajectory_to_array3, PyTopology,
@@ -63,7 +63,7 @@ fn unwrap_system_py<'py>(
     let traj_vec = array3_to_trajectory(&traj_arr);
     let box_vec = array2_to_coords(&box_arr);
 
-    let unwrapped = unwrap_system_fragments(
+    let unwrapped = unwrap_system(
         &traj_vec,
         &box_vec,
         frags.as_deref(),
@@ -82,35 +82,21 @@ fn unwrap_system_py<'py>(
 }
 
 /// Unwrap a DCD trajectory to remove periodic boundary artifacts.
-///
-/// Reads coordinates and box dimensions directly from the DCD file,
-/// performs unwrapping, and returns the unwrapped trajectory.
 #[pyfunction]
-#[pyo3(name = "unwrap_dcd", signature = (dcd_path, start_frame=0, end_frame=None, stride=1, fragment_indices=None, topology=None))]
+#[pyo3(name = "unwrap_dcd", signature = (dcd_path, start_frame=0, end_frame=None, stride=1))]
 fn unwrap_dcd_py<'py>(
     py: Python<'py>,
     dcd_path: &str,
     start_frame: usize,
     end_frame: Option<usize>,
     stride: usize,
-    fragment_indices: Option<&Bound<'py, PyAny>>,
-    topology: Option<&PyTopology>,
 ) -> PyResult<(Bound<'py, PyArray3<f64>>, Bound<'py, PyArray2<f64>>)> {
     let range = FrameRange {
         start: start_frame,
         end: end_frame,
         stride,
     };
-    let frags = fragment_indices
-        .map(|obj| extract_usize_vec(obj, "fragment_indices"))
-        .transpose()?;
-    let out = unwrap_dcd_fragments(
-        dcd_path,
-        range,
-        frags.as_deref(),
-        topology.map(|t| &t.inner),
-    )
-    .map_err(|e| match e {
+    let out = unwrap_dcd(dcd_path, range).map_err(|e| match e {
         UnwrapDcdError::Io(m) => PyIOError::new_err(m),
         UnwrapDcdError::Invalid(m) => PyValueError::new_err(m),
     })?;

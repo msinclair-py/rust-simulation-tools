@@ -14,7 +14,7 @@ use crate::pb_solver::{
     PbSolveResult,
 };
 use crate::subsystem::extract_single_subsystem;
-use rst_core::selection::FragmentTarget;
+use rst_core::selection::SubsetSelection;
 use rst_core::topology::Topology;
 
 /// Parameters for PB solvation energy calculation.
@@ -439,7 +439,7 @@ pub fn compute_pb_energy_subset(
     topology: &Topology,
     coords: &[[f64; 3]],
     params: &PbParams,
-    selection: Option<&FragmentTarget>,
+    selection: Option<&SubsetSelection>,
 ) -> Result<PbEnergy, String> {
     let (sub_top, sub_coords) = extract_single_subsystem(topology, coords, selection)?;
     Ok(compute_pb_energy(&sub_top, &sub_coords, params))
@@ -456,7 +456,7 @@ pub fn compute_pb_energy_solvated(
     params: &PbParams,
     solute_residues: Option<&[usize]>,
 ) -> Result<PbEnergy, String> {
-    let target = solute_residues.map(|r| FragmentTarget::Residues(r.to_vec()));
+    let target = solute_residues.map(|r| SubsetSelection::Residues(r.to_vec()));
     compute_pb_energy_subset(topology, coords, params, target.as_ref())
 }
 

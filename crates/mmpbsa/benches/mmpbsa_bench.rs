@@ -172,6 +172,7 @@ fn build_synthetic_frame_energies(n_frames: usize) -> Vec<FrameEnergy> {
                 delta_polar,
                 delta_sa,
                 delta_total,
+                ..FrameEnergy::default()
             }
         })
         .collect()

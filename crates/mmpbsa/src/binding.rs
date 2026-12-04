@@ -12,7 +12,7 @@ use crate::pb_energy::{compute_pb_energy, PbParams};
 use crate::sa_energy::{compute_sa_energy, SaParams};
 use crate::subsystem::{build_complex_subsystem_targets, extract_coords, ComplexSubsystem};
 use rayon::prelude::*;
-use rst_core::selection::FragmentTarget;
+use rst_core::selection::SubsetSelection;
 use rst_core::topology::{Bond, Topology};
 use rst_core::trajectory::dcd::DcdReader;
 use rst_mm::MmModel;
@@ -43,7 +43,7 @@ impl SubsystemEnergy {
 }
 
 /// Per-frame binding energy decomposition.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FrameEnergy {
     pub complex: SubsystemEnergy,
     pub receptor: SubsystemEnergy,
@@ -52,6 +52,7 @@ pub struct FrameEnergy {
     pub delta_polar: f64,
     pub delta_sa: f64,
     pub delta_total: f64,
+    pub warnings: Vec<String>,
 }
 
 /// Summary statistics for binding energy over multiple frames.
@@ -72,6 +73,7 @@ pub struct BindingResult {
     /// callers can run follow-up analyses (e.g. decomposition) without
     /// re-reading the trajectory.
     pub last_frame_coords: Vec<[f64; 3]>,
+    pub warnings: Vec<String>,
 }
 
 /// Trajectory file format.
@@ -94,9 +96,9 @@ pub struct BindingConfig {
     /// 0-based residue indices for the ligand (used when `ligand_selection` is `None`).
     pub ligand_residues: Vec<usize>,
     /// Optional general fragment selection for the receptor (overrides `receptor_residues`).
-    pub receptor_selection: Option<FragmentTarget>,
+    pub receptor_selection: Option<SubsetSelection>,
     /// Optional general fragment selection for the ligand (overrides `ligand_residues`).
-    pub ligand_selection: Option<FragmentTarget>,
+    pub ligand_selection: Option<SubsetSelection>,
     /// Whether covalent bonds crossing between receptor and ligand are permitted.
     pub allow_covalent_cuts: bool,
     /// Polar solvation method (GB or PB).
@@ -132,8 +134,8 @@ impl Default for BindingConfig {
 }
 
 impl BindingConfig {
-    /// Construct a [`BindingConfig`] with general [`FragmentTarget`] selections.
-    pub fn with_selections(receptor: FragmentTarget, ligand: FragmentTarget) -> Self {
+    /// Construct a [`BindingConfig`] with general [`SubsetSelection`] selections.
+    pub fn with_selections(receptor: SubsetSelection, ligand: SubsetSelection) -> Self {
         Self {
             receptor_selection: Some(receptor),
             ligand_selection: Some(ligand),
@@ -141,15 +143,15 @@ impl BindingConfig {
         }
     }
 
-    fn effective_targets(&self) -> (FragmentTarget, FragmentTarget) {
+    fn effective_targets(&self) -> (SubsetSelection, SubsetSelection) {
         let rec = self
             .receptor_selection
             .clone()
-            .unwrap_or_else(|| FragmentTarget::Residues(self.receptor_residues.clone()));
+            .unwrap_or_else(|| SubsetSelection::Residues(self.receptor_residues.clone()));
         let lig = self
             .ligand_selection
             .clone()
-            .unwrap_or_else(|| FragmentTarget::Residues(self.ligand_residues.clone()));
+            .unwrap_or_else(|| SubsetSelection::Residues(self.ligand_residues.clone()));
         (rec, lig)
     }
 }
@@ -346,6 +348,7 @@ fn compute_frame_energy(
         delta_polar,
         delta_sa,
         delta_total,
+        warnings: Vec::new(),
     }
 }
 
@@ -600,6 +603,11 @@ pub fn compute_binding_energy(
     let std_delta_sa = sample_std(&delta_sas, mean_delta_sa);
     let sem_delta_total = std_delta_total / n.sqrt();
 
+    let warnings = pipeline
+        .as_ref()
+        .map(|p| p.sub.warnings.clone())
+        .unwrap_or_default();
+
     Ok(BindingResult {
         frames,
         mean_delta_mm,
@@ -612,6 +620,7 @@ pub fn compute_binding_energy(
         std_delta_sa,
         sem_delta_total,
         last_frame_coords,
+        warnings,
     })
 }
 
@@ -627,7 +636,7 @@ pub fn compute_binding_energy_single_frame(
     let pipe = prepare_pipeline(complex_top, config, ref_coords)?;
     let complex_coords = pipe.sub.extract_frame_coords(coords)?;
 
-    Ok(compute_frame_energy(
+    let mut frame = compute_frame_energy(
         &pipe.sub.topology,
         &pipe.receptor_top,
         &pipe.ligand_top,
@@ -637,7 +646,9 @@ pub fn compute_binding_energy_single_frame(
         &config.solvation_method,
         &config.sa_params,
         &pipe.models,
-    ))
+    );
+    frame.warnings = pipe.sub.warnings;
+    Ok(frame)
 }
 
 #[cfg(test)]

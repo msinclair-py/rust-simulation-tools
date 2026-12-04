@@ -37,7 +37,7 @@ SOLVATED_PEPTIDE_PRMTOP = (
 N_TEST_RESIDUES = 20
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def full_topology():
     """Load the full AMBER topology."""
     path = DATA_DIR / "amber.prmtop"
@@ -46,7 +46,7 @@ def full_topology():
     return read_prmtop(str(path))
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def dcd_path():
     """Path to the full DCD trajectory (matches amber.prmtop)."""
     path = DATA_DIR / "amber.dcd"
@@ -55,7 +55,7 @@ def dcd_path():
     return str(path)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def first_frame_angstrom(full_topology, dcd_path):
     """First frame coordinates in Angstroms (returned directly by DcdReader)."""
     reader = DcdReader(dcd_path)
@@ -63,7 +63,7 @@ def first_frame_angstrom(full_topology, dcd_path):
     return frame
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def sub_topology(full_topology):
     """Extract a small sub-topology (first N_TEST_RESIDUES residues) for fast tests."""
     ptrs = np.array(full_topology.residue_pointers())
@@ -72,14 +72,14 @@ def sub_topology(full_topology):
     return extract_subtopology(full_topology, atom_indices), atom_indices
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def sub_coords(first_frame_angstrom, sub_topology):
     """Coordinates for the sub-topology atoms in Angstroms."""
     _sub_topo, atom_indices = sub_topology
     return first_frame_angstrom[atom_indices]
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def sub_topo(sub_topology):
     """Just the sub-topology object."""
     return sub_topology[0]
@@ -632,10 +632,9 @@ class TestFragmentSelectionsAndCovalentCuts:
             assert compute_mm_energy(topo, coords, **kwargs).total() == pytest.approx(exp_mm, abs=1e-8)
             assert compute_gb_energy(topo, coords, **kwargs).total == pytest.approx(exp_gb, abs=1e-8)
             assert compute_sa_energy(topo, coords, **kwargs).total == pytest.approx(exp_sa, abs=1e-8)
-
-        assert compute_pb_energy(topo, coords, pb_params, selection=sel_obj).total == pytest.approx(
-            exp_pb, abs=1e-8
-        )
+            assert compute_pb_energy(topo, coords, pb_params, **kwargs).total == pytest.approx(
+                exp_pb, abs=1e-8
+            )
 
     def test_binding_and_decomposition_with_selections_residue_preservation_and_covalent_cuts(self):
         topo = read_prmtop(str(SOLVATED_PEPTIDE_PRMTOP))
@@ -657,31 +656,36 @@ class TestFragmentSelectionsAndCovalentCuts:
         with pytest.raises(ValueError, match="covalent"):
             decompose_binding_energy(topo, coords, rec_sel, lig_sel)
 
-        frame = compute_binding_energy_single_frame(
-            topo, coords, receptor_selection=rec_sel, ligand_selection="resid 4-5", allow_covalent_cuts=True
-        )
-        expected_frame = compute_binding_energy_single_frame(
-            topo, coords, receptor_residues=[1, 2], ligand_residues=[3, 4], allow_covalent_cuts=True
-        )
+        with pytest.warns(RuntimeWarning, match="covalent"):
+            frame = compute_binding_energy_single_frame(
+                topo, coords, receptor_selection=rec_sel, ligand_selection="resid 4-5", allow_covalent_cuts=True
+            )
+        with pytest.warns(RuntimeWarning, match="covalent"):
+            expected_frame = compute_binding_energy_single_frame(
+                topo, coords, receptor_residues=[1, 2], ligand_residues=[3, 4], allow_covalent_cuts=True
+            )
         assert frame.delta_total == pytest.approx(expected_frame.delta_total, abs=1e-8)
 
-        decomp = decompose_binding_energy(
-            topo, coords, receptor_selection=rec_sel, ligand_selection=lig_sel, allow_covalent_cuts=True
-        )
+        with pytest.warns(RuntimeWarning, match="covalent"):
+            decomp = decompose_binding_energy(
+                topo, coords, receptor_selection=rec_sel, ligand_selection=lig_sel, allow_covalent_cuts=True
+            )
         # Original 0-based Topology residue indices [1, 2] and [3, 4] are preserved (NOT remapped to 0..4)!
         assert [r.residue_index for r in decomp.receptor_residues] == [1, 2]
         assert [r.residue_index for r in decomp.ligand_residues] == [3, 4]
 
         # Pocket excision: non-adjacent residues [1] vs [5] have covalent cuts to [0, 2] and [4, 6],
-        # NOT to each other, so allow_covalent_cuts=False succeeds!
-        excised = compute_binding_energy_single_frame(
-            topo, coords, receptor_selection="resid 2", ligand_selection="resid 6"
-        )
+        # NOT to each other, so allow_covalent_cuts=False succeeds and emits a RuntimeWarning!
+        with pytest.warns(RuntimeWarning, match="excising fragment severs"):
+            excised = compute_binding_energy_single_frame(
+                topo, coords, receptor_selection="resid 2", ligand_selection="resid 6"
+            )
         assert np.isfinite(excised.delta_total)
 
-        excised_decomp = decompose_binding_energy(
-            topo, coords, receptor_selection="resid 2", ligand_selection="resid 6"
-        )
+        with pytest.warns(RuntimeWarning, match="excising fragment severs"):
+            excised_decomp = decompose_binding_energy(
+                topo, coords, receptor_selection="resid 2", ligand_selection="resid 6"
+            )
         assert [r.residue_index for r in excised_decomp.receptor_residues] == [1]
         assert [r.residue_index for r in excised_decomp.ligand_residues] == [5]
 

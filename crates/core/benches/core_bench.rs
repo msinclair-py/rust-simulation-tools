@@ -176,7 +176,7 @@ fn bench_unwrap(c: &mut Criterion) {
             BenchmarkId::new("unwrap_system", &label),
             &(&trajectory, &box_dimensions),
             |b, &(traj, box_dims)| {
-                b.iter(|| unwrap_system(black_box(traj), black_box(box_dims)));
+                b.iter(|| unwrap_system(black_box(traj), black_box(box_dims), None, None));
             },
         );
     }

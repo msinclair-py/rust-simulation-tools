@@ -30,9 +30,9 @@ pub use selection::Selection;
 use crate::topology::Topology;
 use std::collections::{BTreeSet, HashSet};
 
-/// Specification of a biomolecular fragment or subset within a [`Topology`].
+/// Specification of a subset of atoms or residues within a [`Topology`].
 #[derive(Debug, Clone)]
-pub enum FragmentTarget {
+pub enum SubsetSelection {
     /// 0-based atom indices in the [`Topology`].
     Atoms(Vec<usize>),
     /// 0-based residue indices in the [`Topology`].
@@ -43,13 +43,13 @@ pub enum FragmentTarget {
     Expr(String),
 }
 
-impl From<Selection> for FragmentTarget {
+impl From<Selection> for SubsetSelection {
     fn from(sel: Selection) -> Self {
         Self::Selection(Box::new(sel))
     }
 }
 
-impl FragmentTarget {
+impl SubsetSelection {
     /// Resolve this target against `topology` (and optional full-topology `coordinates`
     /// for spatial queries such as `within`), preserving first-seen atom order.
     pub fn resolve_atoms(

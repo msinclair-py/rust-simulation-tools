@@ -10,7 +10,7 @@ use ndarray::{Array2, Array3};
 use numpy::{
     PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, ToPyArray,
 };
-use pyo3::exceptions::{PyIOError, PyValueError};
+use pyo3::exceptions::{PyIOError, PyRuntimeWarning, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
@@ -21,7 +21,7 @@ use rst_core::fingerprint::{
     Session as FingerprintSession, SessionError,
 };
 use rst_core::kabsch::kabsch_align;
-use rst_core::selection::{FragmentTarget, Selection};
+use rst_core::selection::{Selection, SubsetSelection};
 use rst_core::topology::Topology;
 use rst_core::trajectory::dcd::{read_dcd_header, DcdReader};
 
@@ -39,9 +39,9 @@ use rst_mmpbsa::decomposition;
 use rst_mmpbsa::entropy;
 use rst_mmpbsa::gb_energy::{self, GbModel, GbParams};
 use rst_mmpbsa::mdcrd::MdcrdReader;
+use rst_mmpbsa::mm_energy::compute_mm_energy_subset;
 use rst_mmpbsa::pb_energy::{self, PbParams};
 use rst_mmpbsa::sa_energy::{self, SaParams};
-use rst_mmpbsa::subsystem::compute_mm_energy_subset;
 
 // ============================================================================
 // Helper: convert ndarray3 to Vec<Vec<[f64;3]>>
@@ -106,26 +106,34 @@ pub(crate) fn extract_usize_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<
     }
 }
 
-pub(crate) fn extract_atom_target(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<FragmentTarget> {
+fn extract_selection_or_expr(obj: &Bound<'_, PyAny>) -> Option<SubsetSelection> {
     if let Ok(sel) = obj.extract::<PyRef<PySelection>>() {
-        Ok(FragmentTarget::from(sel.inner.clone()))
+        Some(SubsetSelection::from(sel.inner.clone()))
     } else if let Ok(expr) = obj.extract::<String>() {
-        Ok(FragmentTarget::Expr(expr))
+        Some(SubsetSelection::Expr(expr))
     } else {
-        Ok(FragmentTarget::Atoms(extract_usize_vec(obj, name)?))
+        None
+    }
+}
+
+pub(crate) fn extract_atom_target(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<SubsetSelection> {
+    if let Some(target) = extract_selection_or_expr(obj) {
+        Ok(target)
+    } else {
+        Ok(SubsetSelection::Atoms(extract_usize_vec(obj, name)?))
     }
 }
 
 pub(crate) fn extract_optional_fragment_target(
     selection: Option<&Bound<'_, PyAny>>,
     residue_indices: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Option<FragmentTarget>> {
+) -> PyResult<Option<SubsetSelection>> {
     match (selection, residue_indices) {
         (Some(_), Some(_)) => Err(PyValueError::new_err(
             "Pass either 'selection' or 'residue_indices', not both",
         )),
         (Some(sel), None) => Ok(Some(extract_atom_target(sel, "selection")?)),
-        (None, Some(res)) => Ok(Some(FragmentTarget::Residues(extract_usize_vec(
+        (None, Some(res)) => Ok(Some(SubsetSelection::Residues(extract_usize_vec(
             res,
             "residue_indices",
         )?))),
@@ -590,15 +598,6 @@ impl PyTopology {
         self.inner
             .get_bonds_for_residues(&residue_indices)
             .map_err(PyValueError::new_err)
-    }
-
-    /// Infer 0-based connected-component fragment indices from covalent bonds.
-    fn fragment_indices<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
-        let frags: Vec<i64> = rst_core::wrapping::fragment_indices_from_topology(&self.inner)
-            .into_iter()
-            .map(|f| f as i64)
-            .collect();
-        PyArray1::from_vec(py, frags)
     }
 }
 
@@ -1547,23 +1546,31 @@ impl PyMdcrdReader {
 // MM-PBSA: Functions
 // ============================================================================
 
+fn emit_py_warnings(py: Python<'_>, warnings: &[String]) -> PyResult<()> {
+    let cls = py.get_type::<PyRuntimeWarning>();
+    for msg in warnings {
+        let c_msg = std::ffi::CString::new(msg.as_str())
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        PyErr::warn(py, &cls, &c_msg, 1)?;
+    }
+    Ok(())
+}
+
 fn extract_partner_target(
     residues_or_sel: Option<&Bound<'_, PyAny>>,
     selection: Option<&Bound<'_, PyAny>>,
     role: &str,
-) -> PyResult<FragmentTarget> {
+) -> PyResult<SubsetSelection> {
     match (residues_or_sel, selection) {
         (Some(_), Some(_)) => Err(PyValueError::new_err(format!(
             "Pass either '{role}_residues' or '{role}_selection', not both"
         ))),
         (None, Some(sel)) => extract_atom_target(sel, &format!("{role}_selection")),
         (Some(obj), None) => {
-            if let Ok(sel) = obj.extract::<PyRef<PySelection>>() {
-                Ok(FragmentTarget::from(sel.inner.clone()))
-            } else if let Ok(expr) = obj.extract::<String>() {
-                Ok(FragmentTarget::Expr(expr))
+            if let Some(target) = extract_selection_or_expr(obj) {
+                Ok(target)
             } else {
-                Ok(FragmentTarget::Residues(extract_usize_vec(
+                Ok(SubsetSelection::Residues(extract_usize_vec(
                     obj,
                     &format!("{role}_residues"),
                 )?))
@@ -1648,6 +1655,7 @@ fn build_solvation_method(
 #[pyfunction]
 #[pyo3(name = "compute_binding_energy", signature = (topology, trajectory_path, receptor_residues=None, ligand_residues=None, gb_params=None, pb_params=None, sa_params=None, trajectory_format=None, has_box=false, stride=1, start_frame=0, end_frame=usize::MAX, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false))]
 fn compute_binding_energy_py(
+    py: Python<'_>,
     topology: &Bound<'_, PyAny>,
     trajectory_path: &str,
     receptor_residues: Option<&Bound<'_, PyAny>>,
@@ -1694,6 +1702,7 @@ fn compute_binding_energy_py(
     let inner =
         binding::compute_binding_energy(&topo, std::path::Path::new(trajectory_path), &config)
             .map_err(PyValueError::new_err)?;
+    emit_py_warnings(py, &inner.warnings)?;
     Ok(PyBindingResult { inner })
 }
 
@@ -1701,6 +1710,7 @@ fn compute_binding_energy_py(
 #[pyfunction]
 #[pyo3(name = "compute_binding_energy_single_frame", signature = (topology, coords, receptor_residues=None, ligand_residues=None, gb_params=None, pb_params=None, sa_params=None, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false))]
 fn compute_binding_energy_single_frame_py(
+    py: Python<'_>,
     topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     receptor_residues: Option<&Bound<'_, PyAny>>,
@@ -1729,6 +1739,7 @@ fn compute_binding_energy_single_frame_py(
     };
     let inner = binding::compute_binding_energy_single_frame(&topology.inner, &coords_vec, &config)
         .map_err(PyValueError::new_err)?;
+    emit_py_warnings(py, &inner.warnings)?;
     Ok(PyFrameEnergy { inner })
 }
 
@@ -1736,6 +1747,7 @@ fn compute_binding_energy_single_frame_py(
 #[pyfunction]
 #[pyo3(name = "decompose_binding_energy", signature = (topology, coords, receptor_residues=None, ligand_residues=None, gb_params=None, sa_params=None, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false))]
 fn decompose_binding_energy_py(
+    py: Python<'_>,
     topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     receptor_residues: Option<&Bound<'_, PyAny>>,
@@ -1761,6 +1773,7 @@ fn decompose_binding_energy_py(
         allow_covalent_cuts,
     )
     .map_err(PyValueError::new_err)?;
+    emit_py_warnings(py, &inner.warnings)?;
     Ok(PyDecompositionResult { inner })
 }
 
@@ -1807,19 +1820,25 @@ impl PyPbEnergy {
 }
 
 /// Compute Poisson-Boltzmann polar solvation energy (kcal/mol) for `coords` `(n_atoms, 3)` in Å,
-/// optionally restricted to `selection` (`Selection`, VMD string, or atom indices) or `solute_residues`.
+/// optionally restricted to `selection` (`Selection`, VMD string, or atom indices) or `residue_indices`/`solute_residues`.
 #[pyfunction]
-#[pyo3(name = "compute_pb_energy", signature = (topology, coords, pb_params=None, solute_residues=None, selection=None))]
+#[pyo3(name = "compute_pb_energy", signature = (topology, coords, pb_params=None, solute_residues=None, selection=None, residue_indices=None))]
 fn compute_pb_energy_py(
     topology: &PyTopology,
     coords: PyReadonlyArray2<f64>,
     pb_params: Option<&PyPbParams>,
     solute_residues: Option<&Bound<'_, PyAny>>,
     selection: Option<&Bound<'_, PyAny>>,
+    residue_indices: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyPbEnergy> {
+    if solute_residues.is_some() && residue_indices.is_some() {
+        return Err(PyValueError::new_err(
+            "Pass either 'solute_residues' or 'residue_indices', not both",
+        ));
+    }
     let coords_vec = array2_to_coords(&coords.as_array());
     let params = pb_params.map(|p| p.inner.clone()).unwrap_or_default();
-    let target = extract_optional_fragment_target(selection, solute_residues)?;
+    let target = extract_optional_fragment_target(selection, solute_residues.or(residue_indices))?;
     let inner =
         pb_energy::compute_pb_energy_subset(&topology.inner, &coords_vec, &params, target.as_ref())
             .map_err(PyValueError::new_err)?;
@@ -1828,18 +1847,10 @@ fn compute_pb_energy_py(
 
 #[pyfunction]
 #[pyo3(name = "extract_subtopology")]
-fn extract_subtopology_py(
-    topology: &PyTopology,
-    atom_indices: &Bound<'_, PyAny>,
-) -> PyResult<PyTopology> {
-    let indices = if let Ok(sel) = atom_indices.extract::<PyRef<PySelection>>() {
-        sel.inner.indices.clone()
-    } else {
-        extract_usize_vec(atom_indices, "atom_indices")?
-    };
+fn extract_subtopology_py(topology: &PyTopology, atom_indices: Vec<usize>) -> PyResult<PyTopology> {
     let inner = topology
         .inner
-        .subset(&indices)
+        .subset(&atom_indices)
         .map_err(PyValueError::new_err)?;
     Ok(PyTopology { inner })
 }

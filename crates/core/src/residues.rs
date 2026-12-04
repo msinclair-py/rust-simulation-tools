@@ -45,6 +45,11 @@ pub fn is_mobile_ion_residue(name: &str) -> bool {
     matches_any_ignore_case(name, MOBILE_ION_RESIDUES)
 }
 
+/// Whether `name` is a non-solvent, non-mobile-ion solute residue (including structural cofactors).
+pub fn is_solute_residue(name: &str) -> bool {
+    !is_water_residue(name) && !is_mobile_ion_residue(name)
+}
+
 /// Whether `name` is any recognized monatomic ion (mobile or structural).
 pub fn is_ion_residue(name: &str) -> bool {
     let trimmed = name.trim();

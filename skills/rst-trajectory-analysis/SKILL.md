@@ -64,7 +64,7 @@ aligned  = rst.kabsch_align(trajectory, trajectory[0], backbone.indices)
 ## PBC unwrapping
 
 ```python
-unwrapped, boxes = rst.unwrap_dcd("trajectory.dcd", topology=topo)       # from file
+unwrapped, boxes = rst.unwrap_dcd("trajectory.dcd")                      # from file
 unwrapped        = rst.unwrap_system(trajectory, boxes, topology=topo)   # or fragment_indices=...
 ```
 

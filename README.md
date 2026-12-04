@@ -172,7 +172,7 @@ aligned = kabsch_align(trajectory, trajectory[0], backbone.indices)
 from rust_simulation_tools import unwrap_dcd, unwrap_system
 
 # Remove periodic boundary artifacts (optional topology or fragment_indices keeps fragments whole)
-unwrapped, boxes = unwrap_dcd("trajectory.dcd", topology=topo)
+unwrapped, boxes = unwrap_dcd("trajectory.dcd")
 unwrapped = unwrap_system(trajectory, boxes, topology=topo)
 ```
 
@@ -334,7 +334,6 @@ from in-memory arrays. See `examples/example_ipsae.py`.
 | `.charges()`, `.sigmas()`, `.epsilons()` | Force field parameters |
 | `.select(expression, coordinates=None)` | VMD-style selection, returns `Selection` |
 | `.bonds()` | List of bonded atom pairs |
-| `.fragment_indices()` | Connected-component fragment index per atom |
 
 ### Selection
 
@@ -365,7 +364,7 @@ from in-memory arrays. See `examples/example_ipsae.py`.
 | `compute_sasa_trajectory_from_topology(topo, trajectory, ..., selection=None, in_context=False)` | Per-frame SASA over a trajectory |
 | `calculate_sasa(coords, radii, residue_indices, ..., atom_indices=None, in_context=False)` | SASA with explicit radii |
 | `kabsch_align(trajectory, reference, align_indices)` | RMSD-minimizing alignment |
-| `unwrap_dcd(path, ..., fragment_indices=None, topology=None)` | Remove PBC artifacts from DCD |
+| `unwrap_dcd(path)` | Remove PBC artifacts from DCD |
 | `unwrap_system(trajectory, boxes, fragment_indices=None, topology=None)` | Remove PBC artifacts |
 | `FingerprintSession(prmtop, trajectory)` | Per-residue LJ/electrostatic fingerprints |
 
@@ -390,7 +389,7 @@ from in-memory arrays. See `examples/example_ipsae.py`.
 | `decompose_binding_energy(...)` | Per-residue energy decomposition |
 | `compute_mm_energy(topo, coords, selection=None, residue_indices=None)` | Molecular mechanics energy (full topology or fragment) |
 | `compute_gb_energy(topo, coords, params=None, selection=None, residue_indices=None)` | GB solvation energy |
-| `compute_pb_energy(topo, coords, params=None, solute_residues=None, selection=None)` | PB solvation energy |
+| `compute_pb_energy(topo, coords, params=None, solute_residues=None, selection=None, residue_indices=None)` | PB solvation energy |
 | `compute_sa_energy(topo, coords, params=None, selection=None, residue_indices=None)` | Nonpolar surface-area energy |
 | `interaction_entropy(frames, temperature)` | Interaction-entropy correction |
 | `quasi_harmonic_entropy(...)` | Quasi-harmonic entropy estimate |

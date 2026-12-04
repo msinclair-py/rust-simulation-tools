@@ -39,18 +39,6 @@ pub fn unwrap_dcd(
     path: impl AsRef<Path>,
     range: FrameRange,
 ) -> Result<UnwrappedTrajectory, UnwrapDcdError> {
-    unwrap_dcd_fragments(path, range, None, None)
-}
-
-/// Read `range` of a DCD file and unwrap it with [`unwrap_system_fragments`].
-///
-/// Every selected frame must carry a unit cell.
-pub fn unwrap_dcd_fragments(
-    path: impl AsRef<Path>,
-    range: FrameRange,
-    fragment_indices: Option<&[usize]>,
-    topology: Option<&Topology>,
-) -> Result<UnwrappedTrajectory, UnwrapDcdError> {
     let mut reader = DcdReader::open(path)
         .map_err(|e| UnwrapDcdError::Io(format!("Failed to open DCD: {}", e)))?;
     if !reader.header().has_unit_cell {
@@ -73,12 +61,44 @@ pub fn unwrap_dcd_fragments(
         box_lengths.push(lengths);
     }
 
-    let positions = unwrap_system_fragments(&trajectory, &box_lengths, fragment_indices, topology)
+    let positions = unwrap_system(&trajectory, &box_lengths, None, None)
         .map_err(|e| UnwrapDcdError::Invalid(format!("Unwrapping failed: {}", e)))?;
     Ok(UnwrappedTrajectory {
         positions,
         box_lengths,
     })
+}
+
+fn bond_adjacency(n: usize, bonds: &[Bond]) -> Vec<Vec<usize>> {
+    let mut adj = vec![Vec::new(); n];
+    for &Bond { i, j, .. } in bonds {
+        if i < n && j < n {
+            adj[i].push(j);
+            adj[j].push(i);
+        }
+    }
+    adj
+}
+
+fn bfs_component(
+    start: usize,
+    adj: &[Vec<usize>],
+    visited: &mut [bool],
+    mut allow_neighbor: impl FnMut(usize) -> bool,
+    mut on_edge: impl FnMut(usize, usize),
+) {
+    visited[start] = true;
+    let mut queue = VecDeque::new();
+    queue.push_back(start);
+    while let Some(u) = queue.pop_front() {
+        for &v in &adj[u] {
+            if !visited[v] && allow_neighbor(v) {
+                visited[v] = true;
+                on_edge(u, v);
+                queue.push_back(v);
+            }
+        }
+    }
 }
 
 /// Infer 0-based connected-component fragment indices from [`Topology::bonds`].
@@ -93,33 +113,18 @@ pub fn fragment_indices_from_topology(topology: &Topology) -> Vec<usize> {
         if visited[start] {
             continue;
         }
-        let mut queue = VecDeque::new();
-        visited[start] = true;
-        queue.push_back(start);
-        while let Some(u) = queue.pop_front() {
-            fragments[u] = next_frag;
-            for &v in &adj[u] {
-                if !visited[v] {
-                    visited[v] = true;
-                    queue.push_back(v);
-                }
-            }
-        }
+        fragments[start] = next_frag;
+        bfs_component(
+            start,
+            &adj,
+            &mut visited,
+            |_| true,
+            |_, v| fragments[v] = next_frag,
+        );
         next_frag += 1;
     }
 
     fragments
-}
-
-fn bond_adjacency(n: usize, bonds: &[Bond]) -> Vec<Vec<usize>> {
-    let mut adj = vec![Vec::new(); n];
-    for &Bond { i, j, .. } in bonds {
-        if i < n && j < n {
-            adj[i].push(j);
-            adj[j].push(i);
-        }
-    }
-    adj
 }
 
 fn build_spanning_forest(
@@ -142,18 +147,13 @@ fn build_spanning_forest(
                     continue;
                 }
                 anchors.push(start);
-                visited[start] = true;
-                let mut queue = VecDeque::new();
-                queue.push_back(start);
-                while let Some(u) = queue.pop_front() {
-                    for &v in &adj[u] {
-                        if !visited[v] {
-                            visited[v] = true;
-                            edges.push((u, v));
-                            queue.push_back(v);
-                        }
-                    }
-                }
+                bfs_component(
+                    start,
+                    &adj,
+                    &mut visited,
+                    |_| true,
+                    |u, v| edges.push((u, v)),
+                );
             }
         }
         (Some(frags), None) => {
@@ -180,26 +180,22 @@ fn build_spanning_forest(
             let mut visited = vec![false; num_atoms];
             for group in groups {
                 let primary_anchor = group[0];
+                let target_frag = frags[primary_anchor];
                 anchors.push(primary_anchor);
                 for &start in &group {
                     if visited[start] {
                         continue;
                     }
-                    visited[start] = true;
                     if start != primary_anchor {
                         edges.push((primary_anchor, start));
                     }
-                    let mut queue = VecDeque::new();
-                    queue.push_back(start);
-                    while let Some(u) = queue.pop_front() {
-                        for &v in &adj[u] {
-                            if !visited[v] && frags[v] == frags[primary_anchor] {
-                                visited[v] = true;
-                                edges.push((u, v));
-                                queue.push_back(v);
-                            }
-                        }
-                    }
+                    bfs_component(
+                        start,
+                        &adj,
+                        &mut visited,
+                        |v| frags[v] == target_frag,
+                        |u, v| edges.push((u, v)),
+                    );
                 }
             }
         }
@@ -219,21 +215,9 @@ fn nearest_image_shift(diff: f64, box_len: f64) -> f64 {
 
 /// Unwrap a trajectory to remove periodic boundary artifacts.
 ///
-/// # Arguments
-/// * `trajectory` - Frames of [n_atoms] positions
-/// * `box_dimensions` - Box [x, y, z] per frame
-///
-/// # Returns
-/// Unwrapped trajectory
+/// When `fragment_indices` and/or `topology` is supplied, fragments are made whole in frame 0
+/// and unwrapped coherently across frames using incremental minimum-image displacements.
 pub fn unwrap_system(
-    trajectory: &[Vec<[f64; 3]>],
-    box_dimensions: &[[f64; 3]],
-) -> Result<Vec<Vec<[f64; 3]>>, String> {
-    unwrap_system_fragments(trajectory, box_dimensions, None, None)
-}
-
-/// Unwrap a trajectory using optional explicit `fragment_indices` and/or [`Topology`] bonds.
-pub fn unwrap_system_fragments(
     trajectory: &[Vec<[f64; 3]>],
     box_dimensions: &[[f64; 3]],
     fragment_indices: Option<&[usize]>,
@@ -285,7 +269,6 @@ pub fn unwrap_system_fragments(
     }
 
     let (anchors, edges) = build_spanning_forest(num_atoms, fragment_indices, topology);
-
     let mut result = Vec::with_capacity(num_frames);
 
     // Frame 0: make each fragment whole using minimum-image shifts.
@@ -299,22 +282,29 @@ pub fn unwrap_system_fragments(
     }
     result.push(frame0);
 
+    // Subsequent frames: accumulate frame-to-frame minimum-image anchor displacements
+    // (immune to NPT box-size drift across many boundary crossings) and preserve
+    // intra-fragment bond/edge continuity relative to the prior frame.
     for frame_idx in 1..num_frames {
         let box_dims = &box_dimensions[frame_idx];
-        let prev = &result[frame_idx - 1];
-        let mut frame = trajectory[frame_idx].clone();
+        let prev_unwrapped = &result[frame_idx - 1];
+        let prev_raw = &trajectory[frame_idx - 1];
+        let curr_raw = &trajectory[frame_idx];
+        let mut frame = vec![[0.0; 3]; num_atoms];
 
         for &anchor in &anchors {
             for d in 0..3 {
-                let diff = frame[anchor][d] - prev[anchor][d];
-                frame[anchor][d] += nearest_image_shift(diff, box_dims[d]);
+                let raw_delta = curr_raw[anchor][d] - prev_raw[anchor][d];
+                let step = raw_delta + nearest_image_shift(raw_delta, box_dims[d]);
+                frame[anchor][d] = prev_unwrapped[anchor][d] + step;
             }
         }
         for &(parent, child) in &edges {
             for d in 0..3 {
-                let dr_prev = prev[child][d] - prev[parent][d];
-                let dr_curr = frame[child][d] - frame[parent][d];
-                frame[child][d] += nearest_image_shift(dr_curr - dr_prev, box_dims[d]);
+                let dr_prev = prev_unwrapped[child][d] - prev_unwrapped[parent][d];
+                let dr_raw = curr_raw[child][d] - curr_raw[parent][d];
+                let dr_curr = dr_raw + nearest_image_shift(dr_raw - dr_prev, box_dims[d]);
+                frame[child][d] = frame[parent][d] + dr_curr;
             }
         }
 
@@ -329,12 +319,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unwrap_system_fragments_makes_broken_frame0_whole_and_tracks_frames() {
-        // Box is 10x10x10 Å.
-        // Fragment 0 (atoms 0, 1) is split across x-boundary in frame 0:
-        // true positions [9.6, 10.4] wrapped to [9.6, 0.4] (bond length 0.8 Å).
-        // Fragment 1 (atom 2) is an independent molecule at x = 2.0.
-        // In frame 1, fragment 0 moves +0.6 Å to true [10.2, 11.0], wrapped to [0.2, 1.0].
+    fn unwrap_system_makes_broken_frame0_whole_and_tracks_frames() {
         let trajectory = vec![
             vec![[9.6, 5.0, 5.0], [0.4, 5.0, 5.0], [2.0, 5.0, 5.0]],
             vec![[0.2, 5.0, 5.0], [1.0, 5.0, 5.0], [2.3, 5.0, 5.0]],
@@ -342,8 +327,8 @@ mod tests {
         let boxes = vec![[10.0, 10.0, 10.0], [10.0, 10.0, 10.0]];
         let fragments = [0usize, 0, 1];
 
-        let out = unwrap_system_fragments(&trajectory, &boxes, Some(&fragments), None)
-            .expect("unwrap_system_fragments should succeed");
+        let out = unwrap_system(&trajectory, &boxes, Some(&fragments), None)
+            .expect("unwrap_system should succeed");
 
         assert!((out[0][0][0] - 9.6).abs() < 1e-12);
         assert!((out[0][1][0] - 10.4).abs() < 1e-12);
@@ -358,12 +343,6 @@ mod tests {
     fn unwrap_system_infers_fragments_and_bfs_spanning_tree_from_topology_bonds() {
         use crate::topology::{Atom, Bond, BondType, LjTable, TopologyBuilder};
 
-        // 4 atoms:
-        // - Branched molecule: atom 0 bonded to atom 2 AND atom 0 bonded to atom 3,
-        //   placed so atoms 2 and 3 are > half_box apart from each other acrossatom 0!
-        //   (Sequential chain 0 -> 2 -> 3 would see |x3 - x2| = 6.0 > 5.0 and wrap atom 3 wrong,
-        //   whereas bond BFS 0 -> 2 and 0 -> 3 sees |3.0| <= 5.0 on each bond!)
-        // - Separate ion: atom 1 (no bonds).
         let mut b = TopologyBuilder::new("branched_plus_ion");
         b.set_lj_table(LjTable::from_rmin_half_epsilon(&[(1.7, 0.1)]));
         b.add_residue("MOL");
@@ -386,8 +365,6 @@ mod tests {
 
         assert_eq!(fragment_indices_from_topology(&topo), vec![0, 1, 0, 0]);
 
-        // True frame 0: atom 0 at x=9.0, atom 2 at x=6.0 (-3.0 from 0), atom 3 at x=12.0 (+3.0 from 0, wrapped to 2.0).
-        // Notice |x3_true - x2_true| = 6.0 > half_box (5.0), so only bond-graph BFS from 0 places atom 3 at 12.0!
         let trajectory = vec![vec![
             [9.0, 5.0, 5.0],
             [1.0, 5.0, 5.0],
@@ -396,7 +373,7 @@ mod tests {
         ]];
         let boxes = vec![[10.0, 10.0, 10.0]];
 
-        let out = unwrap_system_fragments(&trajectory, &boxes, None, Some(&topo)).unwrap();
+        let out = unwrap_system(&trajectory, &boxes, None, Some(&topo)).unwrap();
         assert!((out[0][0][0] - 9.0).abs() < 1e-12);
         assert!((out[0][1][0] - 1.0).abs() < 1e-12);
         assert!((out[0][2][0] - 6.0).abs() < 1e-12);
@@ -404,35 +381,70 @@ mod tests {
     }
 
     #[test]
-    fn unwrap_system_fragments_keeps_fragment_coherent_at_half_box_branch_cut_and_validates_inputs()
-    {
-        // Anchor moves +4.9 Å (4.5 -> 9.4), partner moves +5.2 Å (6.0 -> 11.2, wrapped to 1.2)
-        // in a 10 Å -> 10.2 Å NPT box: frame 1 wrapped is [9.4, 1.0].
-        // Without fragment coherence, atom 1 sees 1.0 - 6.0 = -5.0 (> -5.1) and stays at 1.0 (8.4 Å tear!).
+    fn unwrap_system_keeps_fragment_coherent_at_half_box_branch_cut_and_validates_inputs() {
+        // True positions: frame 0 [4.5, 6.0] in L=10.0; frame 1 moves [+4.9, +5.2] to [9.4, 11.2] in L=10.2 => wrapped [9.4, 1.0].
         let traj = vec![
             vec![[4.5, 0.0, 0.0], [6.0, 0.0, 0.0]],
             vec![[9.4, 0.0, 0.0], [1.0, 0.0, 0.0]],
         ];
         let boxes = vec![[10.0, 10.0, 10.0], [10.2, 10.2, 10.2]];
-        let out = unwrap_system_fragments(&traj, &boxes, Some(&[0, 0]), None).unwrap();
+        let out = unwrap_system(&traj, &boxes, Some(&[0, 0]), None).unwrap();
         assert!((out[1][0][0] - 9.4).abs() < 1e-12);
         assert!((out[1][1][0] - 11.2).abs() < 1e-12);
 
-        // Zero or negative box dimensions must error instead of producing NaN.
-        assert!(unwrap_system_fragments(
-            &traj,
-            &[[0.0, 10.0, 10.0], [10.0, 10.0, 10.0]],
-            None,
-            None
-        )
-        .is_err());
-        // Mismatched atom count across frames must error instead of panicking.
+        assert!(
+            unwrap_system(&traj, &[[0.0, 10.0, 10.0], [10.0, 10.0, 10.0]], None, None).is_err()
+        );
         let ragged = vec![
             vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
             vec![[0.0, 0.0, 0.0]],
         ];
-        assert!(unwrap_system_fragments(&ragged, &boxes, None, None).is_err());
-        // Bad fragment_indices length must error.
-        assert!(unwrap_system_fragments(&traj, &boxes, Some(&[0]), None).is_err());
+        assert!(unwrap_system(&ragged, &boxes, None, None).is_err());
+        assert!(unwrap_system(&traj, &boxes, Some(&[0]), None).is_err());
+    }
+
+    #[test]
+    fn unwrap_system_has_no_npt_drift_across_many_box_crossings() {
+        // Step-by-step NPT MD trajectory: a 2-atom fragment (bond 1.2 Å) advances +3.0 Å per frame
+        // for 40 frames (crossing ~11 periodic boundaries) while the box expands from 10.0 Å to 12.0 Å
+        // (so k * ΔL > 11 Å > 0.5 * L_t, which causes curr_wrapped - prev_unwrapped to jump images!).
+        let mut raw_traj = Vec::new();
+        let mut boxes = Vec::new();
+        let mut expected_x0 = Vec::new();
+
+        let mut x0_wrapped = 9.6_f64; // split across frame-0 boundary (bond partner at 10.8 -> 0.8)
+        let l0 = 10.0_f64;
+        raw_traj.push(vec![
+            [x0_wrapped, 0.0, 0.0],
+            [(x0_wrapped + 1.2).rem_euclid(l0), 0.0, 0.0],
+        ]);
+        boxes.push([l0, l0, l0]);
+        expected_x0.push(x0_wrapped);
+
+        let mut x0_true = x0_wrapped;
+        for t in 1..=40 {
+            let l = 10.0 + (t as f64) * 0.05;
+            x0_true += 3.0;
+            x0_wrapped = (x0_wrapped + 3.0).rem_euclid(l);
+            let x1_wrapped = (x0_wrapped + 1.2).rem_euclid(l);
+            raw_traj.push(vec![[x0_wrapped, 0.0, 0.0], [x1_wrapped, 0.0, 0.0]]);
+            boxes.push([l, l, l]);
+            expected_x0.push(x0_true);
+        }
+
+        let out = unwrap_system(&raw_traj, &boxes, Some(&[0, 0]), None).unwrap();
+        for (t, frame) in out.iter().enumerate() {
+            assert!(
+                (frame[0][0] - expected_x0[t]).abs() < 1e-10,
+                "frame {t}: got {}, expected {}",
+                frame[0][0],
+                expected_x0[t]
+            );
+            assert!(
+                ((frame[1][0] - frame[0][0]) - 1.2).abs() < 1e-10,
+                "frame {t}: bond drifted to {}",
+                frame[1][0] - frame[0][0]
+            );
+        }
     }
 }

@@ -1,4 +1,4 @@
-use rst_core::selection::{select_full, FragmentTarget};
+use rst_core::selection::{select_full, SubsetSelection};
 use rst_core::topology::{Atom, Bond, BondType, LjTable, Topology, TopologyBuilder};
 use rst_mmpbsa::binding::{
     compute_binding_energy, compute_binding_energy_single_frame, BindingConfig, SolvationMethod,
@@ -91,8 +91,8 @@ fn binding_and_decomposition_accept_selections_and_preserve_original_residue_ind
     let expected = compute_binding_energy_single_frame(&top, &coords, &baseline_cfg).unwrap();
 
     // Pocket shell via coordinate-dependent VMD `within` expression (also matches WAT, which gets stripped!)
-    let pocket_expr = FragmentTarget::Expr("not resname LIG and within 6.0 of resname LIG".into());
-    let lig_sel = FragmentTarget::from(select_full(&top, "resname LIG").unwrap());
+    let pocket_expr = SubsetSelection::Expr("not resname LIG and within 6.0 of resname LIG".into());
+    let lig_sel = SubsetSelection::from(select_full(&top, "resname LIG").unwrap());
 
     let expr_cfg = BindingConfig::with_selections(pocket_expr.clone(), lig_sel.clone());
     let got_single = compute_binding_energy_single_frame(&top, &coords, &expr_cfg).unwrap();
@@ -230,23 +230,27 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
     assert!(compute_binding_energy_single_frame(&top, &coords, &overlap_cfg).is_err());
 
     // 2. Pocket excision (Res 2 severed from Res 1 and Res 3, paired with non-covalent Res 4)
-    // succeeds by default AND internal strained bond energy inside Res 2 cancels identically!
+    // succeeds by default, emits a covalent-cut warning, AND internal strained bond energy inside Res 2 cancels!
     let pocket_cfg = BindingConfig {
         receptor_residues: vec![2],
         ligand_residues: vec![4],
         ..BindingConfig::default()
     };
     let pocket_e = compute_binding_energy_single_frame(&top, &coords, &pocket_cfg).unwrap();
+    assert_eq!(pocket_e.warnings.len(), 1);
+    assert!(pocket_e.warnings[0].contains("2 covalent bond"));
+
     let decomp_pocket = decompose_binding_energy_selections(
         &top,
         &coords,
-        &FragmentTarget::Residues(vec![2]),
-        &FragmentTarget::Residues(vec![4]),
+        &SubsetSelection::Residues(vec![2]),
+        &SubsetSelection::Residues(vec![4]),
         &GbParams::default(),
         &SaParams::default(),
         false,
     )
     .unwrap();
+    assert_eq!(decomp_pocket.warnings.len(), 1);
     let pairwise_nonbonded: f64 = decomp_pocket
         .receptor_residues
         .iter()
@@ -256,8 +260,8 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
     // Internal bond strain cancels to 0, so delta_mm equals exact intermolecular vdW + elec!
     assert!((pocket_e.delta_mm - pairwise_nonbonded).abs() < 1e-10);
 
-    // 3. Direct covalent bond between receptor [0, 1] and ligand [2, 3] is rejected by default,
-    // and allowed when allow_covalent_cuts = true.
+    // 3. Direct covalent bond (or 1-3/1-4 excluded pair across an omitted linker atom) between
+    // receptor and ligand is rejected by default, and allowed with a warning when allow_covalent_cuts = true.
     let partner_cut_default = BindingConfig {
         receptor_residues: vec![0, 1],
         ligand_residues: vec![2, 3],
@@ -270,11 +274,19 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
         "got: {cut_err}"
     );
 
+    // Omitting 1 linker atom (atom 3) between atom 2 (Res 1) and atom 4 (Res 2) leaves a 1-3 covalent pair:
+    // must ALSO be rejected by default!
+    let one_three_cut = BindingConfig::with_selections(
+        SubsetSelection::Atoms(vec![2]),
+        SubsetSelection::Atoms(vec![4]),
+    );
+    assert!(compute_binding_energy_single_frame(&top, &coords, &one_three_cut).is_err());
+
     assert!(decompose_binding_energy_selections(
         &top,
         &coords,
-        &FragmentTarget::Residues(vec![0, 1]),
-        &FragmentTarget::Residues(vec![2, 3]),
+        &SubsetSelection::Residues(vec![0, 1]),
+        &SubsetSelection::Residues(vec![2, 3]),
         &GbParams::default(),
         &SaParams::default(),
         false,
@@ -288,12 +300,13 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
     let allowed_e =
         compute_binding_energy_single_frame(&top, &coords, &partner_cut_allowed).unwrap();
     assert!(allowed_e.delta_total.is_finite());
+    assert_eq!(allowed_e.warnings.len(), 1);
 
     let allowed_decomp = decompose_binding_energy_selections(
         &top,
         &coords,
-        &FragmentTarget::Residues(vec![0, 1]),
-        &FragmentTarget::Residues(vec![2, 3]),
+        &SubsetSelection::Residues(vec![0, 1]),
+        &SubsetSelection::Residues(vec![2, 3]),
         &GbParams::default(),
         &SaParams::default(),
         true,
@@ -301,4 +314,43 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
     .unwrap();
     assert_eq!(allowed_decomp.receptor_residues.len(), 2);
     assert_eq!(allowed_decomp.ligand_residues.len(), 2);
+    assert_eq!(allowed_decomp.warnings.len(), 1);
+
+    // 4. Intra-residue atom split under allow_covalent_cuts=true never double-counts per-residue terms.
+    let intra_res = decompose_binding_energy_selections(
+        &top,
+        &coords,
+        &SubsetSelection::Atoms(vec![0, 8]),
+        &SubsetSelection::Atoms(vec![9]),
+        &GbParams::default(),
+        &SaParams::default(),
+        true,
+    )
+    .unwrap();
+    let intra_frame = compute_binding_energy_single_frame(
+        &top,
+        &coords,
+        &BindingConfig {
+            allow_covalent_cuts: true,
+            ..BindingConfig::with_selections(
+                SubsetSelection::Atoms(vec![0, 8]),
+                SubsetSelection::Atoms(vec![9]),
+            )
+        },
+    )
+    .unwrap();
+    let sum_sa: f64 = intra_res
+        .receptor_residues
+        .iter()
+        .chain(&intra_res.ligand_residues)
+        .map(|r| r.sa)
+        .sum();
+    let sum_polar: f64 = intra_res
+        .receptor_residues
+        .iter()
+        .chain(&intra_res.ligand_residues)
+        .map(|r| r.polar)
+        .sum();
+    assert!((sum_sa - intra_frame.delta_sa).abs() < 1e-10);
+    assert!((sum_polar - intra_frame.delta_polar).abs() < 1e-10);
 }

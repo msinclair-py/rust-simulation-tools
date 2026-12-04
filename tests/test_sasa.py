@@ -545,14 +545,20 @@ ALA LIG WAT Na+
         lig_sel = topo.select("resname LIG")
         iso = compute_sasa_from_topology(topo, coords, selection=lig_sel, in_context=False, n_sphere_points=2000)
         assert iso["per_atom"].shape == (1,)
+        assert iso["per_residue"].shape == (4,)
         assert iso["total"] == pytest.approx(full_sphere, rel=0.015)
         assert iso["per_residue"][1] == pytest.approx(iso["total"])
         assert iso["per_residue"][0] == 0.0
+        assert iso["per_residue"][2] == 0.0
+
+        with pytest.raises(ValueError, match="in_context"):
+            compute_sasa_from_topology(topo, coords, selection=lig_sel, in_context=False, context="all")
 
         # In-context on ALA: occluded by LIG (3π R²), NOT by WAT or Na+!
         occ = compute_sasa_from_topology(
             topo, coords, residue_indices=[0], in_context=True, n_sphere_points=2000
         )
+        assert occ["per_residue"].shape == (4,)
         assert occ["total"] == pytest.approx(one_cap_occluded, rel=0.015)
 
         # Custom context="all" includes WAT and Na+ as occluders
@@ -573,11 +579,16 @@ ALA LIG WAT Na+
         assert traj_occ["total"][1] == pytest.approx(full_sphere, rel=0.015)
         assert set(traj_occ["per_residue"][0].keys()) == {0}
 
-        # Array-level calculate_sasa / calculate_total_sasa subset modes
-        arr_iso = calculate_total_sasa(coords[:2], np.array([1.7, 1.7]), atom_indices=[1], in_context=False, n_sphere_points=2000)
-        arr_occ = calculate_total_sasa(coords[:2], np.array([1.7, 1.7]), atom_indices=[1], in_context=True, n_sphere_points=2000)
+        # Array-level calculate_sasa / calculate_total_sasa subset modes (Selection, target_residues, context)
+        arr_iso = calculate_total_sasa(
+            coords, np.full(4, 1.7), selection=lig_sel, in_context=False, n_sphere_points=2000
+        )
+        arr_occ = calculate_sasa(
+            coords, np.full(4, 1.7), np.arange(4), target_residues=[0], in_context=True, context=[1], n_sphere_points=2000
+        )
         assert arr_iso == pytest.approx(full_sphere, rel=0.015)
-        assert arr_occ == pytest.approx(one_cap_occluded, rel=0.015)
+        assert arr_occ["total"] == pytest.approx(one_cap_occluded, rel=0.015)
+        assert arr_occ["per_residue"].shape == (4,)
 
 
 if __name__ == "__main__":

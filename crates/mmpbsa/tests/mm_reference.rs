@@ -9,7 +9,7 @@ use rst_core::amber::inpcrd::parse_inpcrd;
 use rst_core::amber::inpcrd_writer::{write_inpcrd, InpcrdData};
 use rst_core::amber::prmtop::parse_prmtop;
 use rst_core::amber::prmtop_writer::write_prmtop;
-use rst_core::selection::FragmentTarget;
+use rst_core::selection::SubsetSelection;
 use rst_core::topology::Topology;
 use rst_mmpbsa::decomposition::decompose_binding_energy_selections;
 use rst_mmpbsa::gb_energy::GbParams;
@@ -84,8 +84,8 @@ fn decomposition_pair_terms_match_reference() {
     let d = decompose_binding_energy_selections(
         &top,
         &coords,
-        &FragmentTarget::Residues(rec),
-        &FragmentTarget::Residues(lig),
+        &SubsetSelection::Residues(rec),
+        &SubsetSelection::Residues(lig),
         &GbParams::default(),
         &SaParams::default(),
         true,

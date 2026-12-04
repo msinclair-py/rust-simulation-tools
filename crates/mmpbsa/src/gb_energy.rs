@@ -7,7 +7,7 @@
 
 use crate::subsystem::extract_single_subsystem;
 use rayon::prelude::*;
-use rst_core::selection::FragmentTarget;
+use rst_core::selection::SubsetSelection;
 use rst_core::topology::Topology;
 use rst_core::units::COULOMB_KCAL_ANGSTROM;
 
@@ -364,7 +364,7 @@ pub fn compute_gb_energy_subset(
     topology: &Topology,
     coords: &[[f64; 3]],
     params: &GbParams,
-    selection: Option<&FragmentTarget>,
+    selection: Option<&SubsetSelection>,
 ) -> Result<GbEnergy, String> {
     let (sub_top, sub_coords) = extract_single_subsystem(topology, coords, selection)?;
     Ok(compute_gb_energy(&sub_top, &sub_coords, params))
