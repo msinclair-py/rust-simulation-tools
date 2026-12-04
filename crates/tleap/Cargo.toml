@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 rst-core = { path = "../core" }
 rst-antechamber = { path = "../antechamber" }
-rand = "0.8"
+rand = "0.10"
 thiserror = "2"
 log = "0.4"
 
