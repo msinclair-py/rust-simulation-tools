@@ -102,7 +102,7 @@ jobs:
           ref: ${{ inputs.release_tag }}
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -210,7 +210,7 @@ jobs:
           ref: ${{ inputs.release_tag }}
 
       - name: Set up Python (PyO3 needs a supported interpreter for clippy)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ needs.configure.outputs.min-python }}
 
@@ -255,7 +255,7 @@ jobs:
         with:
           ref: ${{ inputs.release_tag }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ needs.configure.outputs.min-python }}
 
