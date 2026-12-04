@@ -8,6 +8,18 @@ on:
   pull_request:
     branches: [ main, develop ]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      publish_release:
+        description: "Run full CI matrix and publish release artifacts to PyPI"
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: "Optional tag ref to check out when publishing a release"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   configure:
@@ -22,6 +34,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag }}
 
       # Single source of truth: supported Python versions come from pyproject.toml
       # classifiers; routine runs (develop PRs and branch pushes) test only the
@@ -32,6 +46,7 @@ jobs:
         env:
           FULL_TIER: >-
             ${{
+              inputs.publish_release ||
               (github.event_name == 'pull_request' && github.base_ref == 'main') ||
               startsWith(github.ref, 'refs/tags/v') ||
               github.event_name == 'workflow_dispatch'
@@ -83,6 +98,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag }}
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -122,6 +139,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -150,6 +169,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag }}
 
       - name: Install AmberTools
         uses: mamba-org/setup-micromamba@v2
@@ -185,6 +206,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag }}
 
       - name: Set up Python (PyO3 needs a supported interpreter for clippy)
         uses: actions/setup-python@v5
@@ -229,6 +252,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag }}
 
       - uses: actions/setup-python@v5
         with:
@@ -258,6 +283,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag }}
 
       - name: Build sdist
         uses: PyO3/maturin-action@v1
@@ -275,7 +302,7 @@ jobs:
   release:
     name: Release to PyPI
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release
     needs: [test, rust-tests, ambertools-oracle, build-wheels, build-sdist]
     permissions:
       id-token: write

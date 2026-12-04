@@ -17,4 +17,5 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root, created lazi
 ## Git workflow
 
 - `develop` is the integration branch. Branch features and bug fixes off `develop` and open PRs back onto `develop`.
-- `main` receives periodic release PRs from `develop`. Don't open feature or fix PRs directly against `main`.
+- `main` receives periodic release PRs from `develop` merged with `--merge` (preserving commit history). Don't open feature or fix PRs directly against `main`.
+- Use Conventional Commits (`feat:`, `fix:`, `perf:`, `refactor:`, `docs:`, `test:`, `ci:`, `chore:`, with `!` for breaking changes) on commit messages and PR titles so `release-please` derives releases and `CHANGELOG.md` entries on `main`.
