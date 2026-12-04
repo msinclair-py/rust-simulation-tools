@@ -4,6 +4,8 @@
 //!
 //! Uses the Shrake-Rupley SASA evaluator from `rst_sasa`.
 
+use crate::subsystem::extract_single_subsystem;
+use rst_core::selection::FragmentTarget;
 use rst_core::topology::Topology;
 use rst_sasa::{SasaConfig, SasaModel};
 
@@ -70,6 +72,17 @@ pub fn compute_sa_energy(topology: &Topology, coords: &[[f64; 3]], params: &SaPa
         total_sasa,
         per_atom_sasa,
     }
+}
+
+/// Compute SA non-polar solvation energy on `topology` or an optional fragment `selection`.
+pub fn compute_sa_energy_subset(
+    topology: &Topology,
+    coords: &[[f64; 3]],
+    params: &SaParams,
+    selection: Option<&FragmentTarget>,
+) -> Result<SaEnergy, String> {
+    let (sub_top, sub_coords) = extract_single_subsystem(topology, coords, selection)?;
+    Ok(compute_sa_energy(&sub_top, &sub_coords, params))
 }
 
 #[cfg(test)]

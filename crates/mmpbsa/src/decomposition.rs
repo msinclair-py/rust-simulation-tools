@@ -7,7 +7,8 @@
 
 use crate::gb_energy::{GbEnergy, GbParams};
 use crate::sa_energy::{SaEnergy, SaParams};
-use crate::subsystem::{build_complex_subsystem, extract_coords, PartnerSubsystem};
+use crate::subsystem::{build_complex_subsystem_targets, extract_coords, PartnerSubsystem};
+use rst_core::selection::FragmentTarget;
 use rst_core::topology::Topology;
 use rst_mm::{nonbonded, MmModel};
 
@@ -82,10 +83,33 @@ pub fn decompose_binding_energy(
     decompose_binding_energy_impl(
         complex_top,
         coords,
-        receptor_residues,
-        ligand_residues,
+        &FragmentTarget::Residues(receptor_residues.to_vec()),
+        &FragmentTarget::Residues(ligand_residues.to_vec()),
         gb_params,
         sa_params,
+        false,
+        None,
+    )
+}
+
+/// Decompose binding free energy per residue using general [`FragmentTarget`] selections.
+pub fn decompose_binding_energy_selections(
+    complex_top: &Topology,
+    coords: &[[f64; 3]],
+    receptor: &FragmentTarget,
+    ligand: &FragmentTarget,
+    gb_params: &GbParams,
+    sa_params: &SaParams,
+    allow_covalent_cuts: bool,
+) -> Result<DecompositionResult, String> {
+    decompose_binding_energy_impl(
+        complex_top,
+        coords,
+        receptor,
+        ligand,
+        gb_params,
+        sa_params,
+        allow_covalent_cuts,
         None,
     )
 }
@@ -105,10 +129,11 @@ pub fn decompose_binding_energy_with_precomputed(
     decompose_binding_energy_impl(
         complex_top,
         coords,
-        receptor_residues,
-        ligand_residues,
+        &FragmentTarget::Residues(receptor_residues.to_vec()),
+        &FragmentTarget::Residues(ligand_residues.to_vec()),
         gb_params,
         sa_params,
+        false,
         Some(precomputed),
     )
 }
@@ -146,13 +171,21 @@ fn assemble_contributions(
 fn decompose_binding_energy_impl(
     complex_top: &Topology,
     coords: &[[f64; 3]],
-    receptor_residues: &[usize],
-    ligand_residues: &[usize],
+    receptor: &FragmentTarget,
+    ligand: &FragmentTarget,
     gb_params: &GbParams,
     sa_params: &SaParams,
+    allow_covalent_cuts: bool,
     precomputed: Option<PrecomputedEnergies>,
 ) -> Result<DecompositionResult, String> {
-    let sub = build_complex_subsystem(complex_top, receptor_residues, ligand_residues)?;
+    let ref_coords = (coords.len() == complex_top.n_atoms()).then_some(coords);
+    let sub = build_complex_subsystem_targets(
+        complex_top,
+        receptor,
+        ligand,
+        ref_coords,
+        allow_covalent_cuts,
+    )?;
     let complex_coords = sub.extract_frame_coords(coords)?;
     let (rec_sub_top, lig_sub_top) = sub.partner_topologies()?;
     let effective_complex_top = &sub.topology;

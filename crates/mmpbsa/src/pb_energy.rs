@@ -13,7 +13,8 @@ use crate::pb_solver::{
     compute_elec_energy, interpolated_boundary, solve_lpbe_multigrid, BoundaryCondition,
     PbSolveResult,
 };
-use crate::subsystem::extract_coords;
+use crate::subsystem::extract_single_subsystem;
+use rst_core::selection::FragmentTarget;
 use rst_core::topology::Topology;
 
 /// Parameters for PB solvation energy calculation.
@@ -433,32 +434,19 @@ pub fn compute_pb_energy(topology: &Topology, coords: &[[f64; 3]], params: &PbPa
     }
 }
 
-/// Strip a solvated topology down to specified solute residues and return
-/// the extracted sub-topology with matching coordinates.
-fn strip_to_solute(
+/// Compute PB polar solvation energy on `topology` or an optional fragment `selection`.
+pub fn compute_pb_energy_subset(
     topology: &Topology,
     coords: &[[f64; 3]],
-    solute_residues: &[usize],
-) -> Result<(Topology, Vec<[f64; 3]>), String> {
-    let selection = topology.build_selection(solute_residues)?;
-    let sub_top = topology.subset(&selection.atom_indices)?;
-    let sub_coords = extract_coords(coords, &selection.atom_indices);
-    log::info!(
-        "PB: stripped solvated topology from {} to {} atoms ({} solute residues)",
-        topology.n_atoms(),
-        sub_top.n_atoms(),
-        solute_residues.len(),
-    );
-    Ok((sub_top, sub_coords))
+    params: &PbParams,
+    selection: Option<&FragmentTarget>,
+) -> Result<PbEnergy, String> {
+    let (sub_top, sub_coords) = extract_single_subsystem(topology, coords, selection)?;
+    Ok(compute_pb_energy(&sub_top, &sub_coords, params))
 }
 
 /// Compute PB polar solvation energy, automatically stripping solvent if
 /// `solute_residues` is provided.
-///
-/// When working with solvated (unstripped) topologies, pass the 0-based
-/// residue indices of the solute. The function will extract the sub-topology
-/// and slice coordinates before running the PB solver, avoiding the need to
-/// write a desolvated topology to disk.
 ///
 /// If `solute_residues` is `None`, the full topology is used as-is (assumes
 /// it is already stripped or you want all atoms included).
@@ -468,13 +456,8 @@ pub fn compute_pb_energy_solvated(
     params: &PbParams,
     solute_residues: Option<&[usize]>,
 ) -> Result<PbEnergy, String> {
-    match solute_residues {
-        Some(residues) => {
-            let (sub_top, sub_coords) = strip_to_solute(topology, coords, residues)?;
-            Ok(compute_pb_energy(&sub_top, &sub_coords, params))
-        }
-        None => Ok(compute_pb_energy(topology, coords, params)),
-    }
+    let target = solute_residues.map(|r| FragmentTarget::Residues(r.to_vec()));
+    compute_pb_energy_subset(topology, coords, params, target.as_ref())
 }
 
 #[cfg(test)]

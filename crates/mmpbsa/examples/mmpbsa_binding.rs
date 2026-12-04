@@ -79,6 +79,7 @@ fn main() {
         stride: 1,
         start_frame: 0,
         end_frame: usize::MAX,
+        ..BindingConfig::default()
     };
 
     // -------------------------------------------------------------------------

@@ -13,6 +13,7 @@ from rust_simulation_tools import (
     compute_mm_energy,
     compute_gb_energy,
     compute_sa_energy,
+    compute_pb_energy,
     compute_binding_energy,
     compute_binding_energy_single_frame,
     decompose_binding_energy,
@@ -36,7 +37,7 @@ SOLVATED_PEPTIDE_PRMTOP = (
 N_TEST_RESIDUES = 20
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def full_topology():
     """Load the full AMBER topology."""
     path = DATA_DIR / "amber.prmtop"
@@ -45,7 +46,7 @@ def full_topology():
     return read_prmtop(str(path))
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def dcd_path():
     """Path to the full DCD trajectory (matches amber.prmtop)."""
     path = DATA_DIR / "amber.dcd"
@@ -54,7 +55,7 @@ def dcd_path():
     return str(path)
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def first_frame_angstrom(full_topology, dcd_path):
     """First frame coordinates in Angstroms (returned directly by DcdReader)."""
     reader = DcdReader(dcd_path)
@@ -62,7 +63,7 @@ def first_frame_angstrom(full_topology, dcd_path):
     return frame
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def sub_topology(full_topology):
     """Extract a small sub-topology (first N_TEST_RESIDUES residues) for fast tests."""
     ptrs = np.array(full_topology.residue_pointers())
@@ -71,14 +72,14 @@ def sub_topology(full_topology):
     return extract_subtopology(full_topology, atom_indices), atom_indices
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def sub_coords(first_frame_angstrom, sub_topology):
     """Coordinates for the sub-topology atoms in Angstroms."""
     _sub_topo, atom_indices = sub_topology
     return first_frame_angstrom[atom_indices]
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def sub_topo(sub_topology):
     """Just the sub-topology object."""
     return sub_topology[0]
@@ -86,9 +87,9 @@ def sub_topo(sub_topology):
 
 @pytest.fixture
 def residue_split():
-    """Split the test residues into receptor and ligand halves."""
+    """Split the test residues into two non-covalently-linked segments (omitting linker residue mid - 1)."""
     mid = N_TEST_RESIDUES // 2
-    return list(range(0, mid)), list(range(mid, N_TEST_RESIDUES))
+    return list(range(0, mid - 1)), list(range(mid, N_TEST_RESIDUES))
 
 
 class TestMmEnergy:
@@ -334,10 +335,10 @@ class TestTrajectoryBinding:
     @pytest.mark.slow
     def test_trajectory_binding_dcd(self, full_topology, dcd_path):
         """Trajectory binding energy strips solvent/ions from broad residue ranges."""
-        solute = full_topology.select("protein")
-        mid = solute.n_residues // 2
-        receptor_res = list(range(0, mid))
-        ligand_res = list(range(mid, full_topology.n_residues))
+        # Chain 0 is residues 0..1365; chain 1 (binder) starts at residue 1365.
+        chain_break = 1365
+        receptor_res = list(range(0, chain_break))
+        ligand_res = list(range(chain_break, full_topology.n_residues))
 
         result = compute_binding_energy(
             full_topology,
@@ -358,13 +359,13 @@ class TestTrajectoryBinding:
     def test_trajectory_last_frame_coords(self, full_topology, dcd_path):
         """Last frame coordinates have the stripped complex shape."""
         solute = full_topology.select("protein")
-        mid = solute.n_residues // 2
+        chain_break = 1365
 
         result = compute_binding_energy(
             full_topology,
             trajectory_path=dcd_path,
-            receptor_residues=list(range(0, mid)),
-            ligand_residues=list(range(mid, full_topology.n_residues)),
+            receptor_residues=list(range(0, chain_break)),
+            ligand_residues=list(range(chain_break, full_topology.n_residues)),
             trajectory_format="dcd",
             stride=500,
         )
@@ -429,21 +430,21 @@ class TestSolvatedTopology:
         Passes the full solvated topology + receptor/ligand residue indices and
         verifies the result matches computing on a pre-stripped complex sub-topology.
         """
-        # Use first N_TEST_RESIDUES residues, split into receptor/ligand halves.
+        # Use two non-covalently-linked segments (omitting residue mid - 1).
         mid = N_TEST_RESIDUES // 2
-        receptor_res_orig = list(range(0, mid))
+        receptor_res_orig = list(range(0, mid - 1))
         ligand_res_orig = list(range(mid, N_TEST_RESIDUES))
 
         # --- Stripped path: manually extract complex sub-topology first ---
-        complex_res = list(range(0, N_TEST_RESIDUES))
+        complex_res = receptor_res_orig + ligand_res_orig
         complex_sel = full_topology.build_selection(complex_res)
         complex_atom_indices = list(int(x) for x in complex_sel["atom_indices"])
         stripped_top = extract_subtopology(full_topology, complex_atom_indices)
         stripped_coords = first_frame_angstrom[complex_atom_indices]
 
-        # Residues in stripped topology are 0..N_TEST_RESIDUES (identity mapping)
-        stripped_receptor_res = list(range(0, mid))
-        stripped_ligand_res = list(range(mid, N_TEST_RESIDUES))
+        n_rec = len(receptor_res_orig)
+        stripped_receptor_res = list(range(0, n_rec))
+        stripped_ligand_res = list(range(n_rec, len(complex_res)))
 
         frame_stripped = compute_binding_energy_single_frame(
             stripped_top, stripped_coords,
@@ -478,13 +479,13 @@ class TestSolvatedTopology:
         expected_frame = compute_binding_energy_single_frame(
             topo,
             coords,
-            receptor_residues=[0, 1, 2, 3],
+            receptor_residues=[0, 1, 2],
             ligand_residues=[4, 5, 6, 7],
         )
         got_frame = compute_binding_energy_single_frame(
             topo,
             coords,
-            receptor_residues=[0, 1, 2, 3, 8, 12],
+            receptor_residues=[0, 1, 2, 8, 12],
             ligand_residues=list(range(4, topo.n_residues)),
         )
         np.testing.assert_allclose(got_frame.delta_total, expected_frame.delta_total, atol=1e-8)
@@ -495,16 +496,16 @@ class TestSolvatedTopology:
         expected_decomp = decompose_binding_energy(
             topo,
             coords,
-            receptor_residues=[0, 1, 2, 3],
+            receptor_residues=[0, 1, 2],
             ligand_residues=[4, 5, 6, 7],
         )
         got_decomp = decompose_binding_energy(
             topo,
             coords,
-            receptor_residues=[0, 1, 2, 3, 8, 12],
+            receptor_residues=[0, 1, 2, 8, 12],
             ligand_residues=list(range(4, topo.n_residues)),
         )
-        assert [r.residue_index for r in got_decomp.receptor_residues] == [0, 1, 2, 3]
+        assert [r.residue_index for r in got_decomp.receptor_residues] == [0, 1, 2]
         assert [r.residue_index for r in got_decomp.ligand_residues] == [4, 5, 6, 7]
         np.testing.assert_allclose(
             [r.total() for r in got_decomp.ligand_residues],
@@ -584,6 +585,105 @@ class TestSaParamsConfig:
         sa_large = compute_sa_energy(sub_topo, sub_coords, SaParams(probe_radius=2.0))
 
         assert sa_large.total_sasa != sa_small.total_sasa
+
+
+class TestFragmentSelectionsAndCovalentCuts:
+    """Tests for fragment/Selection support, interleaved subset errors, and covalent cut guards."""
+
+    def test_extract_subtopology_rejects_interleaved_residue_atoms(self):
+        topo = read_prmtop(str(SOLVATED_PEPTIDE_PRMTOP))
+        res0 = list(topo.get_atom_indices([0]))
+        res1 = list(topo.get_atom_indices([1]))
+        interleaved = [int(res0[0]), int(res1[0]), int(res0[1])]
+        with pytest.raises(ValueError, match="contiguous"):
+            extract_subtopology(topo, interleaved)
+
+    def test_single_subsystem_evaluators_accept_selection_expr_and_interleaved_atoms(self):
+        topo = read_prmtop(str(SOLVATED_PEPTIDE_PRMTOP))
+        idx = np.arange(topo.n_atoms, dtype=np.float64)
+        coords = np.column_stack([
+            (idx % 14) * 3.5,
+            ((idx // 14) % 14) * 3.5,
+            (idx // 196) * 3.5,
+        ])
+
+        target_res = [2, 3]
+        atom_idx = [int(x) for x in topo.get_atom_indices(target_res)]
+        manual_top = extract_subtopology(topo, atom_idx)
+        manual_coords = coords[atom_idx]
+
+        exp_mm = compute_mm_energy(manual_top, manual_coords).total()
+        exp_gb = compute_gb_energy(manual_top, manual_coords).total
+        exp_sa = compute_sa_energy(manual_top, manual_coords).total
+        from rust_simulation_tools import PbParams
+        pb_params = PbParams(grid_spacing=1.5, grid_buffer=6.0, fillratio=0.0)
+        exp_pb = compute_pb_energy(manual_top, manual_coords, pb_params).total
+
+        sel_obj = topo.select("resid 3-4")
+        # Reverse atom list interleaves/permutes across residues 3 and 2; canonical resolver aligns both!
+        reversed_atoms = list(reversed(atom_idx))
+
+        for kwargs in [
+            {"selection": sel_obj},
+            {"selection": "resid 3-4"},
+            {"selection": reversed_atoms},
+            {"residue_indices": target_res},
+        ]:
+            assert compute_mm_energy(topo, coords, **kwargs).total() == pytest.approx(exp_mm, abs=1e-8)
+            assert compute_gb_energy(topo, coords, **kwargs).total == pytest.approx(exp_gb, abs=1e-8)
+            assert compute_sa_energy(topo, coords, **kwargs).total == pytest.approx(exp_sa, abs=1e-8)
+
+        assert compute_pb_energy(topo, coords, pb_params, selection=sel_obj).total == pytest.approx(
+            exp_pb, abs=1e-8
+        )
+
+    def test_binding_and_decomposition_with_selections_residue_preservation_and_covalent_cuts(self):
+        topo = read_prmtop(str(SOLVATED_PEPTIDE_PRMTOP))
+        idx = np.arange(topo.n_atoms, dtype=np.float64)
+        coords = np.column_stack([
+            (idx % 14) * 3.5,
+            ((idx // 14) % 14) * 3.5,
+            (idx // 196) * 3.5,
+        ])
+
+        # Residues 0..8 are covalently bonded peptide residues!
+        # Direct covalent bond between [1, 2] and [3, 4] is rejected unless allow_covalent_cuts=True.
+        rec_sel = topo.select("resid 2-3")  # 0-based residues [1, 2]
+        lig_sel = topo.select("resid 4-5")  # 0-based residues [3, 4]
+
+        with pytest.raises(ValueError, match="covalent"):
+            compute_binding_energy_single_frame(topo, coords, rec_sel, lig_sel)
+
+        with pytest.raises(ValueError, match="covalent"):
+            decompose_binding_energy(topo, coords, rec_sel, lig_sel)
+
+        frame = compute_binding_energy_single_frame(
+            topo, coords, receptor_selection=rec_sel, ligand_selection="resid 4-5", allow_covalent_cuts=True
+        )
+        expected_frame = compute_binding_energy_single_frame(
+            topo, coords, receptor_residues=[1, 2], ligand_residues=[3, 4], allow_covalent_cuts=True
+        )
+        assert frame.delta_total == pytest.approx(expected_frame.delta_total, abs=1e-8)
+
+        decomp = decompose_binding_energy(
+            topo, coords, receptor_selection=rec_sel, ligand_selection=lig_sel, allow_covalent_cuts=True
+        )
+        # Original 0-based Topology residue indices [1, 2] and [3, 4] are preserved (NOT remapped to 0..4)!
+        assert [r.residue_index for r in decomp.receptor_residues] == [1, 2]
+        assert [r.residue_index for r in decomp.ligand_residues] == [3, 4]
+
+        # Pocket excision: non-adjacent residues [1] vs [5] have covalent cuts to [0, 2] and [4, 6],
+        # NOT to each other, so allow_covalent_cuts=False succeeds!
+        excised = compute_binding_energy_single_frame(
+            topo, coords, receptor_selection="resid 2", ligand_selection="resid 6"
+        )
+        assert np.isfinite(excised.delta_total)
+
+        excised_decomp = decompose_binding_energy(
+            topo, coords, receptor_selection="resid 2", ligand_selection="resid 6"
+        )
+        assert [r.residue_index for r in excised_decomp.receptor_residues] == [1]
+        assert [r.residue_index for r in excised_decomp.ligand_residues] == [5]
 
 
 if __name__ == "__main__":

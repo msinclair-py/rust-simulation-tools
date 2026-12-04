@@ -28,6 +28,86 @@ pub use eval::SelectionContext;
 pub use selection::Selection;
 
 use crate::topology::Topology;
+use std::collections::{BTreeSet, HashSet};
+
+/// Specification of a biomolecular fragment or subset within a [`Topology`].
+#[derive(Debug, Clone)]
+pub enum FragmentTarget {
+    /// 0-based atom indices in the [`Topology`].
+    Atoms(Vec<usize>),
+    /// 0-based residue indices in the [`Topology`].
+    Residues(Vec<usize>),
+    /// Pre-built [`Selection`] object.
+    Selection(Box<Selection>),
+    /// VMD-style selection expression (evaluated with coordinates when supplied).
+    Expr(String),
+}
+
+impl From<Selection> for FragmentTarget {
+    fn from(sel: Selection) -> Self {
+        Self::Selection(Box::new(sel))
+    }
+}
+
+impl FragmentTarget {
+    /// Resolve this target against `topology` (and optional full-topology `coordinates`
+    /// for spatial queries such as `within`), preserving first-seen atom order.
+    pub fn resolve_atoms(
+        &self,
+        topology: &Topology,
+        coordinates: Option<&[[f64; 3]]>,
+    ) -> Result<Vec<usize>, String> {
+        let n_atoms = topology.n_atoms();
+        let raw: Vec<usize> = match self {
+            Self::Atoms(atoms) => {
+                if let Some(&bad) = atoms.iter().find(|&&a| a >= n_atoms) {
+                    return Err(format!(
+                        "Atom index {bad} out of range (0-{})",
+                        n_atoms.saturating_sub(1)
+                    ));
+                }
+                atoms.clone()
+            }
+            Self::Residues(residues) => topology.get_atom_indices_for_residues(residues)?,
+            Self::Selection(sel) => {
+                if let Some(&bad) = sel.indices.iter().find(|&&a| a >= n_atoms) {
+                    return Err(format!(
+                        "Selection atom index {bad} out of range (0-{})",
+                        n_atoms.saturating_sub(1)
+                    ));
+                }
+                sel.indices.clone()
+            }
+            Self::Expr(expr) => match coordinates {
+                Some(coords) if coords.len() == n_atoms => {
+                    select_with_coordinates(topology, expr, coords).map_err(|e| e.to_string())?
+                }
+                _ => select(topology, expr).map_err(|e| e.to_string())?,
+            },
+        };
+
+        let mut seen = HashSet::with_capacity(raw.len());
+        let mut deduped = Vec::with_capacity(raw.len());
+        for idx in raw {
+            if seen.insert(idx) {
+                deduped.push(idx);
+            }
+        }
+        Ok(deduped)
+    }
+
+    /// Resolve this target into canonical ascending [`Topology`] atom order
+    /// (guaranteeing that atoms of each residue are contiguous for [`Topology::subset`]).
+    pub fn resolve_canonical(
+        &self,
+        topology: &Topology,
+        coordinates: Option<&[[f64; 3]]>,
+    ) -> Result<Vec<usize>, String> {
+        let atoms = self.resolve_atoms(topology, coordinates)?;
+        let sorted: BTreeSet<usize> = atoms.into_iter().collect();
+        Ok(sorted.into_iter().collect())
+    }
+}
 
 /// Select atoms using a VMD-style selection expression (topology only).
 /// Returns a vector of atom indices.

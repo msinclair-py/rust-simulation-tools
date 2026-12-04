@@ -547,4 +547,26 @@ mod tests {
         assert!(full.subset(&[3, 3]).is_err(), "repeated");
         assert!(full.subset(&[6]).is_err(), "out of range");
     }
+
+    #[test]
+    fn subset_rejects_interleaved_residue_atoms_but_allows_contiguous_residue_blocks() {
+        let mut b = TopologyBuilder::new("two residues");
+        b.set_lj_table(LjTable::from_rmin_half_epsilon(&[(1.9, 0.1)]));
+        b.add_residue("AAA");
+        b.add_atom(atom("A0"));
+        b.add_atom(atom("A1"));
+        b.add_residue("BBB");
+        b.add_atom(atom("B0"));
+        b.add_atom(atom("B1"));
+        let full = b.build().unwrap();
+
+        // Interleaved residue 0 -> residue 1 -> residue 0 must error instead of splitting AAA.
+        assert!(full.subset(&[0, 2, 1]).is_err());
+
+        // Intra-residue permutation and swapped contiguous residue blocks remain valid 2-residue subsets.
+        let swapped = full.subset(&[3, 2, 1, 0]).unwrap();
+        assert_eq!(swapped.n_residues(), 2);
+        assert_eq!(swapped.residue_labels(), &["BBB", "AAA"]);
+        assert_eq!(swapped.atom_names(), &["B1", "B0", "A1", "A0"]);
+    }
 }

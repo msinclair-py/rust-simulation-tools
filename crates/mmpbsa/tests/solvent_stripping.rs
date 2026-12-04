@@ -136,6 +136,7 @@ fn binding_energy_strips_water_and_mobile_ions_across_gb_pb_and_trajectory() {
             stride: 1,
             start_frame: 0,
             end_frame: usize::MAX,
+            ..BindingConfig::default()
         };
         // Union [0..=6] covers all 14 atoms in `top` (previously hit unsolvated fast path).
         let spanning_solvent = BindingConfig {
@@ -169,6 +170,7 @@ fn binding_energy_strips_water_and_mobile_ions_across_gb_pb_and_trajectory() {
         stride: 1,
         start_frame: 0,
         end_frame: usize::MAX,
+        ..BindingConfig::default()
     };
     let solvated_cfg = BindingConfig {
         receptor_residues: vec![0, 1, 3, 5],
@@ -201,6 +203,7 @@ fn binding_energy_errors_when_receptor_or_ligand_empty_after_stripping() {
         stride: 1,
         start_frame: 0,
         end_frame: usize::MAX,
+        ..BindingConfig::default()
     };
 
     // Receptor contains only Na+ and WAT.
@@ -321,6 +324,7 @@ fn last_frame_coords_from_trajectory_works_directly_in_decomposition() {
         stride: 1,
         start_frame: 0,
         end_frame: usize::MAX,
+        ..BindingConfig::default()
     };
     let traj = compute_binding_energy(&top, &mdcrd_path, &cfg).unwrap();
     let _ = std::fs::remove_file(&mdcrd_path);

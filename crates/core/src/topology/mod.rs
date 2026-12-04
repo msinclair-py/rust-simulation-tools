@@ -534,9 +534,19 @@ impl Topology {
         b.set_lj_table(self.lj.clone());
         let residue_of = self.atom_residue_indices();
         let mut last_residue = None;
+        let mut closed_residues = std::collections::HashSet::new();
         for &old in atoms {
             let r = residue_of[old];
             if last_residue != Some(r) {
+                if closed_residues.contains(&r) {
+                    return Err(format!(
+                        "subset atoms of residue {r} ({}) must be contiguous",
+                        self.residue_labels[r]
+                    ));
+                }
+                if let Some(prev) = last_residue {
+                    closed_residues.insert(prev);
+                }
                 b.add_residue(&self.residue_labels[r]);
                 last_residue = Some(r);
             }

@@ -1,15 +1,17 @@
 use ndarray::Array2;
 use numpy::{
-    PyArray2, PyArray3, PyArrayDescrMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+    PyArray2, PyArray3, PyArrayDescrMethods, PyReadonlyArray2, PyReadonlyArray3,
     PyUntypedArrayMethods, ToPyArray,
 };
 use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
 
 use rst_core::trajectory::dcd::FrameRange;
-use rst_core::wrapping::{unwrap_dcd, unwrap_system, UnwrapDcdError};
+use rst_core::wrapping::{unwrap_dcd_fragments, unwrap_system_fragments, UnwrapDcdError};
 
-use crate::{array2_to_coords, array3_to_trajectory, trajectory_to_array3};
+use crate::{
+    array2_to_coords, array3_to_trajectory, extract_usize_vec, trajectory_to_array3, PyTopology,
+};
 
 fn extract_f32_or_f64<'py, D: ndarray::Dimension>(
     py: Python<'py>,
@@ -29,13 +31,16 @@ fn extract_f32_or_f64<'py, D: ndarray::Dimension>(
 ///
 /// `trajectory` `(n_frames, n_atoms, 3)` and `box_dimensions` `(n_frames, 3)`
 /// use Å and return unwrapped coordinates in Å (preserving float32/float64 dtype).
+/// Optional `fragment_indices` `(n_atoms,)` and/or `topology` make fragments whole in frame 0
+/// and unwrap them coherently across frames.
 #[pyfunction]
-#[pyo3(name = "unwrap_system", signature = (trajectory, box_dimensions, fragment_indices=None))]
+#[pyo3(name = "unwrap_system", signature = (trajectory, box_dimensions, fragment_indices=None, topology=None))]
 fn unwrap_system_py<'py>(
     py: Python<'py>,
     trajectory: &Bound<'py, numpy::PyUntypedArray>,
     box_dimensions: &Bound<'py, numpy::PyUntypedArray>,
-    #[allow(unused_variables)] fragment_indices: Option<PyReadonlyArray1<'py, i64>>,
+    fragment_indices: Option<&Bound<'py, PyAny>>,
+    topology: Option<&PyTopology>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (traj_f64, is_f32): (PyReadonlyArray3<'py, f64>, bool) =
         extract_f32_or_f64(py, trajectory)?;
@@ -51,10 +56,20 @@ fn unwrap_system_py<'py>(
         )));
     }
 
+    let frags = fragment_indices
+        .map(|obj| extract_usize_vec(obj, "fragment_indices"))
+        .transpose()?;
+
     let traj_vec = array3_to_trajectory(&traj_arr);
     let box_vec = array2_to_coords(&box_arr);
 
-    let unwrapped = unwrap_system(&traj_vec, &box_vec).map_err(PyValueError::new_err)?;
+    let unwrapped = unwrap_system_fragments(
+        &traj_vec,
+        &box_vec,
+        frags.as_deref(),
+        topology.map(|t| &t.inner),
+    )
+    .map_err(PyValueError::new_err)?;
 
     let result_f64 = trajectory_to_array3(&unwrapped).to_pyarray(py);
 
@@ -70,31 +85,32 @@ fn unwrap_system_py<'py>(
 ///
 /// Reads coordinates and box dimensions directly from the DCD file,
 /// performs unwrapping, and returns the unwrapped trajectory.
-///
-/// # Arguments
-/// * `dcd_path` - Path to the DCD trajectory file
-/// * `start_frame` - First frame to read (0-indexed, default 0)
-/// * `end_frame` - Last frame to read (exclusive, default all frames)
-/// * `stride` - Read every Nth frame (default 1)
-///
-/// # Returns
-/// Tuple of `(unwrapped_trajectory, box_dimensions)` in Å with shapes
-/// `(n_frames, n_atoms, 3)` and `(n_frames, 3)`.
 #[pyfunction]
-#[pyo3(name = "unwrap_dcd", signature = (dcd_path, start_frame=0, end_frame=None, stride=1))]
+#[pyo3(name = "unwrap_dcd", signature = (dcd_path, start_frame=0, end_frame=None, stride=1, fragment_indices=None, topology=None))]
 fn unwrap_dcd_py<'py>(
     py: Python<'py>,
     dcd_path: &str,
     start_frame: usize,
     end_frame: Option<usize>,
     stride: usize,
+    fragment_indices: Option<&Bound<'py, PyAny>>,
+    topology: Option<&PyTopology>,
 ) -> PyResult<(Bound<'py, PyArray3<f64>>, Bound<'py, PyArray2<f64>>)> {
     let range = FrameRange {
         start: start_frame,
         end: end_frame,
         stride,
     };
-    let out = unwrap_dcd(dcd_path, range).map_err(|e| match e {
+    let frags = fragment_indices
+        .map(|obj| extract_usize_vec(obj, "fragment_indices"))
+        .transpose()?;
+    let out = unwrap_dcd_fragments(
+        dcd_path,
+        range,
+        frags.as_deref(),
+        topology.map(|t| &t.inner),
+    )
+    .map_err(|e| match e {
         UnwrapDcdError::Io(m) => PyIOError::new_err(m),
         UnwrapDcdError::Invalid(m) => PyValueError::new_err(m),
     })?;

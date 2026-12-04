@@ -486,6 +486,99 @@ class TestTopologySasa:
                     direct["per_residue"][frame_idx][res_idx]
                 )
 
+    def test_fragment_sasa_isolated_vs_in_context_and_solvent_stripping(self, tmp_path):
+        """Fragment SASA supports Selection, VMD str, atom/residue indices, and isolated vs occluded modes."""
+        pointers = [0] * 28
+        pointers[0] = 4   # NATOM
+        pointers[1] = 1   # NTYPES
+        pointers[11] = 4  # NRES
+        pointers_str = " ".join(str(x) for x in pointers)
+        prmtop_text = f"""%VERSION  VERSION_STAMP = V0001.000
+%FLAG TITLE
+%FORMAT(20a4)
+solvated_sasa
+%FLAG POINTERS
+%FORMAT(10I8)
+{pointers_str}
+%FLAG ATOM_NAME
+%FORMAT(20a4)
+CA  C1  O   Na+ 
+%FLAG CHARGE
+%FORMAT(5E16.8)
+  0.0  0.0  0.0  0.0
+%FLAG ATOM_TYPE_INDEX
+%FORMAT(10I8)
+  1  1  1  1
+%FLAG RADII
+%FORMAT(5E16.8)
+  1.7  1.7  1.7  1.7
+%FLAG RESIDUE_LABEL
+%FORMAT(20a4)
+ALA LIG WAT Na+ 
+%FLAG RESIDUE_POINTER
+%FORMAT(10I8)
+  1  2  3  4
+%FLAG NONBONDED_PARM_INDEX
+%FORMAT(10I8)
+  1
+%FLAG LENNARD_JONES_ACOEF
+%FORMAT(5E16.8)
+  0.0
+%FLAG LENNARD_JONES_BCOEF
+%FORMAT(5E16.8)
+  0.0
+"""
+        path = tmp_path / "solvated_sasa.prmtop"
+        path.write_text(prmtop_text)
+        topo = read_prmtop(str(path))
+
+        r_ext = 3.1
+        coords = np.array([
+            [0.0, 0.0, 0.0],     # res 0 ALA
+            [r_ext, 0.0, 0.0],   # res 1 LIG
+            [-r_ext, 0.0, 0.0],  # res 2 WAT (solvent -> stripped from default context)
+            [0.0, r_ext, 0.0],   # res 3 Na+ (mobile ion -> stripped from default context)
+        ])
+        full_sphere = 4 * np.pi * r_ext**2
+        one_cap_occluded = 3 * np.pi * r_ext**2
+
+        lig_sel = topo.select("resname LIG")
+        iso = compute_sasa_from_topology(topo, coords, selection=lig_sel, in_context=False, n_sphere_points=2000)
+        assert iso["per_atom"].shape == (1,)
+        assert iso["total"] == pytest.approx(full_sphere, rel=0.015)
+        assert iso["per_residue"][1] == pytest.approx(iso["total"])
+        assert iso["per_residue"][0] == 0.0
+
+        # In-context on ALA: occluded by LIG (3π R²), NOT by WAT or Na+!
+        occ = compute_sasa_from_topology(
+            topo, coords, residue_indices=[0], in_context=True, n_sphere_points=2000
+        )
+        assert occ["total"] == pytest.approx(one_cap_occluded, rel=0.015)
+
+        # Custom context="all" includes WAT and Na+ as occluders
+        occ_all = compute_sasa_from_topology(
+            topo, coords, selection="resname ALA", in_context=True, context="all", n_sphere_points=2000
+        )
+        assert occ_all["total"] < one_cap_occluded * 0.7
+
+        # Trajectory fragment SASA (2 frames: close vs separated)
+        far_coords = coords.copy()
+        far_coords[1] = [100.0, 0.0, 0.0]
+        traj = np.stack([coords, far_coords])
+        traj_occ = compute_sasa_trajectory_from_topology(
+            topo, traj, selection=[0], in_context=True, n_sphere_points=2000
+        )
+        assert traj_occ["per_atom"].shape == (2,)
+        assert traj_occ["total"][0] == pytest.approx(one_cap_occluded, rel=0.015)
+        assert traj_occ["total"][1] == pytest.approx(full_sphere, rel=0.015)
+        assert set(traj_occ["per_residue"][0].keys()) == {0}
+
+        # Array-level calculate_sasa / calculate_total_sasa subset modes
+        arr_iso = calculate_total_sasa(coords[:2], np.array([1.7, 1.7]), atom_indices=[1], in_context=False, n_sphere_points=2000)
+        arr_occ = calculate_total_sasa(coords[:2], np.array([1.7, 1.7]), atom_indices=[1], in_context=True, n_sphere_points=2000)
+        assert arr_iso == pytest.approx(full_sphere, rel=0.015)
+        assert arr_occ == pytest.approx(one_cap_occluded, rel=0.015)
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])

@@ -5,7 +5,9 @@
 //!
 //! Supports AMBER igb=1 (HCT), igb=2 (OBC-I), and igb=5 (OBC-II).
 
+use crate::subsystem::extract_single_subsystem;
 use rayon::prelude::*;
+use rst_core::selection::FragmentTarget;
 use rst_core::topology::Topology;
 use rst_core::units::COULOMB_KCAL_ANGSTROM;
 
@@ -355,6 +357,17 @@ pub fn compute_gb_energy(topology: &Topology, coords: &[[f64; 3]], params: &GbPa
     let born_radii = compute_born_radii(topology, coords, params);
     let total = compute_gb_energy_from_radii(topology, coords, params, &born_radii);
     GbEnergy { total, born_radii }
+}
+
+/// Compute GB solvation energy on `topology` or an optional fragment `selection`.
+pub fn compute_gb_energy_subset(
+    topology: &Topology,
+    coords: &[[f64; 3]],
+    params: &GbParams,
+    selection: Option<&FragmentTarget>,
+) -> Result<GbEnergy, String> {
+    let (sub_top, sub_coords) = extract_single_subsystem(topology, coords, selection)?;
+    Ok(compute_gb_energy(&sub_top, &sub_coords, params))
 }
 
 /// Compute GB energy with optional Born radii caching.

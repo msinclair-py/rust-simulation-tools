@@ -6,9 +6,11 @@ description: Compute binding free energies with rust_simulation_tools' MM-PBSA /
 # MM-PBSA / MM-GBSA binding free energy
 
 Computes ΔG_bind = ΔE_MM + ΔG_solv(GB or PB) + ΔG_SA between a receptor and a
-ligand defined by residue indices. Works on solvated **or** dry topologies —
-solvent is automatically stripped based on the receptor/ligand selection, so
-residue indices always refer to the **original (full) topology** numbering.
+ligand defined by residue indices, `Selection` objects, VMD expressions (e.g.
+`"protein and within 6.0 of resname LIG"`), or atom indices (`receptor_selection=` /
+`ligand_selection=`). Works on solvated **or** dry topologies — explicit water
+and mobile ions are automatically stripped, and `DecompositionResult` always
+reports **original (full) topology** 0-based residue indices.
 
 ## Parameter objects
 
@@ -64,10 +66,10 @@ for res in sorted(decomp.receptor_residues, key=lambda r: r.total())[:5]:
 ## Individual energy terms (lower level)
 
 ```python
-rst.compute_mm_energy(topo, coords)            # -> MmEnergy
-rst.compute_gb_energy(topo, coords, gb)        # -> GbEnergy
-rst.compute_pb_energy(topo, coords, pb)        # -> PbEnergy
-rst.compute_sa_energy(topo, coords, sa)        # -> SaEnergy
+rst.compute_mm_energy(topo, coords, selection=None)        # -> MmEnergy (full or fragment)
+rst.compute_gb_energy(topo, coords, gb, selection=None)    # -> GbEnergy
+rst.compute_pb_energy(topo, coords, pb, selection=None)    # -> PbEnergy
+rst.compute_sa_energy(topo, coords, sa, selection=None)    # -> SaEnergy
 ```
 
 ## Entropy corrections

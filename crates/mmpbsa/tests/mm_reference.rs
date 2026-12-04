@@ -9,8 +9,9 @@ use rst_core::amber::inpcrd::parse_inpcrd;
 use rst_core::amber::inpcrd_writer::{write_inpcrd, InpcrdData};
 use rst_core::amber::prmtop::parse_prmtop;
 use rst_core::amber::prmtop_writer::write_prmtop;
+use rst_core::selection::FragmentTarget;
 use rst_core::topology::Topology;
-use rst_mmpbsa::decomposition::decompose_binding_energy;
+use rst_mmpbsa::decomposition::decompose_binding_energy_selections;
 use rst_mmpbsa::gb_energy::GbParams;
 use rst_mmpbsa::sa_energy::SaParams;
 
@@ -80,13 +81,14 @@ fn decomposition_pair_terms_match_reference() {
     let n = top.n_residues();
     let rec: Vec<usize> = (0..n / 2).collect();
     let lig: Vec<usize> = (n / 2..n).collect();
-    let d = decompose_binding_energy(
+    let d = decompose_binding_energy_selections(
         &top,
         &coords,
-        &rec,
-        &lig,
+        &FragmentTarget::Residues(rec),
+        &FragmentTarget::Residues(lig),
         &GbParams::default(),
         &SaParams::default(),
+        true,
     )
     .unwrap();
     let all = || d.receptor_residues.iter().chain(&d.ligand_residues);
