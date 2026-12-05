@@ -27,7 +27,7 @@ pub use error::SelectionError;
 pub use eval::SelectionContext;
 pub use selection::Selection;
 
-use crate::topology::Topology;
+use crate::topology::{AtomSelection, Topology};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
@@ -169,6 +169,25 @@ impl SubsetSelection {
         let sorted: BTreeSet<usize> = atoms.into_iter().collect();
         Ok(sorted.into_iter().collect())
     }
+
+    /// Resolve this target into a validated, contiguous residue-grouped [`AtomSelection`].
+    pub fn resolve_residue_grouped(
+        &self,
+        topology: &Topology,
+        coordinates: Option<&[[f64; 3]]>,
+    ) -> Result<AtomSelection, SubsetSelectionError> {
+        match self {
+            Self::Residues(residues) => topology
+                .build_selection(residues)
+                .map_err(SubsetSelectionError::Residue),
+            Self::Atoms(_) | Self::Selection(_) | Self::Expr(_) => {
+                let canonical = self.resolve_canonical(topology, coordinates)?;
+                topology
+                    .atom_selection_from_atoms(canonical)
+                    .map_err(SubsetSelectionError::Residue)
+            }
+        }
+    }
 }
 
 /// Select atoms using a VMD-style selection expression (topology only).
@@ -202,7 +221,7 @@ pub fn select_with_coordinates(
 /// A `Selection` containing the selected atoms with their properties
 pub fn select_full(topology: &Topology, expression: &str) -> Result<Selection, SelectionError> {
     let indices = select(topology, expression)?;
-    Ok(Selection::from_indices(topology, indices))
+    Selection::from_indices(topology, indices)
 }
 
 /// Select atoms with coordinates and return a Selection object.
@@ -224,11 +243,7 @@ pub fn select_full_with_coordinates(
     coordinates: &[[f64; 3]],
 ) -> Result<Selection, SelectionError> {
     let indices = select_with_coordinates(topology, expression, coordinates)?;
-    Ok(Selection::from_indices_with_coordinates(
-        topology,
-        indices,
-        coordinates,
-    ))
+    Selection::from_indices_with_coordinates(topology, indices, coordinates)
 }
 
 /// Mini topology for selection tests: 6 atoms, 2 residues (ALA with 3

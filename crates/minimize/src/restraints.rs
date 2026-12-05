@@ -21,6 +21,9 @@
 //! F_i = -2k * (r_i - r_ref,i)
 //! ```
 
+use rst_core::selection::SubsetSelection;
+use rst_core::topology::Topology;
+
 /// Positional restraints on selected atoms.
 ///
 /// Holds the atom indices, their reference positions, and the harmonic
@@ -49,6 +52,7 @@ impl PositionalRestraints {
     /// # Panics
     ///
     /// Panics if `atom_indices` and `reference_positions` differ in length.
+    #[cfg(test)]
     pub fn new(
         atom_indices: Vec<usize>,
         reference_positions: Vec<[f64; 3]>,
@@ -68,74 +72,46 @@ impl PositionalRestraints {
         }
     }
 
-    /// Create restraints from an atom mask string.
-    ///
-    /// Supported masks:
-    /// - `"backbone"` -- selects atoms named `"N"`, `"CA"`, `"C"`, `"O"`.
-    /// - `"all"` -- selects every atom.
-    /// - Comma-separated integers -- selects those 0-based atom indices
-    ///   (e.g. `"0,3,7"`).
-    ///
-    /// # Arguments
-    ///
-    /// * `mask` - Mask string to parse.
-    /// * `atom_names` - Atom name for each atom in the system.
-    /// * `positions` - Current `[x, y, z]` positions for all atoms.  The
-    ///   selected atoms' positions are stored as reference.
-    /// * `force_constant` - Harmonic force constant in kcal/(mol*A^2).
-    pub fn from_mask(
-        mask: &str,
-        atom_names: &[String],
+    /// Resolve a [`SubsetSelection`] against `topology` and `positions` into harmonic restraints.
+    pub fn from_selection(
+        topology: &Topology,
         positions: &[[f64; 3]],
+        selection: &SubsetSelection,
         force_constant: f64,
-    ) -> Self {
-        let trimmed = mask.trim();
-        let atom_indices: Vec<usize> = match trimmed {
-            "backbone" => {
-                let bb_names = ["N", "CA", "C", "O"];
-                atom_names
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, name)| {
-                        if bb_names.contains(&name.as_str()) {
-                            Some(i)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            }
-            "all" => (0..atom_names.len()).collect(),
-            _ => {
-                // Comma-separated indices.
-                trimmed
-                    .split(',')
-                    .filter_map(|s| s.trim().parse::<usize>().ok())
-                    .collect()
-            }
+    ) -> Result<Self, String> {
+        let atom_indices = match selection {
+            SubsetSelection::Expr(expr) => match parse_legacy_atom_indices(expr)? {
+                Some(indices) => SubsetSelection::Atoms(indices)
+                    .resolve_canonical(topology, Some(positions))
+                    .map_err(|e| e.to_string())?,
+                None => selection
+                    .resolve_canonical(topology, Some(positions))
+                    .map_err(|e| e.to_string())?,
+            },
+            _ => selection
+                .resolve_canonical(topology, Some(positions))
+                .map_err(|e| e.to_string())?,
         };
-
+        if atom_indices.is_empty() {
+            return Err("Restraint selection matched 0 atoms".to_string());
+        }
         let reference_positions: Vec<[f64; 3]> =
             atom_indices.iter().map(|&i| positions[i]).collect();
-
-        Self {
+        Ok(Self {
             atom_indices,
             reference_positions,
             force_constant,
-        }
+        })
     }
 
     /// Return the indices of restrained atoms.
+    #[cfg(test)]
     pub fn atom_indices(&self) -> &[usize] {
         &self.atom_indices
     }
 
-    /// Return the reference positions of restrained atoms.
-    pub fn reference_positions(&self) -> &[[f64; 3]] {
-        &self.reference_positions
-    }
-
     /// Return the force constant.
+    #[cfg(test)]
     pub fn force_constant(&self) -> f64 {
         self.force_constant
     }
@@ -192,6 +168,29 @@ impl PositionalRestraints {
     }
 }
 
+fn parse_legacy_atom_indices(expr: &str) -> Result<Option<Vec<usize>>, String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    if parts
+        .iter()
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        let mut indices = Vec::with_capacity(parts.len());
+        for p in parts {
+            let idx = p
+                .parse::<usize>()
+                .map_err(|_| format!("Invalid restraint atom index '{p}'"))?;
+            indices.push(idx);
+        }
+        Ok(Some(indices))
+    } else {
+        Ok(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,44 +210,6 @@ mod tests {
     #[should_panic(expected = "same length")]
     fn new_mismatched_lengths() {
         PositionalRestraints::new(vec![0, 1, 2], vec![[0.0; 3]], 1.0);
-    }
-
-    #[test]
-    fn from_mask_backbone() {
-        let names: Vec<String> = ["N", "CA", "CB", "C", "O", "H"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let positions: Vec<[f64; 3]> = (0..6).map(|i| [i as f64, 0.0, 0.0]).collect();
-
-        let r = PositionalRestraints::from_mask("backbone", &names, &positions, 5.0);
-        // Backbone: N(0), CA(1), C(3), O(4)
-        assert_eq!(r.atom_indices(), &[0, 1, 3, 4]);
-        assert!((r.reference_positions()[0][0] - 0.0).abs() < TOL);
-        assert!((r.reference_positions()[1][0] - 1.0).abs() < TOL);
-        assert!((r.reference_positions()[2][0] - 3.0).abs() < TOL);
-        assert!((r.reference_positions()[3][0] - 4.0).abs() < TOL);
-    }
-
-    #[test]
-    fn from_mask_all() {
-        let names: Vec<String> = vec!["A".into(), "B".into(), "C".into()];
-        let positions = vec![[1.0, 2.0, 3.0]; 3];
-
-        let r = PositionalRestraints::from_mask("all", &names, &positions, 1.0);
-        assert_eq!(r.atom_indices(), &[0, 1, 2]);
-    }
-
-    #[test]
-    fn from_mask_indices() {
-        let names: Vec<String> = vec!["X".into(); 10];
-        let positions: Vec<[f64; 3]> = (0..10).map(|i| [i as f64, 0.0, 0.0]).collect();
-
-        let r = PositionalRestraints::from_mask("2, 5, 7", &names, &positions, 3.0);
-        assert_eq!(r.atom_indices(), &[2, 5, 7]);
-        assert!((r.reference_positions()[0][0] - 2.0).abs() < TOL);
-        assert!((r.reference_positions()[1][0] - 5.0).abs() < TOL);
-        assert!((r.reference_positions()[2][0] - 7.0).abs() < TOL);
     }
 
     #[test]

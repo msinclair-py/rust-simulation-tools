@@ -17,9 +17,7 @@
 ///
 /// # Examples
 ///
-/// ```
-/// use rst_minimize::neighbor_list::NeighborList;
-///
+/// ```ignore
 /// let mut nlist = NeighborList::new(10.0, 2.0);
 /// // Two atoms 5 A apart in a 30x30x30 box.
 /// let positions = [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]];

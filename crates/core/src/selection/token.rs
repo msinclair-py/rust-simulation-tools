@@ -176,6 +176,9 @@ impl<'a> Lexer<'a> {
         while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
             self.pos += 1;
         }
+        if self.pos < self.bytes.len() && Self::is_word_start_after_digits(self.bytes[self.pos]) {
+            return self.finish_word(start);
+        }
         if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
             self.pos += 1;
             while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
@@ -195,15 +198,28 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    fn is_word_start_after_digits(b: u8) -> bool {
+        b.is_ascii_alphabetic() || b == b'_' || b == b'*' || b == b'?' || b == b'\''
+    }
+
+    fn is_word_cont(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+            || b == b'_'
+            || b == b'*'
+            || b == b'?'
+            || b == b'\''
+            || b == b'+'
+            || b == b'-'
+    }
+
     fn lex_word(&mut self) -> Result<Token, SelectionError> {
         let start = self.pos;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'*' || b == b'?' || b == b'\'' {
-                self.pos += 1;
-            } else {
-                break;
-            }
+        self.finish_word(start)
+    }
+
+    fn finish_word(&mut self, start: usize) -> Result<Token, SelectionError> {
+        while self.pos < self.bytes.len() && Self::is_word_cont(self.bytes[self.pos]) {
+            self.pos += 1;
         }
         let word = &self.input[start..self.pos];
         let token = match word.to_lowercase().as_str() {

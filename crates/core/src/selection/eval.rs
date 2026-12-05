@@ -34,6 +34,16 @@ impl<'a> SelectionContext<'a> {
 
     /// Evaluate an AST expression, returning sorted atom indices.
     pub fn eval(&self, expr: &Expr) -> Result<Vec<usize>, SelectionError> {
+        if let Some(coords) = self.coordinates {
+            let n = self.topology.n_atoms();
+            if coords.len() != n {
+                return Err(SelectionError::new(format!(
+                    "Coordinate count ({}) doesn't match atom count ({})",
+                    coords.len(),
+                    n
+                )));
+            }
+        }
         let mask = self.eval_mask(expr)?;
         Ok(mask_to_indices(&mask))
     }
@@ -64,7 +74,7 @@ impl<'a> SelectionContext<'a> {
                         StringField::Resname => {
                             self.topology.residue_labels()[residue_indices[i]].trim()
                         }
-                        StringField::Type => self.topology.atom_names()[i].trim(), // no separate type field
+                        StringField::Type => self.topology.amber_types()[i].trim(),
                     };
                     mask[i] = pattern.matches(value);
                 }

@@ -218,13 +218,15 @@ pub struct BoxInfo {
     pub num_extra_points: usize,
 }
 
-/// Atom indices grouped by residue, for fingerprint calculations.
-#[derive(Debug, Clone)]
+/// Atom indices grouped contiguously by residue.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtomSelection {
-    /// Flat list of atom indices.
+    /// Flat list of atom indices grouped contiguously by residue.
     pub atom_indices: Vec<usize>,
     /// Start offset of each residue in `atom_indices`, plus a final end.
     pub residue_offsets: Vec<usize>,
+    /// 0-based residue index in the [`Topology`] for each grouped residue.
+    pub residue_indices: Vec<usize>,
     pub residue_labels: Vec<String>,
 }
 
@@ -457,45 +459,67 @@ impl Topology {
         (indices, offsets)
     }
 
-    /// Atoms of the given residues, grouped by residue.
+    /// Atoms of the given residues, grouped contiguously by residue (deduplicating repeated residue indices).
     pub fn build_selection(&self, residue_indices: &[usize]) -> Result<AtomSelection, String> {
         let mut atom_indices = Vec::new();
         let mut residue_offsets = Vec::with_capacity(residue_indices.len() + 1);
+        let mut unique_residue_indices = Vec::with_capacity(residue_indices.len());
         let mut residue_labels = Vec::with_capacity(residue_indices.len());
+        let mut seen = std::collections::HashSet::with_capacity(residue_indices.len());
         for &r in residue_indices {
             self.check_residue(r)?;
-            residue_offsets.push(atom_indices.len());
-            atom_indices.extend(self.residue_range(r));
-            residue_labels.push(self.residue_labels[r].clone());
+            if seen.insert(r) {
+                residue_offsets.push(atom_indices.len());
+                atom_indices.extend(self.residue_range(r));
+                unique_residue_indices.push(r);
+                residue_labels.push(self.residue_labels[r].clone());
+            }
         }
         residue_offsets.push(atom_indices.len());
         Ok(AtomSelection {
             atom_indices,
             residue_offsets,
+            residue_indices: unique_residue_indices,
             residue_labels,
         })
     }
 
-    /// Group atom indices (already ordered so each residue's atoms are contiguous) into an [`AtomSelection`].
-    pub fn atom_selection_from_atoms(&self, atom_indices: Vec<usize>) -> AtomSelection {
+    /// Validate, deduplicate, and canonicalize atom indices into a contiguous residue-grouped [`AtomSelection`].
+    pub fn atom_selection_from_atoms(
+        &self,
+        atom_indices: Vec<usize>,
+    ) -> Result<AtomSelection, String> {
+        let n_atoms = self.n_atoms();
+        if let Some(&bad) = atom_indices.iter().find(|&&a| a >= n_atoms) {
+            return Err(format!(
+                "Atom index {bad} out of range (0-{})",
+                n_atoms.saturating_sub(1)
+            ));
+        }
+        let sorted: std::collections::BTreeSet<usize> = atom_indices.into_iter().collect();
+        let canonical_atoms: Vec<usize> = sorted.into_iter().collect();
+
         let atom_res = self.atom_residue_indices();
         let mut residue_offsets = Vec::new();
+        let mut residue_indices = Vec::new();
         let mut residue_labels = Vec::new();
         let mut last_res = None;
-        for (pos, &a) in atom_indices.iter().enumerate() {
+        for (pos, &a) in canonical_atoms.iter().enumerate() {
             let r = atom_res[a];
             if last_res != Some(r) {
                 residue_offsets.push(pos);
+                residue_indices.push(r);
                 residue_labels.push(self.residue_labels[r].clone());
                 last_res = Some(r);
             }
         }
-        residue_offsets.push(atom_indices.len());
-        AtomSelection {
-            atom_indices,
+        residue_offsets.push(canonical_atoms.len());
+        Ok(AtomSelection {
+            atom_indices: canonical_atoms,
             residue_offsets,
+            residue_indices,
             residue_labels,
-        }
+        })
     }
 
     /// Atoms of the given residues, as one flat list.

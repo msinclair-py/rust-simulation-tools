@@ -124,15 +124,22 @@ pub fn minimize(
         ));
     }
 
+    if !config.restraint_weight.is_finite() || config.restraint_weight < 0.0 {
+        return Err(format!(
+            "restraint_weight must be finite and non-negative, got {}",
+            config.restraint_weight
+        ));
+    }
+
     // --- Set up restraints if requested ---
-    let restraints = if let Some(ref mask) = config.restraint_mask {
+    let restraints = if let Some(ref sel) = config.restraints {
         if config.restraint_weight > 0.0 {
-            Some(PositionalRestraints::from_mask(
-                mask,
-                topology.atom_names(),
+            Some(PositionalRestraints::from_selection(
+                topology,
                 positions,
+                sel,
                 config.restraint_weight,
-            ))
+            )?)
         } else {
             None
         }
@@ -141,7 +148,8 @@ pub fn minimize(
     };
 
     // --- Create force context ---
-    let mut ctx = ForceContext::new(topology, positions, *box_dims, config.cutoff, restraints);
+    let mut ctx =
+        ForceContext::with_restraints(topology, positions, *box_dims, config.cutoff, restraints);
 
     // --- Allocate working arrays ---
     let mut forces = vec![[0.0f64; 3]; n_atoms];

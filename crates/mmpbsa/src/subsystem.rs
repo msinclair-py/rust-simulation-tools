@@ -242,7 +242,7 @@ fn build_partner_from_atoms(
     ordered_orig_residues: &[usize],
     orig_to_complex_atom: Option<&HashMap<usize, usize>>,
     orig_to_complex_res: Option<&HashMap<usize, usize>>,
-) -> PartnerSubsystem {
+) -> Result<PartnerSubsystem, SubsystemError> {
     let complex_atoms: Vec<usize> = kept_orig_atoms
         .iter()
         .map(|&a| orig_to_complex_atom.map_or(a, |m| m[&a]))
@@ -254,8 +254,10 @@ fn build_partner_from_atoms(
             complex: orig_to_complex_res.map_or(original, |m| m[&original]),
         })
         .collect();
-    let sel = complex_top.atom_selection_from_atoms(complex_atoms);
-    PartnerSubsystem { sel, residues }
+    let sel = complex_top
+        .atom_selection_from_atoms(complex_atoms)
+        .map_err(SubsystemError::TopologySubset)?;
+    Ok(PartnerSubsystem { sel, residues })
 }
 
 pub(crate) fn build_complex_subsystem_targets(
@@ -333,8 +335,8 @@ pub(crate) fn build_complex_subsystem_targets(
     };
 
     if complex_atoms.len() == source_n_atoms {
-        let receptor = build_partner_from_atoms(topology, &rec_atoms, &rec_residues, None, None);
-        let ligand = build_partner_from_atoms(topology, &lig_atoms, &lig_residues, None, None);
+        let receptor = build_partner_from_atoms(topology, &rec_atoms, &rec_residues, None, None)?;
+        let ligand = build_partner_from_atoms(topology, &lig_atoms, &lig_residues, None, None)?;
         return Ok(ComplexSubsystem {
             topology: topology.clone(),
             source_n_atoms,
@@ -378,14 +380,14 @@ pub(crate) fn build_complex_subsystem_targets(
         &rec_residues,
         Some(&orig_to_complex_atom),
         Some(&orig_to_complex_res),
-    );
+    )?;
     let ligand = build_partner_from_atoms(
         &complex_top,
         &lig_atoms,
         &lig_residues,
         Some(&orig_to_complex_atom),
         Some(&orig_to_complex_res),
-    );
+    )?;
 
     Ok(ComplexSubsystem {
         topology: complex_top,
