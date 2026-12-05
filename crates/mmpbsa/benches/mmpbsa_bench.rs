@@ -15,7 +15,7 @@
 //! Run with verbose output: cargo bench -p rst-mmpbsa -- --verbose
 #![allow(clippy::manual_is_multiple_of, clippy::needless_range_loop)]
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use rst_core::topology::{
     Angle, AngleType, Atom, Bond, BondType, Dihedral, DihedralType, LjTable, Topology,
     TopologyBuilder,
@@ -30,6 +30,7 @@ use rst_mmpbsa::gb_energy::{GbModel, GbParams};
 use rst_mmpbsa::pb_energy::{compute_pb_energy, PbParams};
 use rst_mmpbsa::sa_energy::{compute_sa_energy, SaParams};
 use std::f64::consts::PI;
+use std::hint::black_box;
 
 // ============================================================================
 // Synthetic Data Generation

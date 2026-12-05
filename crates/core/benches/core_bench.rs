@@ -7,9 +7,10 @@
 //! Run with: cargo bench -p rst-core
 //! Run specific group: cargo bench -p rst-core -- kabsch
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use rst_core::kabsch::{compute_centroid, compute_kabsch_rotation, kabsch_align};
 use rst_core::wrapping::unwrap_system;
+use std::hint::black_box;
 
 // ============================================================================
 // Synthetic Data Generation
