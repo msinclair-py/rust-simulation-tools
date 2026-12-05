@@ -3,421 +3,214 @@
 [![CI/CD](https://github.com/msinclair-py/rust-simulation-tools/workflows/CI%2FCD/badge.svg)](https://github.com/msinclair-py/rust-simulation-tools/actions)
 [![PyPI version](https://img.shields.io/pypi/v/rust-simulation-tools)](https://pypi.org/project/rust-simulation-tools/)
 
-High-performance molecular dynamics analysis library with a Python API. Written in Rust for speed, exposed to Python via PyO3.
+**AMBER system preparation, ligand parameterization, energy minimization, and trajectory analysis in native Rust — packaged for Python with zero external binary dependencies.**
+
+Most Python molecular dynamics pipelines still stitch together Conda-installed Fortran/C binaries (`tleap`, `antechamber`, `sqm`, `MMPBSA.py`) via shell scripts and temporary files, alongside separate trajectory libraries that disagree on units. `rust-simulation-tools` internalizes that workflow into a single `pip`/`uv`-installable package: build simulation-ready AMBER topologies with `ff19SB`, `Lipid21`, `GAFF2`, and `OPC`, assign `AM1-BCC` ligand charges from scratch, run PME energy minimization, and analyze trajectories or MM-PBSA/GBSA binding free energies directly in memory.
+
+Under the hood, this project is also part of a broader push in the Rust ecosystem to build native, composable molecular simulation infrastructure. Every parser, force-field kernel, and solver lives in a standalone Rust crate — continuously verified term-by-term against AmberTools (`tleap` and `sander`) in CI — while the Python layer (`rst-bindings`) only translates between Python/NumPy and Rust types.
+
+## Capabilities at a Glance
+
+| Stage | What it covers | Key Python entry points |
+| :--- | :--- | :--- |
+| **System Building** | Parameterize proteins (`ff19SB` + CMAP), lipids (`Lipid21`), ligands (`GAFF2`), water (`OPC`), and ions; solvate and write `prmtop`/`inpcrd`/PDB | `SystemBuilder`, `System` |
+| **Ligand Parameterization** | Ring/aromaticity perception, `GAFF2` atom typing, and semiempirical `AM1-BCC` or Gasteiger partial charges from SDF/mol2 | `parameterize_ligand`, `compute_am1_charges` |
+| **Energy Minimization** | Steepest-descent + conjugate-gradient minimization with PME electrostatics, 1-4 scaling, CMAP forces, and harmonic restraints | `minimize`, `minimize_topology`, `MinimizeConfig` |
+| **I/O & Selections** | Read AMBER `prmtop`/`inpcrd`, binary `DCD`, and ASCII `mdcrd`; query topologies with a VMD-style selection language | `read_prmtop`, `read_inpcrd`, `DcdReader`, `MdcrdReader`, `topo.select(...)` |
+| **Trajectory Analysis** | Whole-fragment PBC unwrapping, Kabsch RMSD alignment, Shrake–Rupley SASA (isolated or in context), and per-residue LJ/Coulomb fingerprints | `unwrap_system`, `unwrap_dcd`, `kabsch_align`, `compute_sasa_from_topology`, `FingerprintSession` |
+| **MM-PBSA/GBSA & Scoring** | End-state binding free energy (`OBC-I`/`OBC-II` GB or multigrid PB + nonpolar SA) with automatic solvent/ion stripping, per-residue decomposition, entropy, and `ipSAE`/`pDockQ`/`LIS` interface scoring | `compute_binding_energy`, `decompose_binding_energy`, `interaction_entropy`, `quasi_harmonic_entropy`, `compute_ipsae` |
 
 ## Installation
-From PyPI using uv:
+
+Prebuilt wheels are published on PyPI for **Python 3.11–3.15** on Linux (`x86_64`) and macOS (`arm64`):
+
 ```bash
 uv pip install rust-simulation-tools
+# or: pip install rust-simulation-tools
 ```
 
-For the latest version which may not be on PyPI yet, make sure you have cloned this repo and have
-`maturin` installed to your environment of choice:
-```bash
-uv venv /path/to/env
-source /path/to/env/bin/activate
-uv pip install maturin
+To build from source (requires Rust stable and `maturin`):
 
+```bash
 git clone https://github.com/msinclair-py/rust-simulation-tools.git
 cd rust-simulation-tools
+uv pip install maturin numpy
 maturin develop --release
 ```
 
+## Units Convention
 
-## Features
+All Python and Rust APIs use **AMBER units** end-to-end ([ADR-0002](https://github.com/msinclair-py/rust-simulation-tools/blob/main/docs/adr/0002-amber-units-across-rust-and-python.md)):
 
-- **File I/O**: AMBER topology/coordinates, DCD and MDCRD trajectories; PDB, mmCIF, mol2, SDF structures
-- **System building**: tleap-style `SystemBuilder` — force fields, solvation, ions, prmtop/inpcrd output
-- **Ligand parameterization**: built-in antechamber — GAFF2 atom typing + AM1-BCC charges (no AmberTools needed)
-- **Selections**: VMD-style atom selection with property access
-- **Analysis**: SASA, trajectory unwrapping, Kabsch alignment
-- **Fingerprints**: Per-residue interaction energies (LJ + electrostatic)
-- **Minimization**: Steepest-descent + conjugate-gradient with optional restraints
-- **MM-PBSA/GBSA**: Binding free energy with per-residue decomposition
-- **Interface scoring**: ipSAE, pDockQ, pDockQ2, LIS, ipTM for predicted complexes
+- **Lengths & coordinates:** Å
+- **Surface areas:** Å²
+- **Energies:** kcal/mol
+- **Partial charges:** elementary charge (`e`) — AMBER's internal `18.2223` scaling is confined strictly to `prmtop` reading and writing
 
-## Quick Start
+Coordinates, cutoffs, radii, LJ parameters (`sigmas()`, `epsilons()`), fingerprints, minimizer outputs, and solvation energies can be chained directly without `nm`/`Å` or `kJ`/`kcal` conversions.
 
-> **Units:** All Python and Rust APIs use AMBER units uniformly — lengths in **Å**, surface areas in **Å²**, energies in **kcal/mol**, and partial charges in **elementary charge units (`e`)**.
+---
 
-### Load a System
+## Python Walkthrough
 
-```python
-from rust_simulation_tools import read_prmtop, read_inpcrd, DcdReader
+Runnable scripts covering every workflow below live in [`examples/`](https://github.com/msinclair-py/rust-simulation-tools/tree/main/examples).
 
-# Load topology and coordinates
-topo = read_prmtop("system.prmtop")
-coords, box = read_inpcrd("system.inpcrd")
+### 1. Build, Parameterize & Minimize a Protein–Ligand System
 
-# Load trajectory
-dcd = DcdReader("trajectory.dcd")
-trajectory, boxes = dcd.read_all()
-```
-
-### Build a System
-
-The `SystemBuilder` parameterizes structures and writes simulation-ready AMBER
-files — no AmberTools install required.
-
-```python
-from rust_simulation_tools import SystemBuilder
-
-builder = SystemBuilder()
-builder.load_protein_ff19sb()   # protein force field
-builder.load_gaff2()            # small-molecule force field
-builder.load_water_opc()        # OPC water model
-
-# Load structures (PDB / mmCIF for proteins, mol2/SDF for ligands)
-protein = builder.load_pdb("protein.pdb")
-ligand  = builder.load_ligand("ligand.sdf", net_charge=0)  # auto GAFF2 + AM1-BCC
-
-# Combine, solvate, ionize
-system = builder.combine([protein, ligand])
-builder.solvate_box(system, buffer=12.0)
-builder.add_salt(system, "Na+", "Cl-", concentration=0.150)  # neutralize + 150 mM
-
-# Write output
-builder.write_amber(system, "complex.prmtop", "complex.inpcrd")
-builder.write_pdb(system, "complex.pdb")
-```
-
-For implicit solvent, skip `load_water_opc`/solvation and write the topology
-directly. See `examples/example_explicit_solvent.py`,
-`example_implicit_solvent.py`, and `example_protein_ligand.py`.
-
-### Parameterize a Ligand
+`SystemBuilder` prepares solvated or implicit-solvent AMBER systems without an AmberTools installation, and `minimize` relaxes clashes before production MD in OpenMM, AMBER, or NAMD:
 
 ```python
 import rust_simulation_tools as rst
+from rust_simulation_tools import MinimizeConfig, SystemBuilder, minimize
 
-# Standalone: write a parameterized mol2 (GAFF2 types + charges)
-rst.parameterize_ligand(
-    "ligand.sdf", "ligand_gaff2.mol2",
-    net_charge=0,
-    charge_method="am1bcc",   # or "gasteiger" (faster, less accurate)
+builder = SystemBuilder()
+builder.load_protein_ff19sb()
+builder.load_gaff2()
+builder.load_water_opc()
+
+# Load protein (PDB/mmCIF) and auto-parameterize ligand (GAFF2 + AM1-BCC)
+protein = builder.load_pdb("protein.pdb")
+ligand = builder.load_ligand("ligand.sdf", net_charge=0)
+
+system = builder.combine([protein, ligand])
+builder.solvate_box(system, buffer=12.0)
+builder.add_salt(system, "Na+", "Cl-", concentration=0.150)  # neutralize + 150 mM
+builder.write_amber(system, "complex.prmtop", "complex.inpcrd")
+
+# Standalone ligand parameterization to mol2 is also available directly:
+rst.parameterize_ligand("ligand.sdf", "ligand_gaff2.mol2", net_charge=0, charge_method="am1bcc")
+
+# Steepest-descent + conjugate-gradient minimization with backbone restraints
+res = minimize(
+    "complex.prmtop",
+    "complex.inpcrd",
+    config=MinimizeConfig(max_cycles=5000, sd_cycles=100, restraint_mask="backbone", restraint_weight=10.0),
+    output="minimized.inpcrd",
 )
-
-# Raw AM1 Mulliken charges from atomic numbers + coordinates
-import numpy as np
-charges = rst.compute_am1_charges(
-    np.array([8, 1, 1], dtype=np.int64),          # O, H, H
-    np.array([[0, 0, 0], [0, 0.757, 0.587], [0, -0.757, 0.587]], dtype=float),
-    charge=0,
-)
+ec = res.energy_components  # bond, angle, dihedral, cmap, vdw, elec_direct, elec_recip, vdw_14, elec_14, restraint
+print(f"Final energy: {res.final_energy:.2f} kcal/mol (CMAP={ec.cmap:.2f}, converged={res.converged})")
 ```
 
-### Atom Selection
+### 2. Selections, Unwrapping, Alignment & SASA
 
-Select atoms using VMD-style expressions. The `select()` method returns a `Selection` object with direct property access.
-
-```python
-# Select protein backbone
-backbone = topo.select("backbone")
-print(f"{backbone.n_atoms} atoms, {backbone.n_residues} residues")
-
-# Access properties directly
-ca = topo.select("protein and name CA")
-print(ca.masses)          # numpy array of masses
-print(ca.charges)         # numpy array of charges
-print(ca.total_mass())    # sum of masses
-
-# Distance-based selection (requires coordinates)
-near_lig = topo.select("protein and within 5.0 of resname LIG", coordinates=coords)
-
-# Set operations
-charged = topo.select("charge < -0.5 or charge > 0.5")
-sidechain = topo.select("sidechain")
-charged_sidechain = sidechain & charged  # intersection
-```
-
-**Supported selection keywords:**
-- `protein`, `backbone`, `sidechain`, `water`
-- `name CA`, `resname ALA`, `resid 1-50`
-- `charge > 0.5`, `mass < 2.0`
-- `within 5.0 of resname LIG`
-- Boolean: `and`, `or`, `not`
-
-### SASA Calculation
-
-```python
-from rust_simulation_tools import compute_sasa_from_topology
-
-# Single frame
-sasa = compute_sasa_from_topology(topo, coords)
-print(f"Total SASA: {sasa['total']:.1f} A^2")          # float
-print(f"Per-atom: {sasa['per_atom'].shape}")           # ndarray (n_atoms,)
-print(f"Per-residue: {sasa['per_residue'].shape}")     # ndarray (n_residues,), by residue index
-
-# Trajectory: total -> ndarray (n_frames,), per_residue -> list of per-frame dicts
-traj_sasa = compute_sasa_trajectory_from_topology(topo, trajectory)
-
-# Subset SASA: isolated (default) or occluded by surrounding solute (in_context=True)
-protein_sasa = compute_sasa_from_topology(topo, coords, selection="protein")
-pocket_sasa = compute_sasa_from_topology(topo, coords, selection="resid 45-60", in_context=True)
-```
-
-### Trajectory Alignment
-
-```python
-from rust_simulation_tools import kabsch_align
-
-# Align trajectory to first frame using backbone atoms
-backbone = topo.select("backbone")
-aligned = kabsch_align(trajectory, trajectory[0], backbone.indices)
-```
-
-### Trajectory Unwrapping
-
-```python
-from rust_simulation_tools import unwrap_dcd, unwrap_system
-
-# Remove periodic boundary artifacts (optional topology or fragment_indices keeps fragments whole)
-unwrapped, boxes = unwrap_dcd("trajectory.dcd")
-unwrapped = unwrap_system(trajectory, boxes, topology=topo)
-```
-
-### Interaction Fingerprints
-
-Calculate per-residue LJ and electrostatic interactions between a target and partner.
-
-```python
-from rust_simulation_tools import FingerprintSession, FingerprintMode
-
-session = FingerprintSession("system.prmtop", "trajectory.dcd")
-session.set_target_residues(range(10))           # residues to fingerprint
-session.set_binder_residues(range(10, 100))      # interaction partner
-
-# Iterate over frames
-for lj_fp, es_fp in session:
-    print(f"LJ: {lj_fp.sum():.2f}, ES: {es_fp.sum():.2f} kcal/mol")
-
-# Switch perspective: fingerprint binder residues instead
-session.set_fingerprint_mode(FingerprintMode.Binder)
-session.seek(0)
-```
-
-### MM-PBSA/GBSA Binding Energy
-
-Calculate binding free energy with Generalized Born or Poisson-Boltzmann solvation.
+Topologies support VMD-style selections (`protein`, `backbone`, `sidechain`, `water`, `name`, `resname`, `resid`, `charge`, `mass`, `sigma`, `epsilon`, `within <Å> of ...`, boolean `and`/`or`/`not`, and set operators `&`, `|`, `-`):
 
 ```python
 from rust_simulation_tools import (
-    compute_binding_energy,
-    decompose_binding_energy,
-    GbModel, GbParams, PbParams, SaParams,
+    DcdReader,
+    compute_sasa_from_topology,
+    kabsch_align,
+    read_inpcrd,
+    read_prmtop,
+    unwrap_system,
 )
 
-# MM-GBSA over trajectory
-result = compute_binding_energy(
-    topo,
-    trajectory_path="trajectory.dcd",
-    receptor_residues=list(range(0, 250)),
-    ligand_residues=list(range(250, 251)),
-    gb_params=GbParams(model=GbModel.ObcII, salt_concentration=0.15),
-    sa_params=SaParams(),
-    trajectory_format="dcd",
-)
+topo = read_prmtop("complex.prmtop")
+coords, _ = read_inpcrd("minimized.inpcrd")
+trajectory, boxes = DcdReader("production.dcd").read_all()
 
-print(f"Delta G: {result.mean_delta_total:.2f} +/- {result.std_delta_total:.2f} kcal/mol")
-print(f"  MM:  {result.mean_delta_mm:.2f}")
-print(f"  GB:  {result.mean_delta_gb:.2f}")
-print(f"  SA:  {result.mean_delta_sa:.2f}")
+# Keep bonded fragments whole across periodic boundaries, then align on backbone
+unwrapped = unwrap_system(trajectory, boxes, topology=topo)
+backbone = topo.select("backbone")
+aligned = kabsch_align(unwrapped, unwrapped[0], backbone.indices)
 
-# MM-PBSA (use pb_params instead of gb_params)
-pb_result = compute_binding_energy(
-    topo, "trajectory.dcd",
-    receptor_residues=list(range(0, 250)),
-    ligand_residues=list(range(250, 251)),
-    pb_params=PbParams(grid_spacing=0.5, salt_concentration=0.15),
-)
-
-# Per-residue decomposition
-decomp = decompose_binding_energy(
-    topo, coords,
-    receptor_residues=list(range(0, 250)),
-    ligand_residues=list(range(250, 251)),
-)
-
-for res in sorted(decomp.receptor_residues, key=lambda r: r.total())[:5]:
-    print(f"{res.residue_label}{res.residue_index}: {res.total():.2f} kcal/mol")
+# Distance selection and SASA (isolated subset vs. occluded in complex context)
+pocket = topo.select("protein and within 5.0 of resname LIG", coordinates=coords)
+isolated_sasa = compute_sasa_from_topology(topo, coords, selection="resname LIG")
+buried_sasa = compute_sasa_from_topology(topo, coords, selection="resname LIG", in_context=True)
+print(f"Pocket atoms: {pocket.n_atoms} | Ligand SASA: {isolated_sasa['total']:.1f} -> {buried_sasa['total']:.1f} Å²")
 ```
 
-### Energy Minimization
+### 3. MM-PBSA / MM-GBSA & Interaction Fingerprints
 
-Steepest-descent + conjugate-gradient minimization with optional positional
-restraints and a full energy-component breakdown.
+`compute_binding_energy` automatically strips explicit water and mobile ions, evaluates `MM + GB/PB + SA` across a trajectory, and pairs with per-residue decomposition, entropy estimates, or frame-by-frame nonbonded fingerprinting:
 
 ```python
-from rust_simulation_tools import minimize, MinimizeConfig
-
-config = MinimizeConfig(
-    max_cycles=5000,
-    sd_cycles=100,           # initial steepest-descent steps
-    convergence_rms=0.01,
-    cutoff=10.0,
-    restraint_mask="backbone",  # optional; omit for unrestrained
-    restraint_weight=10.0,
+from rust_simulation_tools import (
+    FingerprintMode,
+    FingerprintSession,
+    GbModel,
+    GbParams,
+    SaParams,
+    compute_binding_energy,
+    decompose_binding_energy,
 )
 
-result = minimize("system.prmtop", "system.inpcrd", config=config, output="min.inpcrd")
-print(f"Energy: {result.final_energy:.2f} kcal/mol  converged={result.converged}")
+binding = compute_binding_energy(
+    topo,
+    "production.dcd",
+    receptor_selection="protein",
+    ligand_selection="resname LIG",
+    gb_params=GbParams(model=GbModel.ObcII, salt_concentration=0.15),  # or pb_params=PbParams(...)
+    sa_params=SaParams(),
+)
+print(f"ΔG_bind = {binding.mean_delta_total:.2f} ± {binding.std_delta_total:.2f} kcal/mol")
 
-ec = result.energy_components       # bond, angle, dihedral, vdw,
-print(ec.total(), ec.vdw, ec.elec_recip)   # elec_direct, elec_recip, vdw_14, elec_14
+decomp = decompose_binding_energy(
+    topo, coords, receptor_selection="protein", ligand_selection="resname LIG"
+)
+for r in sorted(decomp.receptor_residues, key=lambda r: r.total())[:5]:
+    print(f"  {r.residue_label}{r.residue_index}: {r.total():.2f} kcal/mol")
+
+# Stream per-residue LJ and electrostatic interaction fingerprints over a trajectory
+session = FingerprintSession("complex.prmtop", "production.dcd")
+session.set_target_residues(topo.select("protein").unique_residue_indices.tolist())
+session.set_binder_residues(topo.select("resname LIG").unique_residue_indices.tolist())
+session.set_fingerprint_mode(FingerprintMode.Target)
+lj_fp, es_fp = next(iter(session))
 ```
 
-Use `minimize_topology(topo, "system.inpcrd", ...)` to reuse a pre-loaded
-topology. See `examples/example_minimization.py`.
+### 4. Interface Confidence Scoring (`ipSAE`)
 
-### Interface Scoring (ipSAE)
-
-Score predicted complexes (AlphaFold-Multimer, Boltz, Chai) from pLDDT and PAE.
+Score predicted biomolecular complexes from AlphaFold-Multimer, Boltz, or Chai using per-residue `pLDDT` (`0–100`) and flattened `PAE` (`N*N` in Å):
 
 ```python
 import numpy as np
 from rust_simulation_tools import compute_ipsae
 
-plddt = np.load("plddt.npy")            # per-residue, 0-100 scale, shape (N,)
-pae = np.load("pae.npy").flatten()      # predicted aligned error, flattened (N*N,)
+plddt = np.load("plddt.npy")
+pae = np.load("pae.npy").ravel()
 
-results = compute_ipsae("model.pdb", plddt, pae)   # PDB or CIF
-for pair in results["max_pairs"]:       # also "directed_pairs"
-    print(f"{pair['chain1']}-{pair['chain2']}: "
-          f"ipSAE={pair['ipSAE']:.3f} pDockQ={pair['pDockQ']:.3f} LIS={pair['LIS']:.3f}")
+scores = compute_ipsae("predicted_complex.cif", plddt, pae)
+for pair in scores["max_pairs"]:
+    print(f"{pair['chain1']}-{pair['chain2']}: ipSAE={pair['ipSAE']:.3f}, pDockQ={pair['pDockQ']:.3f}, LIS={pair['LIS']:.3f}")
 ```
 
-`compute_ipsae_from_arrays(coords, chains, chain_types, plddt, pae)` does the same
-from in-memory arrays. See `examples/example_ipsae.py`.
+---
 
-## API Reference
+## Rust Workspace & Architecture
 
-### File I/O
+Rather than embedding simulation logic inside PyO3 glue code, `rust-simulation-tools` is organized as a pure-Rust Cargo workspace ([ADR-0001](https://github.com/msinclair-py/rust-simulation-tools/blob/main/docs/adr/0001-python-bindings-only-translate.md)). Every domain crate compiles, tests (`cargo test --workspace --exclude rst-bindings`), and benchmarks independently of Python, making them directly reusable in Rust-native simulation and ML tooling:
 
-| Function | Description |
-|----------|-------------|
-| `read_prmtop(path)` | Load AMBER topology, returns `AmberTopology` |
-| `read_inpcrd(path)` | Load AMBER coordinates, returns `(coords, box)` |
-| `DcdReader(path)` | DCD trajectory reader |
-| `MdcrdReader(path, n_atoms, has_box)` | AMBER ASCII trajectory reader |
+| Crate | Responsibility |
+| :--- | :--- |
+| `crates/core` (`rst-core`) | Unified `Topology` model, `prmtop`/`inpcrd`/`DCD` I/O, VMD selection parser, Kabsch alignment, PBC fragment unwrapping, interaction fingerprints |
+| `crates/mm` (`rst-mm`) | Shared AMBER molecular-mechanics energy model: bonds, angles, dihedrals, 1-4 `SCEE`/`SCNB` pairs, `ff19SB` CMAP bicubic splines, LJ & Coulomb kernels |
+| `crates/sasa` (`rst-sasa`) | Rayon-parallelized Shrake–Rupley solvent-accessible surface area calculator |
+| `crates/am1` (`rst-am1`) | Semiempirical `AM1` SCF electronic-structure solver and Mulliken population analysis |
+| `crates/antechamber` (`rst-antechamber`) | Small-molecule perception (rings, aromaticity), `GAFF2` atom typing, `AM1-BCC` bond-charge corrections, and Gasteiger charges |
+| `crates/tleap` (`rst-tleap`) | Force-field/frcmod/off library loaders, structure builders (PDB/mmCIF/mol2/SDF), OPC box solvation, counterion/salt placement, and `prmtop` writer |
+| `crates/minimize` (`rst-minimize`) | Smooth PME reciprocal-space electrostatics, analytical forces (including CMAP & harmonic restraints), steepest-descent/conjugate-gradient minimizer |
+| `crates/mmpbsa` (`rst-mmpbsa`) | `OBC-I`/`OBC-II` Generalized Born, multigrid Poisson–Boltzmann, nonpolar SA, solvent stripping, per-residue decomposition, interaction & quasi-harmonic entropy |
+| `crates/ipsae` (`rst-ipsae`) | `ipSAE`, `pDockQ`, `pDockQ2`, `LIS`, and `ipTM` interface scoring over PDB/mmCIF models |
+| `crates/bindings` (`rst-bindings`) | Thin PyO3 + `rust-numpy` translation layer producing the `rust_simulation_tools` Python extension |
 
-### System Building
+### Physics Verification
 
-| Method | Description |
-|--------|-------------|
-| `SystemBuilder()` | Create a tleap-style builder |
-| `.load_protein_ff19sb()`, `.load_gaff2()`, `.load_water_opc()` | Load force fields / water model |
-| `.load_custom_frcmod(path)`, `.load_custom_lib(path)` | Load custom ligand parameters |
-| `.load_pdb(path)`, `.load_mmcif(path)`, `.load_mol2(path)` | Load a structure, returns `System` |
-| `.load_ligand(path, net_charge=0)` | Load + parameterize a ligand (GAFF2 + AM1-BCC) |
-| `.combine([systems])` | Merge systems into one `System` |
-| `.solvate_box(system, buffer=12.0, closeness=1.0)` | Solvate in an OPC water box |
-| `.add_ions(system, ion, count=None)` | Add ions (`"neutralize"`, int count, or float conc.) |
-| `.add_salt(system, cation="Na+", anion="Cl-", concentration=0.150)` | Neutralize + add salt |
-| `.write_amber(system, prmtop, inpcrd)`, `.write_prmtop/.write_inpcrd/.write_pdb` | Write output |
+Topologies written by `rst-tleap` and energies evaluated by `rst-mm` are validated in CI against pinned **AmberTools (`tleap` + `sander`)** oracle tests ([ADR-0003](https://github.com/msinclair-py/rust-simulation-tools/blob/main/docs/adr/0003-ambertools-is-the-prmtop-oracle-for-now.md)), checking term-by-term agreement across protein (`ff19SB` + CMAP), small-molecule (`GAFF2` + `AM1-BCC`), per-dihedral `SCEE`/`SCNB`, improper atom ordering, and solvated PME systems. Domain terminology and design decisions are documented in [`GLOSSARY.md`](https://github.com/msinclair-py/rust-simulation-tools/blob/main/GLOSSARY.md) and [`docs/adr/`](https://github.com/msinclair-py/rust-simulation-tools/tree/main/docs/adr).
 
-`System` exposes `.n_atoms`, `.n_residues`, `.total_charge`, `.box_dimensions`,
-`.box_angles`.
+## AI Agent Skills
 
-### Parameterization
-
-| Function | Description |
-|----------|-------------|
-| `parameterize_ligand(input, output, net_charge=0, charge_method="am1bcc")` | Write a GAFF2/charge-assigned mol2 (`"am1bcc"` or `"gasteiger"`) |
-| `compute_am1_charges(atomic_numbers, coords, charge=0)` | Raw AM1 Mulliken charges |
-
-### AmberTopology
-
-| Property/Method | Description |
-|-----------------|-------------|
-| `.n_atoms`, `.n_residues` | System size |
-| `.atom_names`, `.residue_labels` | Atom/residue names |
-| `.charges()`, `.sigmas()`, `.epsilons()` | Force field parameters |
-| `.select(expression, coordinates=None)` | VMD-style selection, returns `Selection` |
-| `.bonds()` | List of bonded atom pairs |
-
-### Selection
-
-| Property/Method | Description |
-|-----------------|-------------|
-| `.n_atoms`, `.n_residues` | Selection size |
-| `.indices` | Atom indices (numpy array) |
-| `.masses`, `.charges`, `.radii` | Per-atom properties |
-| `.atom_names`, `.residue_names` | Names as lists |
-| `.positions` | Coordinates (if provided during selection) |
-| `.total_mass()`, `.total_charge()` | Aggregate properties |
-| `&`, `\|`, `-` | Set operations (intersection, union, difference) |
-
-### DcdReader
-
-| Property/Method | Description |
-|-----------------|-------------|
-| `.n_frames`, `.n_atoms` | Trajectory size |
-| `.read_frame()` | Read next frame, returns `(coords, box)` |
-| `.read_all()` | Read all frames, returns `(trajectory, boxes)` |
-| `.seek(frame)` | Jump to frame index |
-
-### Analysis Functions
-
-| Function | Description |
-|----------|-------------|
-| `compute_sasa_from_topology(topo, coords, ..., selection=None, residue_indices=None, in_context=False)` | SASA using Topology radii (full Topology or isolated/occluded subset) |
-| `compute_sasa_trajectory_from_topology(topo, trajectory, ..., selection=None, in_context=False)` | Per-frame SASA over a trajectory |
-| `calculate_sasa(coords, radii, residue_indices, ..., selection=None, in_context=False)` | SASA with explicit radii |
-| `kabsch_align(trajectory, reference, align_indices)` | RMSD-minimizing alignment |
-| `unwrap_dcd(path)` | Remove PBC artifacts from DCD |
-| `unwrap_system(trajectory, boxes, fragment_indices=None, topology=None)` | Remove PBC artifacts |
-| `FingerprintSession(prmtop, trajectory)` | Per-residue LJ/electrostatic fingerprints |
-
-### Minimization
-
-| Function | Description |
-|----------|-------------|
-| `minimize(prmtop, inpcrd, config=None, output=None)` | Minimize from files, returns `MinimizeResult` |
-| `minimize_topology(topo, inpcrd, config=None, output=None)` | Minimize with a pre-loaded topology |
-| `MinimizeConfig(max_cycles, sd_cycles, convergence_rms, cutoff, restraint_mask, restraint_weight, initial_step_size)` | Minimization settings |
-
-`MinimizeResult` exposes `.final_energy`, `.final_rms`, `.cycles`, `.converged`,
-`.energy_components` (`.bond`, `.angle`, `.dihedral`, `.vdw`, `.elec_direct`,
-`.elec_recip`, `.vdw_14`, `.elec_14`, `.total()`).
-
-### MM-PBSA/GBSA
-
-| Function | Description |
-|----------|-------------|
-| `compute_binding_energy(...)` | Trajectory-averaged binding energy |
-| `compute_binding_energy_single_frame(...)` | Single frame binding energy |
-| `decompose_binding_energy(...)` | Per-residue energy decomposition |
-| `compute_mm_energy(topo, coords, selection=None, residue_indices=None)` | Molecular mechanics energy (full Topology or subset) |
-| `compute_gb_energy(topo, coords, params=None, selection=None, residue_indices=None)` | GB solvation energy |
-| `compute_pb_energy(topo, coords, params=None, solute_residues=None, selection=None, residue_indices=None)` | PB solvation energy |
-| `compute_sa_energy(topo, coords, params=None, selection=None, residue_indices=None)` | Nonpolar surface-area energy |
-| `interaction_entropy(frames, temperature)` | Interaction-entropy correction |
-| `quasi_harmonic_entropy(...)` | Quasi-harmonic entropy estimate |
-
-Parameter objects: `GbParams`, `PbParams`, `SaParams`, `GbModel`.
-
-### Interface Scoring
-
-| Function | Description |
-|----------|-------------|
-| `compute_ipsae(structure_path, plddt, pae, pdockq_cutoff=8.0, pae_cutoff=12.0)` | ipSAE/pDockQ/LIS/ipTM from a PDB/CIF file |
-| `compute_ipsae_from_arrays(coords, chains, chain_types, plddt, pae, ...)` | Same, from in-memory arrays |
-
-## Agent Skills
-
-The [`skills/`](skills) directory contains [agent skills](skills/README.md) that
-teach AI coding assistants (e.g. Claude Code) how to use this package — system
-building, ligand parameterization, trajectory analysis, MM-PBSA, minimization,
-and ipSAE scoring. They are mirrored under `.claude/skills/` so they load
-automatically when working in this repo. See [`skills/README.md`](skills/README.md)
-for the full list and how to install them elsewhere.
+The [`skills/`](https://github.com/msinclair-py/rust-simulation-tools/tree/main/skills) directory ships portable `SKILL.md` guides (`rst-build-system`, `rst-parameterize-ligand`, `rst-minimize`, `rst-trajectory-analysis`, `rst-mmpbsa`, `rst-ipsae`) that teach coding agents such as Claude Code how to drive the library accurately. See [`skills/README.md`](https://github.com/msinclair-py/rust-simulation-tools/blob/main/skills/README.md) to install them into another project or user config.
 
 ## Development
 
 ```bash
-git clone https://github.com/msinclair-py/rust-simulation-tools.git
-cd rust-simulation-tools
-pip install maturin pytest numpy
+# Rust workspace tests & lints
+cargo test --workspace --exclude rst-bindings
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Python extension & test suite
 maturin develop --release
 pytest tests/ -v
 ```
