@@ -12,6 +12,10 @@ _Avoid_: PrmtopData, AmberTopology, system (when you mean the topology)
 The AMBER on-disk file format for a Topology. A serialisation, not a concept in its own right.
 _Avoid_: parm7 (except when naming the file extension)
 
+**Inpcrd**:
+The AMBER on-disk file format for a single coordinate frame, optional restart velocities, and optional periodic box. A serialisation, not a required intermediate for in-memory workflows.
+_Avoid_: rst7, crd (except when naming file extensions)
+
 **Parameter set**:
 The merged force-field parameters available for typing a system, loaded from a base parameter file plus any number of frcmod overlays, with AMBER's precedence rules already applied.
 _Avoid_: force field params, ff params
@@ -29,9 +33,9 @@ A prmtop made by AmberTools tleap from the same structure we parameterize, commi
 _Avoid_: golden file, expected prmtop
 
 **Fragment**:
-A covalently connected molecule or user-grouped set of atoms unwrapped coherently across periodic boundaries (`fragment_indices` or connected components of a Topology's bonds).
+A covalently connected molecule or user-grouped set of atoms unwrapped coherently across periodic boundaries.
 _Avoid_: cluster, segment (when referring to PBC unwrapping units)
 
 **Subset selection**:
-A target subset of a Topology's atoms or residues — specified by atom indices, residue indices, a `Selection`, or a VMD expression (`SubsetSelection`) — evaluated in isolation or in complex context by SASA and MM-PBSA.
-_Avoid_: mask (except for AMBER restraint masks), fragment (when referring to a SASA or MM-PBSA subset selection)
+A target subset of a Topology's atoms or residues — specified by atom indices, residue indices, a selection object, or a VMD expression — used across SASA, MM-PBSA, interaction fingerprints, and positional restraints.
+_Avoid_: mask, restraint mask, fragment (when referring to a subset selection)
