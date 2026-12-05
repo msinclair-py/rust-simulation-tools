@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use rst_sasa::{generate_fibonacci_sphere, SasaConfig, SasaModel};
+use std::hint::black_box;
 
 fn generate_helix_coords(n_atoms: usize) -> Vec<[f64; 3]> {
     (0..n_atoms)
