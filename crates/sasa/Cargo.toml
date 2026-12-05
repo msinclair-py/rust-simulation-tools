@@ -9,7 +9,7 @@ rst-core = { path = "../core" }
 rayon = "1.11.0"
 
 [dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]
 name = "sasa_bench"
