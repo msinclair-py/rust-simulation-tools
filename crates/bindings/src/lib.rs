@@ -358,11 +358,6 @@ impl PySelection {
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    /// Clear attached positions from this selection.
-    fn clear_positions(&mut self) {
-        self.inner.clear_positions();
-    }
-
     /// Unique residue names in the selection (deduplicated, sorted by residue index).
     #[getter]
     fn unique_residue_names<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -530,8 +525,14 @@ impl PyTopology {
             .iter()
             .map(|&x| x as i64)
             .collect();
+        let res_indices: Vec<i64> = selection
+            .residue_indices
+            .iter()
+            .map(|&x| x as i64)
+            .collect();
         dict.set_item("atom_indices", PyArray1::from_vec(py, atom_indices))?;
         dict.set_item("residue_offsets", PyArray1::from_vec(py, offsets))?;
+        dict.set_item("residue_indices", PyArray1::from_vec(py, res_indices))?;
         dict.set_item(
             "residue_labels",
             PyList::new(py, &selection.residue_labels)?,
@@ -2395,7 +2396,7 @@ impl PyMinimizeConfig {
         restraints: Option<&Bound<'_, PyAny>>,
         restraint_weight: Option<f64>,
         initial_step_size: Option<f64>,
-        restraint_mask: Option<&Bound<'_, PyAny>>,
+        restraint_mask: Option<String>,
     ) -> PyResult<Self> {
         let restraints_sel = match (restraints, restraint_mask) {
             (Some(_), Some(_)) => {
@@ -2404,7 +2405,7 @@ impl PyMinimizeConfig {
                 ));
             }
             (Some(obj), None) => Some(extract_atom_target(obj, "restraints")?),
-            (None, Some(obj)) => Some(extract_atom_target(obj, "restraint_mask")?),
+            (None, Some(mask)) => Some(SubsetSelection::Expr(mask)),
             (None, None) => None,
         };
 
@@ -2452,9 +2453,8 @@ impl PyMinimizeConfig {
         match &self.inner.restraints {
             None => Ok(py.None().into_bound(py)),
             Some(SubsetSelection::Expr(s)) => Ok(s.as_str().into_pyobject(py)?.into_any()),
-            Some(SubsetSelection::Atoms(v)) | Some(SubsetSelection::Residues(v)) => {
-                Ok(PyList::new(py, v)?.into_any())
-            }
+            Some(SubsetSelection::Atoms(v)) => Ok(PyList::new(py, v)?.into_any()),
+            Some(SubsetSelection::Residues(_)) => Ok(py.None().into_bound(py)),
             Some(SubsetSelection::Selection(sel)) => Ok(Bound::new(
                 py,
                 PySelection {

@@ -42,6 +42,7 @@ pub enum Token {
     None_,
     // Literals
     Ident(String),
+    QuotedIdent(String),
     Integer(i64),
     Float(f64),
     // Punctuation / operators
@@ -159,6 +160,7 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     Token::Dash
                 }
+                b'\'' | b'"' => self.lex_quoted(ch)?,
                 b'0'..=b'9' => self.lex_number()?,
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'*' | b'?' => self.lex_word()?,
                 _ => return Err(self.err(format!("Unexpected character '{}'", ch as char), start)),
@@ -169,6 +171,24 @@ impl<'a> Lexer<'a> {
             });
         }
         Ok(tokens)
+    }
+
+    fn lex_quoted(&mut self, quote: u8) -> Result<Token, SelectionError> {
+        let start = self.pos;
+        self.pos += 1; // consume opening quote
+        let content_start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos] != quote {
+            self.pos += 1;
+        }
+        if self.pos >= self.bytes.len() {
+            return Err(self.err(
+                format!("Unterminated quoted string ({})", quote as char),
+                start,
+            ));
+        }
+        let s = self.input[content_start..self.pos].to_string();
+        self.pos += 1; // consume closing quote
+        Ok(Token::QuotedIdent(s))
     }
 
     fn lex_number(&mut self) -> Result<Token, SelectionError> {

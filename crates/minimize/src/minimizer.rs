@@ -124,13 +124,6 @@ pub fn minimize(
         ));
     }
 
-    if !config.restraint_weight.is_finite() || config.restraint_weight < 0.0 {
-        return Err(format!(
-            "restraint_weight must be finite and non-negative, got {}",
-            config.restraint_weight
-        ));
-    }
-
     // --- Set up restraints if requested ---
     let restraints = if let Some(ref sel) = config.restraints {
         if config.restraint_weight > 0.0 {

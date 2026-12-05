@@ -36,6 +36,9 @@ fn typed_topology() -> Topology {
     b.add_residue("Cl-");
     add(&mut b, "Cl-", "Cl-", 35.45); // 7
 
+    b.add_residue("TRP");
+    add(&mut b, "CG", "C*", 12.01); // 8: ff19SB tryptophan CG has literal AMBER type C*
+
     b.build().unwrap()
 }
 
@@ -51,18 +54,21 @@ fn vmd_type_expression_matches_topology_amber_types_not_atom_names() {
     assert_eq!(select(&top, "type 2C").unwrap(), vec![2]);
     assert_eq!(select(&top, "type Na+").unwrap(), vec![6]);
     assert_eq!(select(&top, "type Cl-").unwrap(), vec![7]);
+    assert_eq!(select(&top, "type 'C*'").unwrap(), vec![8]);
+    assert_eq!(select(&top, "type \"C*\"").unwrap(), vec![8]);
+    assert_eq!(select(&top, "type C*").unwrap(), vec![1, 7, 8]);
 }
 
 #[test]
 fn selection_constructors_and_set_positions_reject_out_of_range_indices_and_mismatched_coordinates()
 {
-    let top = typed_topology(); // 8 atoms
+    let top = typed_topology(); // 9 atoms
     let valid_coords = vec![[0.0, 0.0, 0.0]; top.n_atoms()];
     let short_coords = vec![[0.0, 0.0, 0.0]; 3];
-    let long_coords = vec![[0.0, 0.0, 0.0]; 10];
+    let long_coords = vec![[0.0, 0.0, 0.0]; 12];
 
-    assert!(Selection::from_indices(&top, vec![0, 8]).is_err());
-    assert!(Selection::from_indices_with_coordinates(&top, vec![0, 8], &valid_coords).is_err());
+    assert!(Selection::from_indices(&top, vec![0, 9]).is_err());
+    assert!(Selection::from_indices_with_coordinates(&top, vec![0, 9], &valid_coords).is_err());
     assert!(Selection::from_indices_with_coordinates(&top, vec![0, 1], &short_coords).is_err());
     assert!(Selection::from_indices_with_coordinates(&top, vec![0, 1], &long_coords).is_err());
 

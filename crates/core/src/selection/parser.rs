@@ -198,6 +198,11 @@ impl Parser {
 
     fn parse_string_arg(&mut self) -> Result<StringPattern, SelectionError> {
         match &self.current().token {
+            Token::QuotedIdent(s) => {
+                let s = s.clone();
+                self.advance();
+                Ok(StringPattern::Exact(s))
+            }
             Token::Ident(s) => {
                 let s = s.clone();
                 self.advance();

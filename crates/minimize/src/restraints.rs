@@ -21,6 +21,8 @@
 //! F_i = -2k * (r_i - r_ref,i)
 //! ```
 
+use std::borrow::Cow;
+
 use rst_core::selection::SubsetSelection;
 use rst_core::topology::Topology;
 
@@ -79,19 +81,16 @@ impl PositionalRestraints {
         selection: &SubsetSelection,
         force_constant: f64,
     ) -> Result<Self, String> {
-        let atom_indices = match selection {
+        let effective: Cow<'_, SubsetSelection> = match selection {
             SubsetSelection::Expr(expr) => match parse_legacy_atom_indices(expr)? {
-                Some(indices) => SubsetSelection::Atoms(indices)
-                    .resolve_canonical(topology, Some(positions))
-                    .map_err(|e| e.to_string())?,
-                None => selection
-                    .resolve_canonical(topology, Some(positions))
-                    .map_err(|e| e.to_string())?,
+                Some(indices) => Cow::Owned(SubsetSelection::Atoms(indices)),
+                None => Cow::Borrowed(selection),
             },
-            _ => selection
-                .resolve_canonical(topology, Some(positions))
-                .map_err(|e| e.to_string())?,
+            _ => Cow::Borrowed(selection),
         };
+        let atom_indices = effective
+            .resolve_canonical(topology, Some(positions))
+            .map_err(|e| e.to_string())?;
         if atom_indices.is_empty() {
             return Err("Restraint selection matched 0 atoms".to_string());
         }

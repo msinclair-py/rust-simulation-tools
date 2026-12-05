@@ -130,20 +130,8 @@ impl Selection {
         indices: Vec<usize>,
         coordinates: &[[f64; 3]],
     ) -> Result<Self, SelectionError> {
-        let topology_n_atoms = topology.n_atoms();
-        if coordinates.len() != topology_n_atoms {
-            return Err(SelectionError::new(format!(
-                "Coordinate count ({}) doesn't match atom count ({})",
-                coordinates.len(),
-                topology_n_atoms
-            )));
-        }
         let mut sel = Self::from_indices(topology, indices)?;
-
-        // Extract positions for selected atoms
-        let positions: Vec<[f64; 3]> = sel.indices.iter().map(|&idx| coordinates[idx]).collect();
-        sel.positions = Some(positions);
-
+        sel.set_positions(coordinates)?;
         Ok(sel)
     }
 
