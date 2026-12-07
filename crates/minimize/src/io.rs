@@ -70,21 +70,16 @@ pub fn minimize_with_options(
     let (positions, effective_box, out_box_angles) = match coordinates {
         CoordinatesInput::InpcrdPath(p) => {
             let crd = parse_inpcrd(p).map_err(MinimizeFileError::Io)?;
+            if let Some(angles) = crd.box_angles {
+                validate_orthorhombic_angles(angles).map_err(MinimizeFileError::Minimize)?;
+            }
             match box_dimensions {
                 Some(explicit) => (Cow::Owned(crd.positions), Some(explicit), None),
-                None => {
-                    if crd.box_dimensions.is_some() {
-                        if let Some(angles) = crd.box_angles {
-                            validate_orthorhombic_angles(angles)
-                                .map_err(MinimizeFileError::Minimize)?;
-                        }
-                    }
-                    (
-                        Cow::Owned(crd.positions),
-                        crd.box_dimensions,
-                        crd.box_angles,
-                    )
-                }
+                None => (
+                    Cow::Owned(crd.positions),
+                    crd.box_dimensions,
+                    crd.box_angles,
+                ),
             }
         }
         CoordinatesInput::Positions(pos) => {

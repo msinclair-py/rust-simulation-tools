@@ -108,4 +108,55 @@ vacuum restart with velocities only
     );
     assert_eq!(crd.box_dimensions, None);
     assert_eq!(crd.box_angles, None);
+
+    // 1-atom .rst7 with time in header and 1 velocity line (3 floats), no box
+    let rst7_one_atom_no_box = "\
+one atom vacuum restart with velocities only
+     1  0.1000000E+01
+   1.0000000   2.0000000   3.0000000
+  -0.1000000   0.2000000  -0.3000000
+";
+    let crd1 = parse_inpcrd_str(rst7_one_atom_no_box).expect("failed to parse 1-atom vacuum rst7");
+    assert_eq!(crd1.positions, vec![[1.0, 2.0, 3.0]]);
+    assert_eq!(crd1.box_dimensions, None);
+    assert_eq!(crd1.box_angles, None);
+
+    // 2-atom .rst7 with time in header and 1 velocity line (6 floats), no box
+    let rst7_two_atoms_no_box = "\
+two atoms vacuum restart with velocities only
+     2  0.1000000E+01
+   1.0000000   2.0000000   3.0000000   4.0000000   5.0000000   6.0000000
+  -0.1000000   0.2000000  -0.3000000   0.4000000  -0.5000000   0.6000000
+";
+    let crd2 = parse_inpcrd_str(rst7_two_atoms_no_box).expect("failed to parse 2-atom vacuum rst7");
+    assert_eq!(crd2.positions, vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+    assert_eq!(crd2.box_dimensions, None);
+    assert_eq!(crd2.box_angles, None);
+}
+
+#[test]
+fn inpcrd_rejects_malformed_trailing_box_lines() {
+    // Trailing line with < 3 floats must error instead of silently returning None
+    let short_box = "\
+malformed short box
+     2
+   1.0000000   2.0000000   3.0000000   4.0000000   5.0000000   6.0000000
+  10.0000000  20.0000000
+";
+    assert!(
+        parse_inpcrd_str(short_box).is_err(),
+        "expected error for 2-float trailing box line"
+    );
+
+    // Trailing line with 4 floats is neither 3 nor 6 box values
+    let four_val_box = "\
+malformed four-float box
+     2
+   1.0000000   2.0000000   3.0000000   4.0000000   5.0000000   6.0000000
+  10.0000000  20.0000000  30.0000000  90.0000000
+";
+    assert!(
+        parse_inpcrd_str(four_val_box).is_err(),
+        "expected error for 4-float trailing box line"
+    );
 }

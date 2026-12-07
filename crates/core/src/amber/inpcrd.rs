@@ -84,12 +84,13 @@ pub fn parse_inpcrd_str(content: &str) -> Result<Inpcrd, String> {
 
     // Line 2: Number of atoms (optionally followed by time)
     let header = lines.next().ok_or("Missing atom count line")?;
-    let n_atoms: usize = header
-        .split_whitespace()
+    let mut header_tokens = header.split_whitespace();
+    let n_atoms: usize = header_tokens
         .next()
         .ok_or("No atom count found")?
         .parse()
         .map_err(|e| format!("Failed to parse atom count: {}", e))?;
+    let has_time = header_tokens.next().is_some();
 
     let n_values_needed = n_atoms * 3;
     let mut values: Vec<f64> = Vec::with_capacity(n_values_needed);
@@ -112,7 +113,8 @@ pub fn parse_inpcrd_str(content: &str) -> Result<Inpcrd, String> {
     values.truncate(n_values_needed);
 
     let rem_lines: Vec<&str> = lines.filter(|l| !l.trim().is_empty()).collect();
-    let (box_dimensions, box_angles) = parse_trailing_sections(&rem_lines, n_values_needed)?;
+    let (box_dimensions, box_angles) =
+        parse_trailing_sections(&rem_lines, n_values_needed, has_time)?;
 
     let positions: Vec<[f64; 3]> = values.as_chunks::<3>().0.to_vec();
 
@@ -130,14 +132,19 @@ pub fn parse_inpcrd_str(content: &str) -> Result<Inpcrd, String> {
 fn parse_trailing_sections(
     rem_lines: &[&str],
     n_coord_values: usize,
+    has_time: bool,
 ) -> Result<(Option<[f64; 3]>, Option<[f64; 3]>), String> {
     if rem_lines.is_empty() {
         return Ok((None, None));
     }
 
     if rem_lines.len() == 1 {
-        let box_vals = parse_float_line(rem_lines[0])?;
-        return Ok(extract_box(&box_vals));
+        let vals = parse_float_line(rem_lines[0])?;
+        if has_time && vals.len() == n_coord_values {
+            // 1–2 atom .rst7 restart file with velocities only and no periodic box.
+            return Ok((None, None));
+        }
+        return extract_box(&vals);
     }
 
     let mut rem_vals = Vec::new();
@@ -149,7 +156,7 @@ fn parse_trailing_sections(
         // Velocity block only, no periodic box.
         Ok((None, None))
     } else if rem_vals.len() == n_coord_values + 6 || rem_vals.len() == n_coord_values + 3 {
-        Ok(extract_box(&rem_vals[n_coord_values..]))
+        extract_box(&rem_vals[n_coord_values..])
     } else {
         Err(format!(
             "Unexpected trailing section after coordinates: found {} values (expected {} velocities with optional 3 or 6 box values)",
@@ -159,19 +166,20 @@ fn parse_trailing_sections(
     }
 }
 
-fn extract_box(box_vals: &[f64]) -> (Option<[f64; 3]>, Option<[f64; 3]>) {
-    if box_vals.len() >= 6 {
-        (
+fn extract_box(box_vals: &[f64]) -> Result<(Option<[f64; 3]>, Option<[f64; 3]>), String> {
+    match box_vals.len() {
+        6 => Ok((
             Some([box_vals[0], box_vals[1], box_vals[2]]),
             Some([box_vals[3], box_vals[4], box_vals[5]]),
-        )
-    } else if box_vals.len() >= 3 {
-        (
+        )),
+        3 => Ok((
             Some([box_vals[0], box_vals[1], box_vals[2]]),
             Some([90.0, 90.0, 90.0]),
-        )
-    } else {
-        (None, None)
+        )),
+        n => Err(format!(
+            "Malformed periodic box line: expected 3 or 6 values, found {}",
+            n
+        )),
     }
 }
 

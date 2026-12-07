@@ -249,4 +249,29 @@ fn minimize_with_options_resolves_topology_coordinates_and_box_defaults_and_over
     .expect_err("non-orthorhombic topology should fail fast when defaulting box");
     assert!(matches!(err, MinimizeFileError::Minimize(_)));
     assert!(res_top.final_energy.is_finite());
+
+    // 5. Non-orthorhombic Inpcrd still fails fast even when box_dimensions is explicitly overridden
+    let oct_inpcrd_path = dir.path().join("oct_override.inpcrd");
+    write_inpcrd(
+        &Inpcrd {
+            title: "truncated octahedron".into(),
+            positions: coords.to_vec(),
+            box_dimensions: Some([30.0, 30.0, 30.0]),
+            box_angles: Some([109.471219, 109.471219, 109.471219]),
+        },
+        &oct_inpcrd_path,
+    )
+    .unwrap();
+    let err_override = minimize_with_options(
+        TopologyInput::Topology(&periodic_top),
+        CoordinatesInput::InpcrdPath(&oct_inpcrd_path),
+        &cfg,
+        None,
+        Some([30.0, 30.0, 30.0]),
+    )
+    .expect_err("non-orthorhombic inpcrd must fail fast even with explicit box_dimensions");
+    assert!(
+        matches!(err_override, MinimizeFileError::Minimize(ref msg) if msg.to_lowercase().contains("orthorhombic")),
+        "unexpected error: {err_override:?}"
+    );
 }
