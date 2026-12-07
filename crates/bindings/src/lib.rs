@@ -24,7 +24,7 @@ use rst_core::kabsch::kabsch_align;
 use rst_core::selection::{Selection, SubsetSelection};
 use rst_core::topology::Topology;
 use rst_core::trajectory::dcd::{read_dcd_header, DcdReader, ReadAllError};
-use rst_core::trajectory::{MdcrdReader, TrajectoryFormat};
+use rst_core::trajectory::{FrameRange, MdcrdReader, TrajectoryFormat};
 
 use rst_ipsae::{ChainType, ScoringParams};
 
@@ -1659,7 +1659,7 @@ fn build_solvation_method(
 
 /// Compute trajectory-averaged MM-PBSA/GBSA binding energy (kcal/mol) from a DCD or MDCRD file.
 #[pyfunction]
-#[pyo3(name = "compute_binding_energy", signature = (topology, trajectory_path, receptor_residues=None, ligand_residues=None, gb_params=None, pb_params=None, sa_params=None, trajectory_format=None, has_box=false, stride=1, start_frame=0, end_frame=usize::MAX, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false))]
+#[pyo3(name = "compute_binding_energy", signature = (topology, trajectory_path, receptor_residues=None, ligand_residues=None, gb_params=None, pb_params=None, sa_params=None, trajectory_format=None, has_box=false, stride=1, start_frame=0, end_frame=None, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false))]
 fn compute_binding_energy_py(
     py: Python<'_>,
     topology: &Bound<'_, PyAny>,
@@ -1673,7 +1673,7 @@ fn compute_binding_energy_py(
     has_box: bool,
     stride: usize,
     start_frame: usize,
-    end_frame: usize,
+    end_frame: Option<usize>,
     receptor_selection: Option<&Bound<'_, PyAny>>,
     ligand_selection: Option<&Bound<'_, PyAny>>,
     allow_covalent_cuts: bool,
@@ -1694,16 +1694,19 @@ fn compute_binding_energy_py(
         solvation_method: build_solvation_method(gb_params, pb_params),
         sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
     };
-    let format = trajectory_format
-        .map(|name| TrajectoryFormat::from_name(name, has_box))
-        .transpose()
-        .map_err(PyValueError::new_err)?;
+    let format = TrajectoryFormat::resolve(
+        std::path::Path::new(trajectory_path),
+        trajectory_format,
+        has_box,
+    )
+    .map_err(PyValueError::new_err)?;
     let traj_opts = TrajectoryOptions {
         format,
-        has_box,
-        stride,
-        start_frame,
-        end_frame,
+        range: FrameRange {
+            start: start_frame,
+            end: end_frame,
+            stride,
+        },
     };
     let inner = binding::compute_binding_energy_with_spec(
         &topo,

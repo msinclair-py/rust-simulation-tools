@@ -15,6 +15,12 @@ pub use mdcrd::MdcrdReader;
 /// Trajectory file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrajectoryFormat {
+    /// Infer format from the trajectory file path extension (`.dcd`, `.mdcrd`, `.crd`, or
+    /// numbered `.mdcrd.<N>`). `has_box` applies when an `mdcrd` path is detected.
+    Auto {
+        /// Whether an auto-detected `mdcrd` file contains periodic box lengths.
+        has_box: bool,
+    },
     /// AMBER ASCII `mdcrd` / `crd` format.
     Mdcrd {
         /// Whether the mdcrd file contains periodic box lengths.
@@ -22,6 +28,12 @@ pub enum TrajectoryFormat {
     },
     /// CHARMM/NAMD/X-PLOR binary DCD format. Coordinates are read in Å.
     Dcd,
+}
+
+impl Default for TrajectoryFormat {
+    fn default() -> Self {
+        Self::Auto { has_box: false }
+    }
 }
 
 impl TrajectoryFormat {
@@ -127,11 +139,18 @@ impl TrajectoryReader {
         format: TrajectoryFormat,
         n_atoms: usize,
     ) -> Result<Self, String> {
-        match format {
+        let resolved = match format {
+            TrajectoryFormat::Auto { has_box } => {
+                TrajectoryFormat::from_path(path.as_ref(), has_box)?
+            }
+            concrete => concrete,
+        };
+        match resolved {
             TrajectoryFormat::Dcd => Ok(Self::Dcd(DcdReader::open(path)?)),
             TrajectoryFormat::Mdcrd { has_box } => {
                 Ok(Self::Mdcrd(MdcrdReader::open(path, n_atoms, has_box)?))
             }
+            TrajectoryFormat::Auto { .. } => unreachable!(),
         }
     }
 

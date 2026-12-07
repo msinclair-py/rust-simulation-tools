@@ -90,27 +90,12 @@ pub struct BindingSpec {
 }
 
 /// Trajectory reader and frame-slicing options for [`compute_binding_energy_with_spec`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TrajectoryOptions {
-    /// Explicit trajectory format; when `None`, inferred from `trajectory_path`.
-    pub format: Option<TrajectoryFormat>,
-    /// Whether an auto-detected `mdcrd` file contains periodic box lengths.
-    pub has_box: bool,
-    pub stride: usize,
-    pub start_frame: usize,
-    pub end_frame: usize,
-}
-
-impl Default for TrajectoryOptions {
-    fn default() -> Self {
-        Self {
-            format: None,
-            has_box: false,
-            stride: 1,
-            start_frame: 0,
-            end_frame: usize::MAX,
-        }
-    }
+    /// Trajectory format (`Auto` infers from `trajectory_path`).
+    pub format: TrajectoryFormat,
+    /// Which frames to evaluate (`start..end`, every `stride`-th frame).
+    pub range: FrameRange,
 }
 
 /// Configuration for the binding free energy calculation.
@@ -142,7 +127,6 @@ pub struct BindingConfig {
 
 impl Default for BindingConfig {
     fn default() -> Self {
-        let traj = TrajectoryOptions::default();
         Self {
             receptor_residues: Vec::new(),
             ligand_residues: Vec::new(),
@@ -151,10 +135,10 @@ impl Default for BindingConfig {
             allow_covalent_cuts: false,
             solvation_method: SolvationMethod::GB(GbParams::default()),
             sa_params: SaParams::default(),
-            trajectory_format: TrajectoryFormat::Mdcrd { has_box: false },
-            stride: traj.stride,
-            start_frame: traj.start_frame,
-            end_frame: traj.end_frame,
+            trajectory_format: TrajectoryFormat::default(),
+            stride: 1,
+            start_frame: 0,
+            end_frame: usize::MAX,
         }
     }
 }
@@ -191,14 +175,12 @@ impl BindingConfig {
     /// Extract the [`TrajectoryOptions`] for streaming trajectory evaluation.
     pub fn trajectory_options(&self) -> TrajectoryOptions {
         TrajectoryOptions {
-            format: Some(self.trajectory_format),
-            has_box: matches!(
-                self.trajectory_format,
-                TrajectoryFormat::Mdcrd { has_box: true }
-            ),
-            stride: self.stride,
-            start_frame: self.start_frame,
-            end_frame: self.end_frame,
+            format: self.trajectory_format,
+            range: FrameRange {
+                start: self.start_frame,
+                end: (self.end_frame != usize::MAX).then_some(self.end_frame),
+                stride: self.stride.max(1),
+            },
         }
     }
 }
@@ -375,9 +357,10 @@ pub fn compute_binding_energy_with_spec(
     spec: &BindingSpec,
     traj: &TrajectoryOptions,
 ) -> Result<BindingResult, MmpbsaError> {
-    let stride = traj.stride.max(1);
-    let start_frame = traj.start_frame;
-    let end_frame = traj.end_frame;
+    let range = FrameRange {
+        stride: traj.range.stride.max(1),
+        ..traj.range
+    };
 
     const BATCH_SIZE: usize = 64;
     let mut pipeline: Option<PreparedPipeline> = None;
@@ -459,19 +442,8 @@ pub fn compute_binding_energy_with_spec(
         Ok(())
     };
 
-    let format = match traj.format {
-        Some(fmt) => fmt,
-        None => TrajectoryFormat::from_path(trajectory_path, traj.has_box)
-            .map_err(MmpbsaError::TrajectoryIo)?,
-    };
-    let range = FrameRange {
-        start: start_frame,
-        end: (end_frame != usize::MAX).then_some(end_frame),
-        stride,
-    };
-
     let mut batch: Vec<Vec<[f64; 3]>> = Vec::with_capacity(BATCH_SIZE);
-    let mut reader = TrajectoryReader::open(trajectory_path, format, complex_top.n_atoms())
+    let mut reader = TrajectoryReader::open(trajectory_path, traj.format, complex_top.n_atoms())
         .map_err(MmpbsaError::TrajectoryIo)?;
     for frame in reader.frames(range).map_err(MmpbsaError::TrajectoryIo)? {
         let frame = frame.map_err(MmpbsaError::TrajectoryIo)?;
@@ -489,12 +461,12 @@ pub fn compute_binding_energy_with_spec(
     }
 
     log::info!(
-        "Processed {} frames in batches of {} (start={}, end={}, stride={})",
+        "Processed {} frames in batches of {} (start={}, end={:?}, stride={})",
         frames.len(),
         BATCH_SIZE,
-        start_frame,
-        end_frame,
-        stride,
+        range.start,
+        range.end,
+        range.stride,
     );
 
     if frames.is_empty() {

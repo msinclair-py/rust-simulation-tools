@@ -5,10 +5,11 @@ use std::path::Path;
 
 use rst_core::selection::SubsetSelection;
 use rst_core::topology::{Atom, LjTable, Topology, TopologyBuilder};
-use rst_core::trajectory::TrajectoryFormat;
+use rst_core::trajectory::{FrameRange, TrajectoryFormat};
 use rst_mmpbsa::binding::{
-    compute_binding_energy_single_frame_spec, compute_binding_energy_with_spec, BindingSpec,
-    SolvationMethod, TrajectoryOptions,
+    compute_binding_energy, compute_binding_energy_single_frame_spec,
+    compute_binding_energy_with_spec, BindingConfig, BindingSpec, SolvationMethod,
+    TrajectoryOptions,
 };
 use rst_mmpbsa::gb_energy::GbParams;
 use rst_mmpbsa::sa_energy::SaParams;
@@ -147,11 +148,12 @@ fn omitted_format_auto_dispatches_extensions_and_matches_frame_subsets() {
     let ref_f3 = compute_binding_energy_single_frame_spec(&top, &frames[3], &spec).unwrap();
 
     let opts = TrajectoryOptions {
-        format: None,
-        has_box: false,
-        start_frame: 1,
-        end_frame: 5,
-        stride: 2,
+        format: TrajectoryFormat::Auto { has_box: false },
+        range: FrameRange {
+            start: 1,
+            end: Some(5),
+            stride: 2,
+        },
     };
 
     for path in [&dcd_lower, &dcd_upper, &mdcrd, &crd, &numbered] {
@@ -170,6 +172,19 @@ fn omitted_format_auto_dispatches_extensions_and_matches_frame_subsets() {
         );
     }
 
+    // BindingConfig::default() also auto-dispatches .DCD when trajectory_format is omitted
+    let default_cfg = BindingConfig {
+        receptor_residues: vec![0],
+        ligand_residues: vec![1],
+        start_frame: 1,
+        end_frame: 5,
+        stride: 2,
+        ..BindingConfig::default()
+    };
+    let res_default = compute_binding_energy(&top, &dcd_upper, &default_cfg).unwrap();
+    assert_eq!(res_default.frames.len(), 2);
+    assert!((res_default.frames[0].delta_total - ref_f1.delta_total).abs() < 1e-4);
+
     // Explicit format overrides extension; unknown path with omitted format errors.
     let err = compute_binding_energy_with_spec(&top, &unknown, &spec, &opts).unwrap_err();
     assert!(
@@ -178,7 +193,7 @@ fn omitted_format_auto_dispatches_extensions_and_matches_frame_subsets() {
     );
 
     let explicit_dcd = TrajectoryOptions {
-        format: Some(TrajectoryFormat::Dcd),
+        format: TrajectoryFormat::Dcd,
         ..opts
     };
     let res = compute_binding_energy_with_spec(&top, &dcd_upper, &spec, &explicit_dcd).unwrap();

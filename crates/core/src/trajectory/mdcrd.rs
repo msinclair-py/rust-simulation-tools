@@ -56,16 +56,6 @@ impl MdcrdReader {
         Ok(())
     }
 
-    /// Number of atoms per frame.
-    pub fn n_atoms(&self) -> usize {
-        self.n_atoms
-    }
-
-    /// Whether frames include periodic box dimensions.
-    pub fn has_box(&self) -> bool {
-        self.has_box
-    }
-
     /// Read the next frame. Returns `None` at EOF.
     ///
     /// Returns `(coordinates, box_dimensions)` where coordinates are in Å
