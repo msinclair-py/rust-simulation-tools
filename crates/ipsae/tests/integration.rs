@@ -414,9 +414,10 @@ ATOM      3  CA  ALA A   2       3.000   0.000   0.000  1.00 85.00           C
 ATOM      4  C1' DA5 B   1       2.000   0.000   0.000  1.00 80.00           C
 ATOM      5  C1' DT3 B   2       5.000   0.000   0.000  1.00 75.00           C
 HETATM    6 CA    CA C 101       1.000   0.000   0.000  1.00 50.00          CA
+ATOM      7 CA    CA C 102       1.500   0.000   0.000  1.00 50.00          CA
 ENDMDL
 MODEL        2
-ATOM      7  CA  ALA A   1      50.000   0.000   0.000  1.00 90.00           C
+ATOM      8  CA  ALA A   1      50.000   0.000   0.000  1.00 90.00           C
 ENDMDL
 END
 ";

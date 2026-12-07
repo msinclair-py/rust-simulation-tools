@@ -36,22 +36,15 @@ fn is_representative_atom(atom_name: &str) -> bool {
     atom_name == "CA" || atom_name == "C1'"
 }
 
-fn from_pdb(pdb: &PdbStructure) -> Structure {
+fn build_structure(atoms: impl Iterator<Item = ([f64; 3], String, String)>) -> Structure {
     let mut coords = Vec::new();
     let mut chains = Vec::new();
     let mut residue_names = Vec::new();
 
-    for atom in &pdb.atoms {
-        let is_polymer = !atom.is_hetatm
-            || is_protein_residue(&atom.residue_name)
-            || is_nucleic_acid_residue(&atom.residue_name);
-        if !is_polymer || !is_representative_atom(&atom.name) {
-            continue;
-        }
-
-        coords.push(atom.position);
-        chains.push(atom.chain_id.to_string());
-        residue_names.push(atom.residue_name.clone());
+    for (position, chain_id, residue_name) in atoms {
+        coords.push(position);
+        chains.push(chain_id);
+        residue_names.push(residue_name);
     }
 
     let chain_types = classify_chains(&chains, &residue_names);
@@ -63,37 +56,39 @@ fn from_pdb(pdb: &PdbStructure) -> Structure {
     }
 }
 
-fn from_cif(cif: &CifStructure) -> Structure {
-    let mut coords = Vec::new();
-    let mut chains = Vec::new();
-    let mut residue_names = Vec::new();
+fn from_pdb(pdb: &PdbStructure) -> Structure {
+    build_structure(pdb.atoms.iter().filter_map(|atom| {
+        let is_polymer = (!atom.is_hetatm
+            || is_protein_residue(&atom.residue_name)
+            || is_nucleic_acid_residue(&atom.residue_name))
+            && !is_ion_residue(&atom.residue_name)
+            && !is_water_residue(&atom.residue_name);
+        if !is_polymer || !is_representative_atom(&atom.name) {
+            return None;
+        }
+        Some((
+            atom.position,
+            atom.chain_id.to_string(),
+            atom.residue_name.clone(),
+        ))
+    }))
+}
 
-    for atom in &cif.atoms {
+fn from_cif(cif: &CifStructure) -> Structure {
+    build_structure(cif.atoms.iter().filter_map(|atom| {
         let is_polymer = atom.label_seq_id.is_some()
             && !is_ion_residue(&atom.residue_name)
             && !is_water_residue(&atom.residue_name);
         if !is_polymer || !is_representative_atom(&atom.name) {
-            continue;
+            return None;
         }
-
         let chain_id = if atom.chain_id.is_empty() {
             atom.auth_chain_id.clone()
         } else {
             atom.chain_id.clone()
         };
-
-        coords.push(atom.position);
-        chains.push(chain_id);
-        residue_names.push(atom.residue_name.clone());
-    }
-
-    let chain_types = classify_chains(&chains, &residue_names);
-
-    Structure {
-        coords,
-        chains,
-        chain_types,
-    }
+        Some((atom.position, chain_id, atom.residue_name.clone()))
+    }))
 }
 
 fn classify_chains(chains: &[String], residue_names: &[String]) -> HashMap<String, ChainType> {
