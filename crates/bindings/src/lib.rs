@@ -2272,19 +2272,30 @@ impl PySystemBuilder {
         Ok(PySystem { inner: system })
     }
 
-    /// Load a ligand file (SDF or mol2) and parameterize it with GAFF2 + AM1-BCC.
+    /// Load a ligand file (SDF or mol2) and parameterize it with GAFF2.
     ///
     /// Runs the antechamber pipeline internally to assign GAFF2 atom types
-    /// and AM1-BCC charges, then returns a System ready for simulation.
+    /// and partial charges ("am1bcc" default or "gasteiger"), then returns
+    /// a System ready for simulation.
     ///
     /// # Arguments
     /// * `path` - Path to the input file (.sdf, .mol, or .mol2).
     /// * `net_charge` - Net molecular charge (default 0).
-    #[pyo3(signature = (path, net_charge=0))]
-    fn load_ligand(&self, path: &str, net_charge: i32) -> PyResult<PySystem> {
+    /// * `charge_method` - Charge method: "am1bcc" (default) or "gasteiger" (`None` uses default).
+    #[pyo3(signature = (path, net_charge=0, charge_method="am1bcc"))]
+    fn load_ligand(
+        &self,
+        path: &str,
+        net_charge: i32,
+        charge_method: Option<&str>,
+    ) -> PyResult<PySystem> {
+        let method: Option<rst_tleap::ChargeMethod> = charge_method
+            .map(str::parse)
+            .transpose()
+            .map_err(PyValueError::new_err)?;
         let system = self
             .inner
-            .load_ligand(std::path::Path::new(path), net_charge)
+            .load_ligand(std::path::Path::new(path), net_charge, method)
             .map_err(PyValueError::new_err)?;
         Ok(PySystem { inner: system })
     }

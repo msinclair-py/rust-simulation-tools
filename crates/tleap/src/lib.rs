@@ -15,5 +15,6 @@ pub mod system;
 
 pub use builder::SystemBuilder;
 pub use ions::{IonConfig, IonCount};
+pub use rst_antechamber::ChargeMethod;
 pub use solvate::SolvateConfig;
 pub use system::System;
