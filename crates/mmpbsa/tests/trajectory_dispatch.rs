@@ -106,12 +106,12 @@ fn write_mdcrd(path: &Path, frames: &[Vec<[f64; 3]>]) {
             for &coord in atom {
                 out.push_str(&format!("{:8.3}", coord));
                 count += 1;
-                if count % 10 == 0 {
+                if count.is_multiple_of(10) {
                     out.push('\n');
                 }
             }
         }
-        if count % 10 != 0 {
+        if !count.is_multiple_of(10) {
             out.push('\n');
         }
     }

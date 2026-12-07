@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 
 from rust_simulation_tools import (
-    AmberTopology,
     DcdReader,
     MdcrdReader,
     compute_binding_energy,
