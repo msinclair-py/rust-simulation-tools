@@ -118,7 +118,7 @@ def test_minimize_accepts_topology_or_path_and_array_or_path_without_mutating_in
 
     # Minimized positions match MM single-point energy
     mm_e = compute_mm_energy(topo, r_mem.positions)
-    assert mm_e.total == pytest.approx(r_mem.final_energy, rel=1e-5)
+    assert mm_e.total() == pytest.approx(r_mem.final_energy, rel=1e-5)
 
 
 def test_minimize_box_dimensions_defaults_and_override(tmp_path: Path):
