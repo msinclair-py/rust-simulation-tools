@@ -32,6 +32,8 @@ pub struct CifAtom {
     pub chain_id: String,
     /// Author chain ID (`auth_asym_id`).
     pub auth_chain_id: String,
+    /// Label residue sequence number (`label_seq_id`, `None` when `'.'`, `'?'`, or absent).
+    pub label_seq_id: Option<i32>,
     /// Residue sequence number (`auth_seq_id`).
     pub res_seq: i32,
     /// Insertion code (`pdbx_PDB_ins_code`, `'?'` means none).
@@ -380,9 +382,29 @@ fn parse_atom_site(block: &LoopBlock) -> Result<Vec<CifAtom>, String> {
         let chain_id = cif_value(block.get(row, "_atom_site.label_asym_id"));
         let auth_chain_id = cif_value(block.get(row, "_atom_site.auth_asym_id"));
 
+        let label_seq_id = {
+            let v = block.get(row, "_atom_site.label_seq_id");
+            if v.is_empty() || v == "." || v == "?" {
+                None
+            } else {
+                Some(v.parse::<i32>().map_err(|e| {
+                    format!(
+                        "_atom_site row {}: bad label_seq_id '{}': {}",
+                        row_idx + 1,
+                        v,
+                        e
+                    )
+                })?)
+            }
+        };
+
         let res_seq_str = block.get(row, "_atom_site.auth_seq_id");
-        let res_seq = cif_int(res_seq_str)
-            .map_err(|e| format!("_atom_site row {}: bad auth_seq_id: {}", row_idx + 1, e))?;
+        let res_seq = if res_seq_str.is_empty() {
+            label_seq_id.unwrap_or(0)
+        } else {
+            cif_int(res_seq_str)
+                .map_err(|e| format!("_atom_site row {}: bad auth_seq_id: {}", row_idx + 1, e))?
+        };
 
         let ins_code = {
             let v = block.get(row, "_atom_site.pdbx_pdb_ins_code");
@@ -400,10 +422,18 @@ fn parse_atom_site(block: &LoopBlock) -> Result<Vec<CifAtom>, String> {
         let z = cif_float(block.get(row, "_atom_site.cartn_z"))
             .map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?;
 
-        let occupancy = cif_float(block.get(row, "_atom_site.occupancy"))
-            .map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?;
-        let b_factor = cif_float(block.get(row, "_atom_site.b_iso_or_equiv"))
-            .map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?;
+        let occ_str = block.get(row, "_atom_site.occupancy");
+        let occupancy = if occ_str.is_empty() {
+            1.0
+        } else {
+            cif_float(occ_str).map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?
+        };
+        let b_str = block.get(row, "_atom_site.b_iso_or_equiv");
+        let b_factor = if b_str.is_empty() {
+            0.0
+        } else {
+            cif_float(b_str).map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?
+        };
 
         let element = cif_value(block.get(row, "_atom_site.type_symbol"));
         let group = cif_value(block.get(row, "_atom_site.group_pdb"));
@@ -415,6 +445,7 @@ fn parse_atom_site(block: &LoopBlock) -> Result<Vec<CifAtom>, String> {
             residue_name,
             chain_id,
             auth_chain_id,
+            label_seq_id,
             res_seq,
             ins_code,
             position: [x, y, z],
@@ -884,6 +915,7 @@ fn build_assembly(
                     residue_name: atom.residue_name.clone(),
                     chain_id: new_chain_id,
                     auth_chain_id: new_auth_chain_id,
+                    label_seq_id: atom.label_seq_id,
                     res_seq: atom.res_seq,
                     ins_code: atom.ins_code.clone(),
                     position: new_position,

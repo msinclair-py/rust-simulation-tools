@@ -3,6 +3,7 @@ pub mod scoring;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainType {
@@ -10,10 +11,27 @@ pub enum ChainType {
     NucleicAcid,
 }
 
+impl FromStr for ChainType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("protein") {
+            Ok(ChainType::Protein)
+        } else if trimmed.eq_ignore_ascii_case("nucleic_acid") {
+            Ok(ChainType::NucleicAcid)
+        } else {
+            Err(format!(
+                "Unrecognized chain type '{}'; expected 'protein' or 'nucleic_acid'",
+                s
+            ))
+        }
+    }
+}
+
 pub struct Structure {
     pub coords: Vec<[f64; 3]>,
     pub chains: Vec<String>,
-    pub residue_names: Vec<String>,
     pub chain_types: HashMap<String, ChainType>,
 }
 
@@ -42,6 +60,7 @@ pub struct ChainPairScore {
     pub ipsae: f64,
 }
 
+#[derive(Debug, Clone)]
 pub struct IpsaeResult {
     pub directed_pairs: Vec<ChainPairScore>,
     pub max_pairs: Vec<ChainPairScore>,
@@ -54,5 +73,27 @@ pub fn compute_ipsae(
     params: &ScoringParams,
 ) -> Result<IpsaeResult, String> {
     let structure = parser::parse_structure(structure_path)?;
+    scoring::compute_ipsae_scores(&structure, plddt, pae, params)
+}
+
+pub fn compute_ipsae_from_arrays(
+    coords: &[[f64; 3]],
+    chains: &[String],
+    chain_types: &HashMap<String, String>,
+    plddt: &[f64],
+    pae: &[f64],
+    params: &ScoringParams,
+) -> Result<IpsaeResult, String> {
+    let parsed_chain_types: HashMap<String, ChainType> = chain_types
+        .iter()
+        .map(|(chain, ty)| Ok((chain.clone(), ty.parse::<ChainType>()?)))
+        .collect::<Result<_, String>>()?;
+
+    let structure = Structure {
+        coords: coords.to_vec(),
+        chains: chains.to_vec(),
+        chain_types: parsed_chain_types,
+    };
+
     scoring::compute_ipsae_scores(&structure, plddt, pae, params)
 }

@@ -1,5 +1,39 @@
-//! Shared water and ion residue-name classification across `rst-core`,
-//! `rst-tleap`, selection keywords, and `rst-mmpbsa`.
+//! Shared residue-name classification for polymers (proteins and nucleic acids),
+//! terminal caps, explicit water, and mobile/structural ions across `rst-core`,
+//! `rst-tleap`, `rst-ipsae`, selection keywords, and `rst-mmpbsa`.
+
+/// Standard amino acid residue names (3-letter codes), AMBER protonation/disulfide/modified
+/// variants, and N-/C-terminal variants.
+pub const PROTEIN_RESIDUES: &[&str] = &[
+    // Standard 20 + AMBER protonation/disulfide/hydroxyproline variants
+    "ALA", "ARG", "ASN", "ASP", "ASH", "CYS", "CYX", "CYM", "GLN", "GLU", "GLH", "GLY", "HIS",
+    "HID", "HIE", "HIP", "HYP", "ILE", "LEU", "LYS", "LYN", "MET", "PHE", "PRO", "SER", "THR",
+    "TRP", "TYR", "VAL", // N-terminal variants
+    "NALA", "NARG", "NASN", "NASP", "NASH", "NCYS", "NCYX", "NCYM", "NGLN", "NGLU", "NGLH", "NGLY",
+    "NHIS", "NHID", "NHIE", "NHIP", "NHYP", "NILE", "NLEU", "NLYS", "NLYN", "NMET", "NPHE", "NPRO",
+    "NSER", "NTHR", "NTRP", "NTYR", "NVAL", // C-terminal variants
+    "CALA", "CARG", "CASN", "CASP", "CASH", "CCYS", "CCYX", "CCYM", "CGLN", "CGLU", "CGLH", "CGLY",
+    "CHIS", "CHID", "CHIE", "CHIP", "CHYP", "CILE", "CLEU", "CLYS", "CLYN", "CMET", "CPHE", "CPRO",
+    "CSER", "CTHR", "CTRP", "CTYR", "CVAL",
+];
+
+/// Terminal capping group residue names.
+pub const TERMINAL_CAP_RESIDUES: &[&str] = &["ACE", "NME", "NHE"];
+
+/// DNA and RNA nucleic-acid residue names, including AMBER ribonucleotides (`RA`/`RC`/`RG`/`RU`)
+/// and 5'/3'/single-nucleotide terminal variants.
+///
+/// Note `"Ra"` (mixed-case radium ion) is excluded in [`is_nucleic_acid_residue`] so it stays
+/// disjoint from [`is_ion_residue`].
+pub const NUCLEIC_ACID_RESIDUES: &[&str] = &[
+    // DNA
+    "DA", "DC", "DG", "DT", "DA5", "DC5", "DG5", "DT5", "DA3", "DC3", "DG3", "DT3", "DAN", "DCN",
+    "DGN", "DTN", // RNA (PDB/mmCIF + OL3 terminal variants)
+    "A", "C", "G", "U", "A5", "C5", "G5", "U5", "A3", "C3", "G3", "U3",
+    // RNA (AMBER + terminal variants)
+    "RA", "RC", "RG", "RU", "RA5", "RC5", "RG5", "RU5", "RA3", "RC3", "RG3", "RU3", "RAN", "RCN",
+    "RGN", "RUN",
+];
 
 /// AMBER and PDB residue names for explicit water models.
 pub const WATER_RESIDUES: &[&str] = &[
@@ -33,6 +67,25 @@ fn matches_any_ignore_case(name: &str, candidates: &[&str]) -> bool {
     candidates
         .iter()
         .any(|&candidate| candidate.eq_ignore_ascii_case(trimmed))
+}
+
+/// Whether `name` is a standard or AMBER-variant protein amino acid residue (excluding caps).
+pub fn is_protein_residue(name: &str) -> bool {
+    matches_any_ignore_case(name, PROTEIN_RESIDUES)
+}
+
+/// Whether `name` is a terminal capping group (`ACE`, `NME`, `NHE`).
+pub fn is_terminal_cap_residue(name: &str) -> bool {
+    matches_any_ignore_case(name, TERMINAL_CAP_RESIDUES)
+}
+
+/// Whether `name` is a DNA or RNA nucleic-acid residue (including AMBER and 5'/3' terminal variants).
+pub fn is_nucleic_acid_residue(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed == "Ra" {
+        return false;
+    }
+    matches_any_ignore_case(trimmed, NUCLEIC_ACID_RESIDUES)
 }
 
 /// Whether `name` is an explicit water residue.
