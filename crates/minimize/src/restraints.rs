@@ -23,8 +23,18 @@
 
 use std::borrow::Cow;
 
-use rst_core::selection::SubsetSelection;
+use rst_core::selection::{SubsetSelection, SubsetSelectionError};
 use rst_core::topology::Topology;
+
+#[derive(Debug, Clone, thiserror::Error)]
+pub(crate) enum RestraintError {
+    #[error(transparent)]
+    Selection(#[from] SubsetSelectionError),
+    #[error("Invalid restraint atom index '{0}'")]
+    InvalidAtomIndex(String),
+    #[error("Restraint selection matched 0 atoms")]
+    EmptySelection,
+}
 
 /// Positional restraints on selected atoms.
 ///
@@ -75,12 +85,12 @@ impl PositionalRestraints {
     }
 
     /// Resolve a [`SubsetSelection`] against `topology` and `positions` into harmonic restraints.
-    pub fn from_selection(
+    pub(crate) fn from_selection(
         topology: &Topology,
         positions: &[[f64; 3]],
         selection: &SubsetSelection,
         force_constant: f64,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RestraintError> {
         let effective: Cow<'_, SubsetSelection> = match selection {
             SubsetSelection::Expr(expr) => match parse_legacy_atom_indices(expr)? {
                 Some(indices) => Cow::Owned(SubsetSelection::Atoms(indices)),
@@ -88,11 +98,9 @@ impl PositionalRestraints {
             },
             _ => Cow::Borrowed(selection),
         };
-        let atom_indices = effective
-            .resolve_canonical(topology, Some(positions))
-            .map_err(|e| e.to_string())?;
+        let atom_indices = effective.resolve_canonical(topology, Some(positions))?;
         if atom_indices.is_empty() {
-            return Err("Restraint selection matched 0 atoms".to_string());
+            return Err(RestraintError::EmptySelection);
         }
         let reference_positions: Vec<[f64; 3]> =
             atom_indices.iter().map(|&i| positions[i]).collect();
@@ -167,7 +175,7 @@ impl PositionalRestraints {
     }
 }
 
-fn parse_legacy_atom_indices(expr: &str) -> Result<Option<Vec<usize>>, String> {
+fn parse_legacy_atom_indices(expr: &str) -> Result<Option<Vec<usize>>, RestraintError> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -181,7 +189,7 @@ fn parse_legacy_atom_indices(expr: &str) -> Result<Option<Vec<usize>>, String> {
         for p in parts {
             let idx = p
                 .parse::<usize>()
-                .map_err(|_| format!("Invalid restraint atom index '{p}'"))?;
+                .map_err(|_| RestraintError::InvalidAtomIndex(p.to_string()))?;
             indices.push(idx);
         }
         Ok(Some(indices))

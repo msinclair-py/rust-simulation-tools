@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from rust_simulation_tools import (
+    FingerprintSession,
     MinimizeConfig,
     minimize,
     minimize_topology,
@@ -54,9 +55,27 @@ def test_vmd_type_matches_amber_atom_types_and_rejects_mismatched_coordinates():
     assert set(wat_ow.unique_residue_names) == {"WAT"}
     assert "WAT" not in set(pep_o.unique_residue_names)
 
-    # Digit-leading ff19SB AMBER atom type "2C"
+    # Digit-leading ff19SB AMBER atom type "2C" and quoted/escaped literal patterns
     two_c = topo.select("type 2C")
     assert two_c.n_atoms > 0
+    assert list(topo.select("type '2C'").indices) == list(two_c.indices)
+    assert list(topo.select(r"type 2C").indices) == list(two_c.indices)
+    assert topo.select(r"type O\*").n_atoms == 0
+
+    # build_selection and FingerprintSession stay synchronized on duplicate residue indices
+    grouped = topo.build_selection([0, 1, 0])
+    assert list(grouped["residue_indices"]) == [0, 1]
+    assert len(grouped["residue_offsets"]) == 3
+    assert len(grouped["residue_labels"]) == 2
+
+    solute_prmtop = str(REPO_ROOT / "crates" / "mmpbsa" / "tests" / "fixtures" / "solute" / "solute.prmtop")
+    session = FingerprintSession(solute_prmtop)
+    session.set_target_residues([0, 1, 0])
+    session.set_binder_residues([2, 3, 2])
+    assert session.n_fingerprint_residues == 2
+    assert session.target_residue_indices == [0, 1]
+    assert session.binder_residue_indices == [2, 3]
+    assert len(session.residue_labels) == 2
 
     # Mismatched coordinate counts or shapes raise ValueError rather than panicking
     with pytest.raises(ValueError):
@@ -81,9 +100,18 @@ def test_minimize_config_restraints_forms_alias_and_mutual_exclusion(tmp_path: P
     inpcrd = str(solute_dir / "solute.inpcrd")
     topo = read_prmtop(prmtop)
 
-    # Passing both restraints and restraint_mask raises ValueError
+    # Passing both restraints and restraint_mask raises ValueError; restraint_mask stays string-only
     with pytest.raises(ValueError, match="restraints.*restraint_mask"):
         MinimizeConfig(restraints="backbone", restraint_mask="backbone", restraint_weight=10.0)
+    with pytest.raises(TypeError):
+        MinimizeConfig(restraint_mask=[0, 1, 2], restraint_weight=10.0)
+
+    cfg_str = MinimizeConfig(restraints="backbone", restraint_weight=10.0)
+    assert cfg_str.restraints == "backbone"
+    assert cfg_str.restraint_mask == "backbone"
+    cfg_idx = MinimizeConfig(restraints=[0, 1, 2], restraint_weight=10.0)
+    assert cfg_idx.restraints == [0, 1, 2]
+    assert cfg_idx.restraint_mask is None
 
     # Backward-compatible restraint_mask alias matches restraints="backbone"
     r_new = minimize_topology(

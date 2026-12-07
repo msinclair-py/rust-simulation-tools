@@ -450,6 +450,21 @@ impl Topology {
         Ok(())
     }
 
+    pub(crate) fn first_atom_out_of_range(&self, atom_indices: &[usize]) -> Option<usize> {
+        let n_atoms = self.n_atoms();
+        atom_indices.iter().copied().find(|&a| a >= n_atoms)
+    }
+
+    pub(crate) fn check_atoms(&self, atom_indices: &[usize]) -> Result<(), String> {
+        if let Some(bad) = self.first_atom_out_of_range(atom_indices) {
+            return Err(format!(
+                "Atom index {bad} out of range (0-{})",
+                self.n_atoms().saturating_sub(1)
+            ));
+        }
+        Ok(())
+    }
+
     /// `(atom indices, residue offsets)` covering every residue, with a
     /// final end offset.
     pub fn build_resmap(&self) -> (Vec<i64>, Vec<i64>) {
@@ -489,13 +504,7 @@ impl Topology {
         &self,
         atom_indices: Vec<usize>,
     ) -> Result<AtomSelection, String> {
-        let n_atoms = self.n_atoms();
-        if let Some(&bad) = atom_indices.iter().find(|&&a| a >= n_atoms) {
-            return Err(format!(
-                "Atom index {bad} out of range (0-{})",
-                n_atoms.saturating_sub(1)
-            ));
-        }
+        self.check_atoms(&atom_indices)?;
         let sorted: std::collections::BTreeSet<usize> = atom_indices.into_iter().collect();
         let canonical_atoms: Vec<usize> = sorted.into_iter().collect();
 

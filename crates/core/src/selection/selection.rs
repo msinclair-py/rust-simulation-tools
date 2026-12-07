@@ -1,6 +1,6 @@
 //! Object-oriented Selection API providing MDAnalysis-style access to atom properties.
 
-use crate::selection::error::SelectionError;
+use crate::selection::error::{check_coordinate_count, SelectionError};
 use crate::topology::Topology;
 use std::collections::HashSet;
 
@@ -56,13 +56,10 @@ impl Selection {
     /// # Returns
     /// A Selection containing copies of the relevant atom properties
     pub fn from_indices(topology: &Topology, indices: Vec<usize>) -> Result<Self, SelectionError> {
+        topology
+            .check_atoms(&indices)
+            .map_err(SelectionError::new)?;
         let topology_n_atoms = topology.n_atoms();
-        if let Some(&bad) = indices.iter().find(|&&idx| idx >= topology_n_atoms) {
-            return Err(SelectionError::new(format!(
-                "Atom index {bad} out of range (0-{})",
-                topology_n_atoms.saturating_sub(1)
-            )));
-        }
         let n_atoms = indices.len();
 
         // Pre-compute residue indices for the entire topology
@@ -153,19 +150,7 @@ impl Selection {
     /// * `coordinates` - Full coordinate array for all atoms in the topology.
     ///   Positions will be extracted for the selected atom indices.
     pub fn set_positions(&mut self, coordinates: &[[f64; 3]]) -> Result<(), SelectionError> {
-        if coordinates.len() != self.topology_n_atoms {
-            return Err(SelectionError::new(format!(
-                "Coordinate count ({}) doesn't match atom count ({})",
-                coordinates.len(),
-                self.topology_n_atoms
-            )));
-        }
-        if let Some(&bad) = self.indices.iter().find(|&&idx| idx >= coordinates.len()) {
-            return Err(SelectionError::new(format!(
-                "Atom index {bad} out of range for coordinates of length {}",
-                coordinates.len()
-            )));
-        }
+        check_coordinate_count(coordinates, self.topology_n_atoms)?;
         let positions: Vec<[f64; 3]> = self.indices.iter().map(|&idx| coordinates[idx]).collect();
         self.positions = Some(positions);
         Ok(())

@@ -2454,7 +2454,9 @@ impl PyMinimizeConfig {
             None => Ok(py.None().into_bound(py)),
             Some(SubsetSelection::Expr(s)) => Ok(s.as_str().into_pyobject(py)?.into_any()),
             Some(SubsetSelection::Atoms(v)) => Ok(PyList::new(py, v)?.into_any()),
-            Some(SubsetSelection::Residues(_)) => Ok(py.None().into_bound(py)),
+            Some(SubsetSelection::Residues(_)) => {
+                unreachable!("PyMinimizeConfig only constructs Expr, Atoms, or Selection")
+            }
             Some(SubsetSelection::Selection(sel)) => Ok(Bound::new(
                 py,
                 PySelection {

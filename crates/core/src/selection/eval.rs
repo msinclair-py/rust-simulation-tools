@@ -1,7 +1,7 @@
 //! Evaluator for selection expressions against an Topology.
 
 use crate::selection::ast::*;
-use crate::selection::error::SelectionError;
+use crate::selection::error::{check_coordinate_count, SelectionError};
 use crate::selection::keywords;
 use crate::topology::Topology;
 
@@ -35,14 +35,7 @@ impl<'a> SelectionContext<'a> {
     /// Evaluate an AST expression, returning sorted atom indices.
     pub fn eval(&self, expr: &Expr) -> Result<Vec<usize>, SelectionError> {
         if let Some(coords) = self.coordinates {
-            let n = self.topology.n_atoms();
-            if coords.len() != n {
-                return Err(SelectionError::new(format!(
-                    "Coordinate count ({}) doesn't match atom count ({})",
-                    coords.len(),
-                    n
-                )));
-            }
+            check_coordinate_count(coords, self.topology.n_atoms())?;
         }
         let mask = self.eval_mask(expr)?;
         Ok(mask_to_indices(&mask))
@@ -111,13 +104,7 @@ impl<'a> SelectionContext<'a> {
                 let coords = self.coordinates.ok_or_else(|| {
                     SelectionError::new("'within' selection requires coordinates")
                 })?;
-                if coords.len() != n {
-                    return Err(SelectionError::new(format!(
-                        "Coordinate count ({}) doesn't match atom count ({})",
-                        coords.len(),
-                        n
-                    )));
-                }
+                check_coordinate_count(coords, n)?;
                 let inner_mask = self.eval_mask(inner)?;
                 let inner_indices: Vec<usize> = mask_to_indices(&inner_mask);
                 let cutoff_sq = distance * distance;

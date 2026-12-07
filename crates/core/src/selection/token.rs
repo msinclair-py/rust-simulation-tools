@@ -162,7 +162,7 @@ impl<'a> Lexer<'a> {
                 }
                 b'\'' | b'"' => self.lex_quoted(ch)?,
                 b'0'..=b'9' => self.lex_number()?,
-                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'*' | b'?' => self.lex_word()?,
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'*' | b'?' | b'\\' => self.lex_word()?,
                 _ => return Err(self.err(format!("Unexpected character '{}'", ch as char), start)),
             };
             tokens.push(SpannedToken {
@@ -176,9 +176,20 @@ impl<'a> Lexer<'a> {
     fn lex_quoted(&mut self, quote: u8) -> Result<Token, SelectionError> {
         let start = self.pos;
         self.pos += 1; // consume opening quote
-        let content_start = self.pos;
+        let mut out = String::new();
         while self.pos < self.bytes.len() && self.bytes[self.pos] != quote {
-            self.pos += 1;
+            if self.bytes[self.pos] == b'\\' {
+                self.pos += 1;
+                if self.pos >= self.bytes.len() {
+                    return Err(self.err(
+                        format!("Unterminated quoted string ({})", quote as char),
+                        start,
+                    ));
+                }
+            }
+            let ch = self.input[self.pos..].chars().next().unwrap();
+            out.push(ch);
+            self.pos += ch.len_utf8();
         }
         if self.pos >= self.bytes.len() {
             return Err(self.err(
@@ -186,9 +197,8 @@ impl<'a> Lexer<'a> {
                 start,
             ));
         }
-        let s = self.input[content_start..self.pos].to_string();
         self.pos += 1; // consume closing quote
-        Ok(Token::QuotedIdent(s))
+        Ok(Token::QuotedIdent(out))
     }
 
     fn lex_number(&mut self) -> Result<Token, SelectionError> {
@@ -219,7 +229,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn is_word_start_after_digits(b: u8) -> bool {
-        b.is_ascii_alphabetic() || b == b'_' || b == b'*' || b == b'?' || b == b'\''
+        b.is_ascii_alphabetic() || b == b'_' || b == b'*' || b == b'?' || b == b'\'' || b == b'\\'
     }
 
     fn is_word_cont(b: u8) -> bool {
@@ -238,8 +248,18 @@ impl<'a> Lexer<'a> {
     }
 
     fn finish_word(&mut self, start: usize) -> Result<Token, SelectionError> {
-        while self.pos < self.bytes.len() && Self::is_word_cont(self.bytes[self.pos]) {
-            self.pos += 1;
+        while self.pos < self.bytes.len() {
+            if self.bytes[self.pos] == b'\\' {
+                self.pos += 1;
+                if self.pos >= self.bytes.len() {
+                    return Err(self.err("Trailing backslash escape", start));
+                }
+                self.pos += 1;
+            } else if Self::is_word_cont(self.bytes[self.pos]) {
+                self.pos += 1;
+            } else {
+                break;
+            }
         }
         let word = &self.input[start..self.pos];
         let token = match word.to_lowercase().as_str() {

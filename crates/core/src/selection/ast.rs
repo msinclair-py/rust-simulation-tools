@@ -41,7 +41,51 @@ pub enum StringPattern {
     Glob(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobAtom {
+    Star,
+    Question,
+    Literal(char),
+}
+
+fn parse_unquoted_atoms(raw: &str) -> Vec<GlobAtom> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    out.push(GlobAtom::Literal(escaped));
+                }
+            }
+            '*' => out.push(GlobAtom::Star),
+            '?' => out.push(GlobAtom::Question),
+            c => out.push(GlobAtom::Literal(c)),
+        }
+    }
+    out
+}
+
 impl StringPattern {
+    pub fn from_unquoted(raw: &str) -> Self {
+        let atoms = parse_unquoted_atoms(raw);
+        if atoms
+            .iter()
+            .any(|a| matches!(a, GlobAtom::Star | GlobAtom::Question))
+        {
+            StringPattern::Glob(raw.to_string())
+        } else {
+            let exact: String = atoms
+                .into_iter()
+                .filter_map(|a| match a {
+                    GlobAtom::Literal(c) => Some(c),
+                    GlobAtom::Star | GlobAtom::Question => None,
+                })
+                .collect();
+            StringPattern::Exact(exact)
+        }
+    }
+
     pub fn matches(&self, s: &str) -> bool {
         match self {
             StringPattern::Exact(pat) => s == pat,
@@ -50,18 +94,20 @@ impl StringPattern {
     }
 }
 
-/// Simple glob matcher supporting * and ?.
+/// Simple glob matcher supporting `*`, `?`, and `\`-escaped literals.
 fn glob_match(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
+    let pat = parse_unquoted_atoms(pattern);
     let txt: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0, 0);
     let (mut star_pi, mut star_ti) = (usize::MAX, 0);
 
     while ti < txt.len() {
-        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
+        if pi < pat.len()
+            && (pat[pi] == GlobAtom::Question || pat[pi] == GlobAtom::Literal(txt[ti]))
+        {
             pi += 1;
             ti += 1;
-        } else if pi < pat.len() && pat[pi] == '*' {
+        } else if pi < pat.len() && pat[pi] == GlobAtom::Star {
             star_pi = pi;
             star_ti = ti;
             pi += 1;
@@ -73,7 +119,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < pat.len() && pat[pi] == '*' {
+    while pi < pat.len() && pat[pi] == GlobAtom::Star {
         pi += 1;
     }
     pi == pat.len()

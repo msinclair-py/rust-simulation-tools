@@ -127,12 +127,15 @@ pub fn minimize(
     // --- Set up restraints if requested ---
     let restraints = if let Some(ref sel) = config.restraints {
         if config.restraint_weight > 0.0 {
-            Some(PositionalRestraints::from_selection(
-                topology,
-                positions,
-                sel,
-                config.restraint_weight,
-            )?)
+            Some(
+                PositionalRestraints::from_selection(
+                    topology,
+                    positions,
+                    sel,
+                    config.restraint_weight,
+                )
+                .map_err(|e| e.to_string())?,
+            )
         } else {
             None
         }

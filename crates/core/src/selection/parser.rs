@@ -206,11 +206,7 @@ impl Parser {
             Token::Ident(s) => {
                 let s = s.clone();
                 self.advance();
-                if s.contains('*') || s.contains('?') {
-                    Ok(StringPattern::Glob(s))
-                } else {
-                    Ok(StringPattern::Exact(s))
-                }
+                Ok(StringPattern::from_unquoted(&s))
             }
             _ => {
                 let span = self.current_span();

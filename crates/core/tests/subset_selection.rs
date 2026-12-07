@@ -56,6 +56,7 @@ fn vmd_type_expression_matches_topology_amber_types_not_atom_names() {
     assert_eq!(select(&top, "type Cl-").unwrap(), vec![7]);
     assert_eq!(select(&top, "type 'C*'").unwrap(), vec![8]);
     assert_eq!(select(&top, "type \"C*\"").unwrap(), vec![8]);
+    assert_eq!(select(&top, r"type C\*").unwrap(), vec![8]);
     assert_eq!(select(&top, "type C*").unwrap(), vec![1, 7, 8]);
 }
 

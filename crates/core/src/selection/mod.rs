@@ -112,7 +112,7 @@ impl SubsetSelection {
         let n_atoms = topology.n_atoms();
         let raw: Vec<usize> = match self {
             Self::Atoms(atoms) => {
-                if let Some(&bad) = atoms.iter().find(|&&a| a >= n_atoms) {
+                if let Some(bad) = topology.first_atom_out_of_range(atoms) {
                     return Err(SubsetSelectionError::AtomOutOfRange {
                         index: bad,
                         n_atoms,
@@ -124,7 +124,7 @@ impl SubsetSelection {
                 .get_atom_indices_for_residues(residues)
                 .map_err(SubsetSelectionError::Residue)?,
             Self::Selection(sel) => {
-                if let Some(&bad) = sel.indices.iter().find(|&&a| a >= n_atoms) {
+                if let Some(bad) = topology.first_atom_out_of_range(&sel.indices) {
                     return Err(SubsetSelectionError::AtomOutOfRange {
                         index: bad,
                         n_atoms,
