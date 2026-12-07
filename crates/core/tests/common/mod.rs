@@ -67,3 +67,30 @@ pub fn write_dcd(path: &Path, frames: &[Vec<[f64; 3]>], boxes: Option<&[[f64; 3]
 pub fn indexed_frames(n_frames: usize) -> Vec<Vec<[f64; 3]>> {
     (0..n_frames).map(|i| vec![[i as f64, 0.0, 0.0]]).collect()
 }
+
+/// Write an AMBER ASCII mdcrd file in `%8.3f` (10 values per line) format.
+///
+/// `boxes`, when given, appends `[a, b, c]` (Å) after each frame's coordinates.
+pub fn write_mdcrd(path: &Path, frames: &[Vec<[f64; 3]>], boxes: Option<&[[f64; 3]]>) {
+    let mut out = String::from("test mdcrd\n");
+    for (frame_idx, frame) in frames.iter().enumerate() {
+        let mut count = 0usize;
+        for atom in frame {
+            for &coord in atom {
+                out.push_str(&format!("{:8.3}", coord));
+                count += 1;
+                if count % 10 == 0 {
+                    out.push('\n');
+                }
+            }
+        }
+        if count % 10 != 0 {
+            out.push('\n');
+        }
+        if let Some(boxes) = boxes {
+            let [a, b, c] = boxes[frame_idx];
+            out.push_str(&format!("{:8.3}{:8.3}{:8.3}\n", a, b, c));
+        }
+    }
+    std::fs::write(path, out).expect("write mdcrd");
+}

@@ -23,7 +23,8 @@ use rst_core::fingerprint::{
 use rst_core::kabsch::kabsch_align;
 use rst_core::selection::{Selection, SubsetSelection};
 use rst_core::topology::Topology;
-use rst_core::trajectory::dcd::{read_dcd_header, DcdReader};
+use rst_core::trajectory::dcd::{read_dcd_header, DcdReader, ReadAllError};
+use rst_core::trajectory::{MdcrdReader, TrajectoryFormat};
 
 use rst_ipsae::{ChainType, ScoringParams};
 
@@ -34,13 +35,10 @@ use rst_minimize::force::EnergyComponents;
 use rst_minimize::minimizer;
 use rst_minimize::{minimize_file, MinimizeFileError};
 
-use rst_mmpbsa::binding::{
-    self, BindingSpec, SolvationMethod, TrajectoryFormat, TrajectoryOptions,
-};
+use rst_mmpbsa::binding::{self, BindingSpec, SolvationMethod, TrajectoryOptions};
 use rst_mmpbsa::decomposition;
 use rst_mmpbsa::entropy;
 use rst_mmpbsa::gb_energy::{self, GbModel, GbParams};
-use rst_mmpbsa::mdcrd::MdcrdReader;
 use rst_mmpbsa::mm_energy::compute_mm_energy_subset;
 use rst_mmpbsa::pb_energy::{self, PbParams};
 use rst_mmpbsa::sa_energy::{self, SaParams};
@@ -702,34 +700,15 @@ impl PyDcdReader {
         &mut self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyArray3<f64>>, Option<Bound<'py, PyArray2<f64>>>)> {
-        let (all_positions, all_boxes) =
-            self.reader.read_all_frames().map_err(PyIOError::new_err)?;
-
-        if all_positions.is_empty() {
-            return Err(PyValueError::new_err("No frames to read"));
-        }
-
-        let n_frames = all_positions.len();
-        let traj_array = trajectory_to_array3(&all_positions);
-        let mut has_box = false;
-        let mut box_array = Array2::<f64>::zeros((n_frames, 6));
-
-        for (frame_idx, maybe_box) in all_boxes.iter().enumerate() {
-            if let Some(box_dims) = maybe_box {
-                has_box = true;
-                for (i, &val) in box_dims.iter().enumerate() {
-                    box_array[[frame_idx, i]] = val;
-                }
-            }
-        }
-
-        let box_result = if has_box {
-            Some(box_array.to_pyarray(py))
-        } else {
-            None
-        };
-
-        Ok((traj_array.to_pyarray(py), box_result))
+        let traj = self.reader.read_all().map_err(|e| match e {
+            ReadAllError::Empty => PyValueError::new_err(e.to_string()),
+            ReadAllError::Io(m) => PyIOError::new_err(m),
+        })?;
+        let positions = trajectory_to_array3(&traj.positions).to_pyarray(py);
+        let unit_cells = traj
+            .unit_cells
+            .map(|cells| Array2::from(cells).to_pyarray(py));
+        Ok((positions, unit_cells))
     }
 }
 
@@ -1531,6 +1510,24 @@ impl PyMdcrdReader {
         }
     }
 
+    /// Read the next frame as `(positions, box_lengths)` in Å, or `None` at EOF.
+    ///
+    /// `positions` has shape `(n_atoms, 3)` and `box_lengths` is `[a, b, c]` when `has_box=True`
+    /// or `None` otherwise.
+    fn read_frame_with_box<'py>(
+        &mut self,
+        py: Python<'py>,
+    ) -> PyResult<Option<(Bound<'py, PyArray2<f64>>, Option<Vec<f64>>)>> {
+        match self.reader.read_frame() {
+            Ok(Some((coords, box_dims))) => {
+                let box_list = box_dims.map(|b| b.to_vec());
+                Ok(Some((coords_to_array2(&coords).to_pyarray(py), box_list)))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(PyIOError::new_err(e)),
+        }
+    }
+
     #[getter]
     fn current_frame(&self) -> usize {
         self.reader.current_frame()
@@ -1697,8 +1694,13 @@ fn compute_binding_energy_py(
         solvation_method: build_solvation_method(gb_params, pb_params),
         sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
     };
+    let format = trajectory_format
+        .map(|name| TrajectoryFormat::from_name(name, has_box))
+        .transpose()
+        .map_err(PyValueError::new_err)?;
     let traj_opts = TrajectoryOptions {
-        format: TrajectoryFormat::from_name(trajectory_format, has_box),
+        format,
+        has_box,
         stride,
         start_frame,
         end_frame,

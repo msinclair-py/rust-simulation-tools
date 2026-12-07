@@ -1,11 +1,12 @@
-//! AMBER ASCII trajectory (mdcrd/crd) reader.
+//! AMBER ASCII trajectory (`.mdcrd` / `.crd`) reader.
 //!
-//! Reads Cpptraj-generated `.mdcrd` files frame by frame.
-//! Format: title line, then coordinate values in %8.3f format (10 per line),
-//! with n_atoms*3 values per frame. Coordinates are in Angstroms.
+//! Reads AMBER/cpptraj-generated `.mdcrd` files frame by frame.
+//! Format: title line, then coordinate values in `%8.3f` format (10 per line),
+//! with `n_atoms * 3` values per frame, optionally followed by 3 box lengths.
+//! Coordinates and box lengths are returned in Å (ADR-0002).
 
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
 /// Streaming reader for AMBER ASCII trajectory files.
@@ -14,6 +15,7 @@ pub struct MdcrdReader {
     n_atoms: usize,
     has_box: bool,
     current_frame: usize,
+    first_frame_offset: u64,
 }
 
 impl MdcrdReader {
@@ -32,19 +34,42 @@ impl MdcrdReader {
         reader
             .read_line(&mut title)
             .map_err(|e| format!("Failed to read mdcrd title: {}", e))?;
+        let first_frame_offset = reader
+            .stream_position()
+            .map_err(|e| format!("Failed to record mdcrd start offset: {}", e))?;
 
         Ok(Self {
             reader,
             n_atoms,
             has_box,
             current_frame: 0,
+            first_frame_offset,
         })
     }
 
-    /// Read the next frame. Returns None at EOF.
+    /// Rewind to frame 0 (immediately after the title line).
+    pub(crate) fn rewind(&mut self) -> Result<(), String> {
+        self.reader
+            .seek(SeekFrom::Start(self.first_frame_offset))
+            .map_err(|e| format!("Failed to rewind mdcrd: {}", e))?;
+        self.current_frame = 0;
+        Ok(())
+    }
+
+    /// Number of atoms per frame.
+    pub fn n_atoms(&self) -> usize {
+        self.n_atoms
+    }
+
+    /// Whether frames include periodic box dimensions.
+    pub fn has_box(&self) -> bool {
+        self.has_box
+    }
+
+    /// Read the next frame. Returns `None` at EOF.
     ///
-    /// Returns `(coordinates, box_dimensions)` where coordinates are in
-    /// Angstroms and box_dimensions (if present) are `[X, Y, Z]` in Angstroms.
+    /// Returns `(coordinates, box_dimensions)` where coordinates are in Å
+    /// and `box_dimensions` (if present) are `[X, Y, Z]` in Å.
     pub fn read_frame(&mut self) -> Result<Option<(Vec<[f64; 3]>, Option<[f64; 3]>)>, String> {
         let n_values = self.n_atoms * 3 + if self.has_box { 3 } else { 0 };
         let mut values = Vec::with_capacity(n_values);
@@ -57,7 +82,6 @@ impl MdcrdReader {
                 .read_line(&mut line)
                 .map_err(|e| format!("Failed to read mdcrd line: {}", e))?;
             if bytes == 0 {
-                // EOF
                 if values.is_empty() {
                     return Ok(None);
                 } else {
@@ -89,13 +113,11 @@ impl MdcrdReader {
             }
         }
 
-        // Convert flat values to [f64; 3] coordinates
         let mut coords = Vec::with_capacity(self.n_atoms);
         for i in 0..self.n_atoms {
             coords.push([values[i * 3], values[i * 3 + 1], values[i * 3 + 2]]);
         }
 
-        // Extract box dimensions if present
         let box_dims = if self.has_box {
             let base = self.n_atoms * 3;
             Some([values[base], values[base + 1], values[base + 2]])
@@ -107,41 +129,8 @@ impl MdcrdReader {
         Ok(Some((coords, box_dims)))
     }
 
+    /// Current 0-based frame index (number of frames read so far).
     pub fn current_frame(&self) -> usize {
         self.current_frame
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_read_mdcrd() {
-        let path = "/Users/msinclair/testing_grounds/mmpbsa/tutorial_files/_MMPBSA_complex.mdcrd.0";
-        if !std::path::Path::new(path).exists() {
-            return;
-        }
-
-        // Get n_atoms from the complex prmtop
-        let top = rst_core::amber::prmtop::parse_prmtop(
-            "/Users/msinclair/testing_grounds/mmpbsa/tutorial_files/ras-raf.prmtop",
-        )
-        .expect("Failed to parse prmtop");
-
-        let mut reader =
-            MdcrdReader::open(path, top.n_atoms(), false).expect("Failed to open mdcrd");
-
-        // Read first frame
-        let frame = reader.read_frame().expect("Failed to read frame");
-        assert!(frame.is_some(), "Should have at least one frame");
-        let (coords, box_dims) = frame.unwrap();
-        assert_eq!(coords.len(), top.n_atoms());
-        assert!(box_dims.is_none(), "Test file has no box");
-
-        // First atom coords should match the file header
-        assert!((coords[0][0] - 41.300).abs() < 0.001);
-        assert!((coords[0][1] - 10.180).abs() < 0.001);
-        assert!((coords[0][2] - 47.356).abs() < 0.001);
     }
 }
