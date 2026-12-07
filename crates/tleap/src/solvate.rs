@@ -18,6 +18,8 @@
 
 use std::collections::HashMap;
 
+use rst_core::element;
+use rst_core::forcefield::atom_types::element_from_type;
 use rst_core::forcefield::residue_lib::ResidueTemplate;
 
 use crate::system::{Atom, System};
@@ -53,10 +55,11 @@ const MIN_PERIODIC_OO: f64 = 2.5;
 /// the box come from a pre-equilibrated template and never clash.
 /// `box_dims` is centred at the origin.
 fn drop_periodic_clashes(
-    waters: Vec<[[f64; 3]; 4]>,
+    waters: Vec<Vec<[f64; 3]>>,
+    oxygen_idx: usize,
     box_dims: [f64; 3],
     min_oo: f64,
-) -> Vec<[[f64; 3]; 4]> {
+) -> Vec<Vec<[f64; 3]>> {
     let n_cells = box_dims.map(|b| ((b / min_oo).floor() as i64).max(1));
     let cell_of = |o: &[f64; 3]| -> [i64; 3] {
         let mut c = [0i64; 3];
@@ -67,9 +70,9 @@ fn drop_periodic_clashes(
         c
     };
     let mut cells: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
-    let mut kept: Vec<[[f64; 3]; 4]> = Vec::with_capacity(waters.len());
+    let mut kept: Vec<Vec<[f64; 3]>> = Vec::with_capacity(waters.len());
     for water in waters {
-        let o = water[0];
+        let o = water[oxygen_idx];
         let c = cell_of(&o);
         let mut neighbours = std::collections::HashSet::new();
         for dx in -1..=1 {
@@ -85,7 +88,7 @@ fn drop_periodic_clashes(
             .filter_map(|k| cells.get(k))
             .flatten()
             .any(|&j| {
-                let other = kept[j][0];
+                let other = kept[j][oxygen_idx];
                 let mut wrapped = false;
                 let mut r2 = 0.0;
                 for d in 0..3 {
@@ -104,32 +107,6 @@ fn drop_periodic_clashes(
     }
     kept
 }
-
-// ---------------------------------------------------------------------------
-// OPC water constants
-// ---------------------------------------------------------------------------
-
-/// OPC water atom names.
-const WATER_NAMES: [&str; 4] = ["O", "H1", "H2", "EPW"];
-
-/// OPC water AMBER atom types.
-const WATER_TYPES: [&str; 4] = ["OW", "HW", "HW", "EP"];
-
-/// OPC water element symbols.
-const WATER_ELEMENTS: [&str; 4] = ["O", "H", "H", ""];
-
-/// OPC water partial charges (elementary charge units).
-const WATER_CHARGES: [f64; 4] = [0.0, 0.679_142, 0.679_142, -1.358_284];
-
-/// OPC water atomic masses (amu).
-const WATER_MASSES: [f64; 4] = [16.0, 1.008, 1.008, 0.0];
-
-/// OPC water atomic numbers.
-const WATER_ATOMIC_NUMBERS: [i32; 4] = [8, 1, 1, 0];
-
-/// OPC water bonds, as in the OPC template: O-H1, O-H2, O-EPW and the
-/// H1-H2 bond that SHAKE/SETTLE use to keep the rigid water rigid.
-const WATER_BONDS: [(usize, usize); 4] = [(0, 1), (0, 2), (0, 3), (1, 2)];
 
 // ---------------------------------------------------------------------------
 // Cell list for spatial hashing
@@ -214,40 +191,141 @@ impl CellList {
 }
 
 // ---------------------------------------------------------------------------
-// Water molecule extraction from the OPCBOX template
+// Water molecule extraction from the solvent box template
 // ---------------------------------------------------------------------------
 
-/// Positions for one water molecule (O, H1, H2, EPW).
-struct WaterMol {
-    positions: [[f64; 3]; 4],
+/// Per-atom properties of a single water molecule derived from the loaded
+/// water box template.
+struct WaterAtomProto {
+    name: String,
+    atom_type: String,
+    element: String,
+    charge: f64,
+    mass: f64,
+    atomic_number: i32,
 }
 
-/// Extract individual water molecules from the OPCBOX residue template.
-///
-/// Each sub-residue in the template corresponds to a single water molecule.
-/// We read the 4 atom positions for each sub-residue and return them as a list
-/// of `WaterMol`.
-fn extract_water_molecules(template: &ResidueTemplate) -> Result<Vec<WaterMol>, String> {
-    let mut waters = Vec::with_capacity(template.residues.len());
+/// Template-derived prototype for one water molecule (3-point, 4-point, etc.).
+struct WaterPrototype {
+    residue_name: String,
+    atoms: Vec<WaterAtomProto>,
+    bonds: Vec<(usize, usize)>,
+    oxygen_idx: usize,
+}
 
-    for sub_res in &template.residues {
-        if sub_res.atom_count != 4 {
-            return Err(format!(
-                "Expected 4 atoms per water molecule in OPCBOX template, found {} \
-                 in sub-residue '{}'",
-                sub_res.atom_count, sub_res.name
-            ));
-        }
+/// Positions for one water molecule.
+struct WaterMol {
+    positions: Vec<[f64; 3]>,
+}
 
-        let start = sub_res.start_atom;
-        let mut positions = [[0.0_f64; 3]; 4];
-        for (i, pos) in positions.iter_mut().enumerate() {
-            *pos = template.positions[start + i];
-        }
-        waters.push(WaterMol { positions });
+/// Extract the water prototype (atom names, types, charges, masses, atomic
+/// numbers, bonds) and all water molecule positions from `template`.
+fn extract_water_template(
+    template: &ResidueTemplate,
+) -> Result<(WaterPrototype, Vec<WaterMol>), String> {
+    let first_res = template
+        .residues
+        .first()
+        .ok_or("Water template has no sub-residues")?;
+    let atoms_per_water = first_res.atom_count;
+    if atoms_per_water == 0 {
+        return Err("Water template sub-residue has 0 atoms".to_string());
+    }
+    let first_start = first_res.start_atom;
+    let first_end = first_start + atoms_per_water;
+    if first_end > template.atoms.len() || first_end > template.positions.len() {
+        return Err(format!(
+            "Water template '{}' sub-residue range {}..{} exceeds atom/position count",
+            template.name, first_start, first_end
+        ));
     }
 
-    Ok(waters)
+    let mut proto_atoms = Vec::with_capacity(atoms_per_water);
+    for ta in &template.atoms[first_start..first_end] {
+        let (atomic_number, elem_str) = if ta.element_number == 0 {
+            (0, "")
+        } else if ta.element_number > 0 {
+            let sym = element::from_atomic_number(ta.element_number as u8)
+                .map(|e| e.symbol)
+                .or_else(|| element_from_type(&ta.atom_type))
+                .unwrap_or("");
+            (ta.element_number, sym)
+        } else {
+            let sym = element_from_type(&ta.atom_type).unwrap_or("");
+            (element::atomic_number(sym) as i32, sym)
+        };
+        let mass = if atomic_number == 0 {
+            0.0
+        } else {
+            element::mass(elem_str)
+        };
+
+        proto_atoms.push(WaterAtomProto {
+            name: ta.name.clone(),
+            atom_type: ta.atom_type.clone(),
+            element: elem_str.to_string(),
+            charge: ta.charge,
+            mass,
+            atomic_number,
+        });
+    }
+
+    let oxygen_idx = proto_atoms
+        .iter()
+        .position(|a| a.atomic_number == 8 || a.element == "O" || a.name.starts_with('O'))
+        .unwrap_or(0);
+
+    let bonds: Vec<(usize, usize)> = template
+        .bonds
+        .iter()
+        .filter(|b| {
+            b.atom1 >= first_start
+                && b.atom1 < first_end
+                && b.atom2 >= first_start
+                && b.atom2 < first_end
+        })
+        .map(|b| (b.atom1 - first_start, b.atom2 - first_start))
+        .collect();
+
+    let residue_name = if first_res.name.trim().is_empty() {
+        "WAT".to_string()
+    } else {
+        first_res.name.clone()
+    };
+
+    let prototype = WaterPrototype {
+        residue_name,
+        atoms: proto_atoms,
+        bonds,
+        oxygen_idx,
+    };
+
+    let mut waters = Vec::with_capacity(template.residues.len());
+    for sub_res in &template.residues {
+        if sub_res.atom_count != atoms_per_water {
+            return Err(format!(
+                "Inconsistent water atom count in template '{}': expected {}, found {} \
+                 in sub-residue '{}'",
+                template.name, atoms_per_water, sub_res.atom_count, sub_res.name
+            ));
+        }
+        let start = sub_res.start_atom;
+        let end = start + atoms_per_water;
+        if end > template.positions.len() {
+            return Err(format!(
+                "Water template '{}' sub-residue range {}..{} exceeds position count {}",
+                template.name,
+                start,
+                end,
+                template.positions.len()
+            ));
+        }
+        waters.push(WaterMol {
+            positions: template.positions[start..end].to_vec(),
+        });
+    }
+
+    Ok((prototype, waters))
 }
 
 // ---------------------------------------------------------------------------
@@ -344,9 +422,11 @@ pub fn solvate_box(
     let half_total = [total_x / 2.0, total_y / 2.0, total_z / 2.0];
 
     // -----------------------------------------------------------------------
-    // Step 5: Extract template water molecules
+    // Step 5: Extract template water prototype and molecules
     // -----------------------------------------------------------------------
-    let template_waters = extract_water_molecules(water_template)?;
+    let (water_proto, template_waters) = extract_water_template(water_template)?;
+    let atoms_per_water = water_proto.atoms.len();
+    let oxygen_idx = water_proto.oxygen_idx;
 
     // -----------------------------------------------------------------------
     // Step 6: Build cell list for the solute
@@ -361,10 +441,17 @@ pub fn solvate_box(
         .iter()
         .map(|a| radius_of(&a.atom_type))
         .collect::<Result<Vec<f64>, String>>()?;
-    let mut water_radii = [0.0; 4];
-    for (r, t) in water_radii.iter_mut().zip(WATER_TYPES) {
-        *r = radius_of(t)?;
-    }
+    let water_radii: Vec<f64> = water_proto
+        .atoms
+        .iter()
+        .map(|a| {
+            if a.atomic_number == 0 {
+                Ok(vdw_radius(&a.atom_type).unwrap_or(0.0))
+            } else {
+                radius_of(&a.atom_type)
+            }
+        })
+        .collect::<Result<Vec<f64>, String>>()?;
     let max_cutoff = config.closeness
         * (solute_radii.iter().copied().fold(0.0, f64::max)
             + water_radii.iter().copied().fold(0.0, f64::max));
@@ -382,9 +469,8 @@ pub fn solvate_box(
     // Step 7: Tile water molecules, reject clashing / out-of-box ones
     // -----------------------------------------------------------------------
 
-    // Collect surviving water molecule positions. Each entry holds
-    // the 4 atom positions [O, H1, H2, EPW] after offset.
-    let mut surviving_waters: Vec<[[f64; 3]; 4]> = Vec::new();
+    // Collect surviving water molecule positions.
+    let mut surviving_waters: Vec<Vec<[f64; 3]>> = Vec::new();
 
     // Pre-estimate capacity: total waters = n_x * n_y * n_z * template_waters.len()
     // A large fraction will be removed, but reserving avoids many reallocations.
@@ -402,18 +488,13 @@ pub fn solvate_box(
                 ];
 
                 for water in &template_waters {
-                    // Compute offset positions for all 4 atoms.
-                    let mut positions = [[0.0_f64; 3]; 4];
-                    for (i, template_pos) in water.positions.iter().enumerate() {
-                        positions[i] = [
-                            template_pos[0] + offset[0],
-                            template_pos[1] + offset[1],
-                            template_pos[2] + offset[2],
-                        ];
-                    }
-
                     // --- Boundary check: oxygen center must be inside the target box ---
-                    let o_pos = &positions[0];
+                    let o_template = water.positions[oxygen_idx];
+                    let o_pos = [
+                        o_template[0] + offset[0],
+                        o_template[1] + offset[1],
+                        o_template[2] + offset[2],
+                    ];
                     if o_pos[0] < -half_box[0]
                         || o_pos[0] > half_box[0]
                         || o_pos[1] < -half_box[1]
@@ -423,6 +504,13 @@ pub fn solvate_box(
                     {
                         continue;
                     }
+
+                    // Compute offset positions for all atoms in this water.
+                    let positions: Vec<[f64; 3]> = water
+                        .positions
+                        .iter()
+                        .map(|p| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]])
+                        .collect();
 
                     // --- Collision check: any water atom within closeness of solute ---
                     if cell_list.any_overlap(
@@ -441,28 +529,32 @@ pub fn solvate_box(
         }
     }
 
-    let mut surviving_waters =
-        drop_periodic_clashes(surviving_waters, [box_x, box_y, box_z], MIN_PERIODIC_OO);
+    let mut surviving_waters = drop_periodic_clashes(
+        surviving_waters,
+        oxygen_idx,
+        [box_x, box_y, box_z],
+        MIN_PERIODIC_OO,
+    );
 
     // -----------------------------------------------------------------------
     // Step 8: Sort surviving waters for cache-friendly insertion
     // -----------------------------------------------------------------------
     // Sort by oxygen Z, then Y, then X (space-filling order).
     surviving_waters.sort_unstable_by(|a, b| {
-        let cmp_z = a[0][2]
-            .partial_cmp(&b[0][2])
+        let cmp_z = a[oxygen_idx][2]
+            .partial_cmp(&b[oxygen_idx][2])
             .unwrap_or(std::cmp::Ordering::Equal);
         if cmp_z != std::cmp::Ordering::Equal {
             return cmp_z;
         }
-        let cmp_y = a[0][1]
-            .partial_cmp(&b[0][1])
+        let cmp_y = a[oxygen_idx][1]
+            .partial_cmp(&b[oxygen_idx][1])
             .unwrap_or(std::cmp::Ordering::Equal);
         if cmp_y != std::cmp::Ordering::Equal {
             return cmp_y;
         }
-        a[0][0]
-            .partial_cmp(&b[0][0])
+        a[oxygen_idx][0]
+            .partial_cmp(&b[oxygen_idx][0])
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
@@ -472,31 +564,29 @@ pub fn solvate_box(
     let n_waters = surviving_waters.len();
 
     // Pre-allocate capacity in the system vectors.
-    system.atoms.reserve(n_waters * 4);
-    system.bonds.reserve(n_waters * 3);
+    system.atoms.reserve(n_waters * atoms_per_water);
+    system.bonds.reserve(n_waters * water_proto.bonds.len());
     system.residues.reserve(n_waters);
 
     for (wat_idx, positions) in surviving_waters.iter().enumerate() {
-        let mut atoms = Vec::with_capacity(4);
-        for i in 0..4 {
+        let mut atoms = Vec::with_capacity(atoms_per_water);
+        for (proto, &pos) in water_proto.atoms.iter().zip(positions.iter()) {
             atoms.push(Atom {
-                name: WATER_NAMES[i].to_owned(),
-                atom_type: WATER_TYPES[i].to_owned(),
-                element: WATER_ELEMENTS[i].to_owned(),
-                charge: WATER_CHARGES[i],
-                mass: WATER_MASSES[i],
-                atomic_number: WATER_ATOMIC_NUMBERS[i],
-                position: positions[i],
+                name: proto.name.clone(),
+                atom_type: proto.atom_type.clone(),
+                element: proto.element.clone(),
+                charge: proto.charge,
+                mass: proto.mass,
+                atomic_number: proto.atomic_number,
+                position: pos,
                 residue_idx: 0, // will be overwritten by add_residue
-                born_radius: 0.0,
-                screen: 0.0,
             });
         }
 
         // Sequential sequence numbers starting after existing residues.
         let seq_num = (system.n_residues() as i32) + 1;
-        let bonds: Vec<(usize, usize)> = WATER_BONDS.to_vec();
-        system.add_residue("WAT", 'W', seq_num, atoms, bonds);
+        let bonds: Vec<(usize, usize)> = water_proto.bonds.clone();
+        system.add_residue(&water_proto.residue_name, 'W', seq_num, atoms, bonds);
 
         // Log progress periodically for large solvation runs.
         if (wat_idx + 1) % 5000 == 0 {
@@ -514,7 +604,7 @@ pub fn solvate_box(
         "Solvation complete: added {} water molecules ({} atoms). \
          Box dimensions: [{:.3}, {:.3}, {:.3}] A",
         n_waters,
-        n_waters * 4,
+        n_waters * atoms_per_water,
         box_x,
         box_y,
         box_z,

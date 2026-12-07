@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::fs::read_to_string;
 use std::path::Path;
 
+use crate::pdb::UnitCell;
+
 // ============================================================================
 // Data Structures
 // ============================================================================
@@ -83,6 +85,8 @@ pub struct CifStructure {
     pub atoms: Vec<CifAtom>,
     /// Whether biological assembly operations were applied.
     pub assembly_applied: bool,
+    /// Crystallographic unit cell from `_cell.*`, if present and valid.
+    pub unit_cell: Option<UnitCell>,
 }
 
 // ============================================================================
@@ -943,6 +947,76 @@ fn renumber_atoms(atoms: &mut [CifAtom]) {
     }
 }
 
+/// Parse crystallographic unit cell dimensions and angles from `_cell.*`
+/// key-value tags or a `_cell` loop block.
+fn parse_unit_cell(lines: &[&str], blocks: &HashMap<String, LoopBlock>) -> Option<UnitCell> {
+    let mut a: Option<f64> = None;
+    let mut b: Option<f64> = None;
+    let mut c: Option<f64> = None;
+    let mut alpha: Option<f64> = None;
+    let mut beta: Option<f64> = None;
+    let mut gamma: Option<f64> = None;
+
+    let parse_positive_f64 = |s: &str| -> Option<f64> {
+        if s.is_empty() || s == "." || s == "?" {
+            return None;
+        }
+        // Strip optional crystallographic esd uncertainty suffix like "50.840(12)".
+        let core = s.split('(').next().unwrap_or(s);
+        let v = core.parse::<f64>().ok()?;
+        if v.is_finite() && v > 0.0 {
+            Some(v)
+        } else {
+            None
+        }
+    };
+
+    if let Some(cell_block) = blocks.get("_cell") {
+        if let Some(row) = cell_block.rows.first() {
+            a = parse_positive_f64(cell_block.get(row, "_cell.length_a"));
+            b = parse_positive_f64(cell_block.get(row, "_cell.length_b"));
+            c = parse_positive_f64(cell_block.get(row, "_cell.length_c"));
+            alpha = parse_positive_f64(cell_block.get(row, "_cell.angle_alpha"));
+            beta = parse_positive_f64(cell_block.get(row, "_cell.angle_beta"));
+            gamma = parse_positive_f64(cell_block.get(row, "_cell.angle_gamma"));
+        }
+    }
+
+    for &line in lines {
+        let trimmed = line.trim();
+        if trimmed.len() < 6
+            || !trimmed.is_char_boundary(6)
+            || !trimmed[..6].eq_ignore_ascii_case("_cell.")
+        {
+            continue;
+        }
+        let tokens = tokenize_cif_line(trimmed);
+        if tokens.len() < 2 {
+            continue;
+        }
+        let key = tokens[0].to_ascii_lowercase();
+        let val = parse_positive_f64(&tokens[1]);
+        match key.as_str() {
+            "_cell.length_a" => a = val,
+            "_cell.length_b" => b = val,
+            "_cell.length_c" => c = val,
+            "_cell.angle_alpha" => alpha = val,
+            "_cell.angle_beta" => beta = val,
+            "_cell.angle_gamma" => gamma = val,
+            _ => {}
+        }
+    }
+
+    Some(UnitCell {
+        a: a?,
+        b: b?,
+        c: c?,
+        alpha: alpha?,
+        beta: beta?,
+        gamma: gamma?,
+    })
+}
+
 // ============================================================================
 // Top-Level Parsers
 // ============================================================================
@@ -1053,9 +1127,12 @@ pub fn parse_mmcif_assembly(
         atoms
     };
 
+    let unit_cell = parse_unit_cell(&lines, &blocks);
+
     Ok(CifStructure {
         atoms: final_atoms,
         assembly_applied,
+        unit_cell,
     })
 }
 

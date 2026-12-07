@@ -275,11 +275,9 @@ fn assign_cmaps(
 /// Extracts atomic positions and box information into the [`Inpcrd`]
 /// structure ready for writing to an inpcrd/rst7 file.
 pub fn generate_inpcrd_data(system: &System, title: &str) -> Inpcrd {
-    let positions: Vec<[f64; 3]> = system.atoms.iter().map(|a| a.position).collect();
-
     Inpcrd {
         title: title.to_owned(),
-        positions,
+        positions: system.positions(),
         box_dimensions: system.box_dimensions,
         box_angles: system.box_angles,
     }
@@ -905,8 +903,6 @@ mod tests {
             atomic_number,
             position: [0.0, 0.0, 0.0],
             residue_idx: 0,
-            born_radius: 1.5,
-            screen: 0.8,
         }
     }
 

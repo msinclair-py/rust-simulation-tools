@@ -30,10 +30,6 @@ pub struct Atom {
     pub position: [f64; 3],
     /// Index of the residue this atom belongs to.
     pub residue_idx: usize,
-    /// Born radius in Angstroms, used for Generalized Born calculations.
-    pub born_radius: f64,
-    /// Generalized Born screening parameter.
-    pub screen: f64,
 }
 
 // ---------------------------------------------------------------------------
@@ -181,6 +177,11 @@ impl System {
     /// Total charge of the system (sum of all atom partial charges).
     pub fn total_charge(&self) -> f64 {
         self.atoms.iter().map(|a| a.charge).sum()
+    }
+
+    /// Atomic Cartesian coordinates in Angstroms, one `[x, y, z]` per atom.
+    pub fn positions(&self) -> Vec<[f64; 3]> {
+        self.atoms.iter().map(|a| a.position).collect()
     }
 
     /// Add a residue together with its atoms and internal bonds.
