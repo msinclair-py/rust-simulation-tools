@@ -2,8 +2,9 @@
 
 mod common;
 
-use rst_core::trajectory::dcd::FrameRange;
-use rst_core::wrapping::{unwrap_dcd, UnwrapDcdError};
+use rst_core::topology::{Atom, Bond, BondType, LjTable, Topology, TopologyBuilder};
+use rst_core::trajectory::FrameRange;
+use rst_core::wrapping::{unwrap_dcd, unwrap_system, UnwrapDcdError};
 
 #[test]
 fn atom_crossing_the_box_edge_is_unwrapped() {
@@ -18,7 +19,7 @@ fn atom_crossing_the_box_edge_is_unwrapped() {
     let boxes = [[10.0, 10.0, 10.0]; 3];
     common::write_dcd(&path, &frames, Some(&boxes));
 
-    let out = unwrap_dcd(&path, FrameRange::default()).unwrap();
+    let out = unwrap_dcd(&path, FrameRange::default(), None, None).unwrap();
 
     let xs: Vec<f64> = out.positions.iter().map(|f| f[0][0]).collect();
     assert_eq!(xs, vec![8.5, 9.5, 10.5]);
@@ -40,7 +41,7 @@ fn frame_range_is_applied_before_unwrapping() {
         start: 1,
         ..FrameRange::default()
     };
-    let out = unwrap_dcd(&path, range).unwrap();
+    let out = unwrap_dcd(&path, range, None, None).unwrap();
 
     let xs: Vec<f64> = out.positions.iter().map(|f| f[0][0]).collect();
     assert_eq!(xs, vec![9.5, 10.5]);
@@ -52,12 +53,79 @@ fn trajectory_without_unit_cell_is_rejected() {
     let path = dir.path().join("t.dcd");
     common::write_dcd(&path, &common::indexed_frames(2), None);
 
-    let err = unwrap_dcd(&path, FrameRange::default()).unwrap_err();
+    let err = unwrap_dcd(&path, FrameRange::default(), None, None).unwrap_err();
     assert!(matches!(err, UnwrapDcdError::Invalid(_)), "{err}");
 }
 
 #[test]
 fn missing_file_is_an_io_error() {
-    let err = unwrap_dcd("/nonexistent/t.dcd", FrameRange::default()).unwrap_err();
+    let err = unwrap_dcd("/nonexistent/t.dcd", FrameRange::default(), None, None).unwrap_err();
     assert!(matches!(err, UnwrapDcdError::Io(_)), "{err}");
+}
+
+fn dimer_plus_ion_topology() -> Topology {
+    let mut b = TopologyBuilder::new("dimer_plus_ion");
+    b.set_lj_table(LjTable::from_rmin_half_epsilon(&[(1.7, 0.1)]));
+    b.add_residue("MOL");
+    for name in ["C0", "C1", "NA"] {
+        b.add_atom(Atom {
+            name: name.into(),
+            amber_type: "C".into(),
+            lj_type: 0,
+            charge: 0.0,
+            atomic_number: 6,
+            mass: 12.0,
+            radius: 1.7,
+            screen: 0.72,
+        });
+    }
+    let bt = b.add_bond_type(BondType { k: 300.0, r0: 0.8 });
+    b.add_bond(Bond { i: 0, j: 1, ty: bt });
+    b.build().unwrap()
+}
+
+#[test]
+fn unwrap_dcd_reconstructs_broken_fragments_and_matches_unwrap_system() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken_frag.dcd");
+    // Atoms 0 & 1 form a covalent Fragment split across x=10 in frame 0 (9.6 and 0.4).
+    // Atom 2 is an independent ion at x=2.0.
+    let frames = vec![
+        vec![[9.6, 5.0, 5.0], [0.4, 5.0, 5.0], [2.0, 5.0, 5.0]],
+        vec![[0.2, 5.0, 5.0], [1.0, 5.0, 5.0], [2.3, 5.0, 5.0]],
+    ];
+    let boxes = [[10.0, 10.0, 10.0]; 2];
+    common::write_dcd(&path, &frames, Some(&boxes));
+
+    let fragments = [0usize, 0, 1];
+    let topo = dimer_plus_ion_topology();
+
+    // DCD stores f32 coordinates, so compare against unwrap_system on the f32-rounded frames.
+    let f32_frames: Vec<Vec<[f64; 3]>> = frames
+        .iter()
+        .map(|f| {
+            f.iter()
+                .map(|&[x, y, z]| [(x as f32) as f64, (y as f32) as f64, (z as f32) as f64])
+                .collect()
+        })
+        .collect();
+
+    let expected_frags = unwrap_system(&f32_frames, &boxes, Some(&fragments), None).unwrap();
+    let got_frags = unwrap_dcd(&path, FrameRange::default(), Some(&fragments), None).unwrap();
+    assert_eq!(got_frags.positions, expected_frags);
+    assert!((got_frags.positions[0][1][0] - 10.4).abs() < 1e-5);
+    assert!((got_frags.positions[1][0][0] - 10.2).abs() < 1e-5);
+    assert!((got_frags.positions[1][1][0] - 11.0).abs() < 1e-5);
+
+    let expected_topo = unwrap_system(&f32_frames, &boxes, None, Some(&topo)).unwrap();
+    let got_topo = unwrap_dcd(&path, FrameRange::default(), None, Some(&topo)).unwrap();
+    assert_eq!(got_topo.positions, expected_topo);
+
+    let expected_both = unwrap_system(&f32_frames, &boxes, Some(&fragments), Some(&topo)).unwrap();
+    let got_both = unwrap_dcd(&path, FrameRange::default(), Some(&fragments), Some(&topo)).unwrap();
+    assert_eq!(got_both.positions, expected_both);
+
+    // Mismatched fragment_indices length -> Invalid error
+    let err = unwrap_dcd(&path, FrameRange::default(), Some(&[0]), None).unwrap_err();
+    assert!(matches!(err, UnwrapDcdError::Invalid(_)), "{err}");
 }

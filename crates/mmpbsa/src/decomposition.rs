@@ -341,8 +341,8 @@ fn decompose_binding_energy_impl(
 mod tests {
     use super::*;
     use crate::gb_energy::{GbModel, GbParams};
-    use crate::mdcrd::MdcrdReader;
     use crate::sa_energy::SaParams;
+    use rst_core::trajectory::MdcrdReader;
     use std::path::Path;
 
     #[test]

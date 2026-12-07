@@ -7,6 +7,8 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+pub use super::FrameRange;
+
 // ============================================================================
 // Data Structures
 // ============================================================================
@@ -41,24 +43,34 @@ pub struct DcdHeader {
     pub frame_size: usize,
 }
 
-/// Which frames to read: `start..end` (end exclusive, clamped to the
-/// trajectory length; `None` means to the end), every `stride`-th frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FrameRange {
-    pub start: usize,
-    pub end: Option<usize>,
-    pub stride: usize,
+/// Complete DCD trajectory loaded into memory (positions in Å, optional packed unit cells).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DcdTrajectory {
+    /// Positions with shape `(n_frames, n_atoms, 3)` in Å.
+    pub positions: Vec<Vec<[f64; 3]>>,
+    /// Packed unit cells `[a, b, c, alpha, beta, gamma]` (Å, degrees) per frame, if present.
+    pub unit_cells: Option<Vec<[f64; 6]>>,
 }
 
-impl Default for FrameRange {
-    fn default() -> Self {
-        Self {
-            start: 0,
-            end: None,
-            stride: 1,
+/// Why [`DcdReader::read_all`] failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadAllError {
+    /// The trajectory contains no frames.
+    Empty,
+    /// An I/O or format error occurred while seeking or reading frames.
+    Io(String),
+}
+
+impl std::fmt::Display for ReadAllError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("No frames to read"),
+            Self::Io(msg) => f.write_str(msg),
         }
     }
 }
+
+impl std::error::Error for ReadAllError {}
 
 /// One frame read from a DCD file.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,18 +101,7 @@ impl Iterator for Frames<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let index = self.indices.next()?;
-        let frame = self.reader.seek_frame(index).and_then(|()| {
-            let (positions, unit_cell) = self
-                .reader
-                .read_frame()?
-                .ok_or_else(|| format!("Frame {} not found", index))?;
-            Ok(DcdFrame {
-                index,
-                positions,
-                unit_cell,
-            })
-        });
-        Some(frame.map_err(|e| format!("Failed to read frame {}: {}", index, e)))
+        Some(self.reader.read_frame_at_index(index))
     }
 }
 
@@ -156,6 +157,12 @@ impl DcdReader {
 
     /// Seek to a specific frame.
     pub fn seek_frame(&mut self, frame: usize) -> Result<(), String> {
+        if self.header.n_frames == 0 {
+            return Err(format!(
+                "Frame {} out of range (trajectory has 0 frames)",
+                frame
+            ));
+        }
         if frame >= self.header.n_frames {
             return Err(format!(
                 "Frame {} out of range (0-{})",
@@ -171,6 +178,21 @@ impl DcdReader {
             .map_err(|e| format!("Seek failed: {}", e))?;
         self.current_frame = frame;
         Ok(())
+    }
+
+    /// Seek to `index` in O(1) and read that frame as a [`DcdFrame`].
+    pub(crate) fn read_frame_at_index(&mut self, index: usize) -> Result<DcdFrame, String> {
+        let frame = self.seek_frame(index).and_then(|()| {
+            let (positions, unit_cell) = self
+                .read_frame()?
+                .ok_or_else(|| format!("Frame {} not found", index))?;
+            Ok(DcdFrame {
+                index,
+                positions,
+                unit_cell,
+            })
+        });
+        frame.map_err(|e| format!("Failed to read frame {}: {}", index, e))
     }
 
     /// Iterate over the frames selected by `range`.
@@ -193,6 +215,34 @@ impl DcdReader {
         Ok(Frames {
             reader: self,
             indices: (range.start..end).step_by(range.stride),
+        })
+    }
+
+    /// Read all frames into memory, validating non-empty trajectories and packing
+    /// unit-cell metadata into a single `Option<Vec<[f64; 6]>>`.
+    pub fn read_all(&mut self) -> Result<DcdTrajectory, ReadAllError> {
+        if self.header.n_frames == 0 {
+            return Err(ReadAllError::Empty);
+        }
+        let (positions, raw_boxes) = self.read_all_frames().map_err(ReadAllError::Io)?;
+        if positions.is_empty() {
+            return Err(ReadAllError::Empty);
+        }
+
+        let unit_cells = if raw_boxes.iter().any(Option::is_some) {
+            Some(
+                raw_boxes
+                    .into_iter()
+                    .map(|b| b.unwrap_or([0.0; 6]))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        Ok(DcdTrajectory {
+            positions,
+            unit_cells,
         })
     }
 

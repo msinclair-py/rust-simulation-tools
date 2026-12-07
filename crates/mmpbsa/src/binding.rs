@@ -7,7 +7,6 @@
 //! solvation for the complex, receptor, and ligand subsystems.
 
 use crate::gb_energy::{compute_gb_energy, GbParams};
-use crate::mdcrd::MdcrdReader;
 use crate::pb_energy::{compute_pb_energy, PbParams};
 use crate::sa_energy::{compute_sa_energy, SaParams};
 use crate::subsystem::{
@@ -17,7 +16,8 @@ use crate::MmpbsaError;
 use rayon::prelude::*;
 use rst_core::selection::SubsetSelection;
 use rst_core::topology::Topology;
-use rst_core::trajectory::dcd::DcdReader;
+pub use rst_core::trajectory::TrajectoryFormat;
+use rst_core::trajectory::{FrameRange, TrajectoryReader};
 use rst_core::wrapping::reimage_frame;
 use rst_mm::MmModel;
 use std::path::Path;
@@ -79,28 +79,6 @@ pub struct BindingResult {
     pub warnings: Vec<CovalentCutWarning>,
 }
 
-/// Trajectory file format.
-#[derive(Debug, Clone)]
-pub enum TrajectoryFormat {
-    /// AMBER mdcrd (ASCII) format.
-    Mdcrd {
-        /// Whether the mdcrd file contains box dimensions.
-        has_box: bool,
-    },
-    /// DCD (binary) format. Coordinates are read in Å.
-    Dcd,
-}
-
-impl TrajectoryFormat {
-    /// Select a trajectory format from an optional format name (`"dcd"` or `"mdcrd"`).
-    pub fn from_name(format: Option<&str>, has_box: bool) -> Self {
-        match format.unwrap_or("mdcrd") {
-            "dcd" => Self::Dcd,
-            _ => Self::Mdcrd { has_box },
-        }
-    }
-}
-
 /// Physical binding model specification (independent of trajectory reader settings).
 #[derive(Debug, Clone)]
 pub struct BindingSpec {
@@ -112,23 +90,12 @@ pub struct BindingSpec {
 }
 
 /// Trajectory reader and frame-slicing options for [`compute_binding_energy_with_spec`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TrajectoryOptions {
+    /// Trajectory format (`Auto` infers from `trajectory_path`).
     pub format: TrajectoryFormat,
-    pub stride: usize,
-    pub start_frame: usize,
-    pub end_frame: usize,
-}
-
-impl Default for TrajectoryOptions {
-    fn default() -> Self {
-        Self {
-            format: TrajectoryFormat::Mdcrd { has_box: false },
-            stride: 1,
-            start_frame: 0,
-            end_frame: usize::MAX,
-        }
-    }
+    /// Which frames to evaluate (`start..end`, every `stride`-th frame).
+    pub range: FrameRange,
 }
 
 /// Configuration for the binding free energy calculation.
@@ -160,7 +127,6 @@ pub struct BindingConfig {
 
 impl Default for BindingConfig {
     fn default() -> Self {
-        let traj = TrajectoryOptions::default();
         Self {
             receptor_residues: Vec::new(),
             ligand_residues: Vec::new(),
@@ -169,10 +135,10 @@ impl Default for BindingConfig {
             allow_covalent_cuts: false,
             solvation_method: SolvationMethod::GB(GbParams::default()),
             sa_params: SaParams::default(),
-            trajectory_format: traj.format,
-            stride: traj.stride,
-            start_frame: traj.start_frame,
-            end_frame: traj.end_frame,
+            trajectory_format: TrajectoryFormat::default(),
+            stride: 1,
+            start_frame: 0,
+            end_frame: usize::MAX,
         }
     }
 }
@@ -209,10 +175,12 @@ impl BindingConfig {
     /// Extract the [`TrajectoryOptions`] for streaming trajectory evaluation.
     pub fn trajectory_options(&self) -> TrajectoryOptions {
         TrajectoryOptions {
-            format: self.trajectory_format.clone(),
-            stride: self.stride,
-            start_frame: self.start_frame,
-            end_frame: self.end_frame,
+            format: self.trajectory_format,
+            range: FrameRange {
+                start: self.start_frame,
+                end: (self.end_frame != usize::MAX).then_some(self.end_frame),
+                stride: self.stride.max(1),
+            },
         }
     }
 }
@@ -389,9 +357,10 @@ pub fn compute_binding_energy_with_spec(
     spec: &BindingSpec,
     traj: &TrajectoryOptions,
 ) -> Result<BindingResult, MmpbsaError> {
-    let stride = traj.stride.max(1);
-    let start_frame = traj.start_frame;
-    let end_frame = traj.end_frame;
+    let range = FrameRange {
+        stride: traj.range.stride.max(1),
+        ..traj.range
+    };
 
     const BATCH_SIZE: usize = 64;
     let mut pipeline: Option<PreparedPipeline> = None;
@@ -474,39 +443,11 @@ pub fn compute_binding_energy_with_spec(
     };
 
     let mut batch: Vec<Vec<[f64; 3]>> = Vec::with_capacity(BATCH_SIZE);
-    match &traj.format {
-        TrajectoryFormat::Mdcrd { has_box } => {
-            let mut reader = MdcrdReader::open(trajectory_path, complex_top.n_atoms(), *has_box)
-                .map_err(MmpbsaError::TrajectoryIo)?;
-            let mut frame_idx: usize = 0;
-            while let Some((coords, box_dims)) =
-                reader.read_frame().map_err(MmpbsaError::TrajectoryIo)?
-            {
-                if frame_idx >= end_frame {
-                    break;
-                }
-                if frame_idx >= start_frame && (frame_idx - start_frame).is_multiple_of(stride) {
-                    ingest_frame(coords, box_dims, &mut batch)?;
-                }
-                frame_idx += 1;
-            }
-        }
-        TrajectoryFormat::Dcd => {
-            let mut reader = DcdReader::open(trajectory_path).map_err(MmpbsaError::TrajectoryIo)?;
-            let mut frame_idx: usize = 0;
-            while let Some((coords, box_info)) =
-                reader.read_frame().map_err(MmpbsaError::TrajectoryIo)?
-            {
-                if frame_idx >= end_frame {
-                    break;
-                }
-                if frame_idx >= start_frame && (frame_idx - start_frame).is_multiple_of(stride) {
-                    let box_dims = box_info.map(|b| [b[0], b[1], b[2]]);
-                    ingest_frame(coords, box_dims, &mut batch)?;
-                }
-                frame_idx += 1;
-            }
-        }
+    let mut reader = TrajectoryReader::open(trajectory_path, traj.format, complex_top.n_atoms())
+        .map_err(MmpbsaError::TrajectoryIo)?;
+    for frame in reader.frames(range).map_err(MmpbsaError::TrajectoryIo)? {
+        let frame = frame.map_err(MmpbsaError::TrajectoryIo)?;
+        ingest_frame(frame.positions, frame.box_lengths, &mut batch)?;
     }
 
     if !batch.is_empty() {
@@ -520,12 +461,12 @@ pub fn compute_binding_energy_with_spec(
     }
 
     log::info!(
-        "Processed {} frames in batches of {} (start={}, end={}, stride={})",
+        "Processed {} frames in batches of {} (start={}, end={:?}, stride={})",
         frames.len(),
         BATCH_SIZE,
-        start_frame,
-        end_frame,
-        stride,
+        range.start,
+        range.end,
+        range.stride,
     );
 
     if frames.is_empty() {
@@ -647,8 +588,8 @@ mod tests {
             rst_core::amber::prmtop::parse_prmtop(prmtop_path).expect("Failed to parse prmtop");
 
         // Read first frame
-        let mut reader =
-            MdcrdReader::open(mdcrd_path, top.n_atoms(), false).expect("Failed to open mdcrd");
+        let mut reader = rst_core::trajectory::MdcrdReader::open(mdcrd_path, top.n_atoms(), false)
+            .expect("Failed to open mdcrd");
         let (coords, _box_dims) = reader
             .read_frame()
             .expect("Failed to read frame")

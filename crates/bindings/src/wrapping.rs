@@ -82,21 +82,35 @@ fn unwrap_system_py<'py>(
 }
 
 /// Unwrap a DCD trajectory to remove periodic boundary artifacts.
+///
+/// Optional `fragment_indices` `(n_atoms,)` and/or `topology` reconstruct broken covalent
+/// Fragments in the initial frame and unwrap multi-atom Fragments coherently across frames.
 #[pyfunction]
-#[pyo3(name = "unwrap_dcd", signature = (dcd_path, start_frame=0, end_frame=None, stride=1))]
+#[pyo3(name = "unwrap_dcd", signature = (dcd_path, start_frame=0, end_frame=None, stride=1, fragment_indices=None, topology=None))]
 fn unwrap_dcd_py<'py>(
     py: Python<'py>,
     dcd_path: &str,
     start_frame: usize,
     end_frame: Option<usize>,
     stride: usize,
+    fragment_indices: Option<&Bound<'py, PyAny>>,
+    topology: Option<&PyTopology>,
 ) -> PyResult<(Bound<'py, PyArray3<f64>>, Bound<'py, PyArray2<f64>>)> {
     let range = FrameRange {
         start: start_frame,
         end: end_frame,
         stride,
     };
-    let out = unwrap_dcd(dcd_path, range).map_err(|e| match e {
+    let frags = fragment_indices
+        .map(|obj| extract_usize_vec(obj, "fragment_indices"))
+        .transpose()?;
+    let out = unwrap_dcd(
+        dcd_path,
+        range,
+        frags.as_deref(),
+        topology.map(|t| &t.inner),
+    )
+    .map_err(|e| match e {
         UnwrapDcdError::Io(m) => PyIOError::new_err(m),
         UnwrapDcdError::Invalid(m) => PyValueError::new_err(m),
     })?;
