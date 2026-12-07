@@ -61,6 +61,8 @@ pub struct PdbResidue {
     pub i_code: char,
     /// Indices into the parent PdbStructure's atoms vec (0-based)
     pub atom_indices: Vec<usize>,
+    /// True if a PDB `TER` record immediately followed this residue.
+    pub ter_after: bool,
 }
 
 /// A chain in the PDB structure.
@@ -221,11 +223,12 @@ struct RawAtom {
     temp_factor: f64,
     element: String,
     is_hetatm: bool,
+    segment_id: usize,
 }
 
 /// Unique key for identifying atom positions within a residue.
 /// Used for alternate-location grouping.
-type AltLocKey = (String, char, i32, char, String); // (resname, chain, resseq, icode, atomname)
+type AltLocKey = (usize, String, char, i32, char, String); // (segment_id, resname, chain, resseq, icode, atomname)
 
 // ============================================================================
 // Record Parsers
@@ -252,7 +255,7 @@ type AltLocKey = (String, char, i32, char, String); // (resname, chain, resseq, 
 ///  61-66  Temp factor
 ///  67-76  (blank)
 ///  77-78  Element symbol
-fn parse_atom_line(line: &str, is_hetatm: bool) -> Result<RawAtom, String> {
+fn parse_atom_line(line: &str, is_hetatm: bool, segment_id: usize) -> Result<RawAtom, String> {
     // Serial: columns 7-11 (0-based 6..11)
     let serial = col_usize(line, 6, 11).map_err(|e| format!("ATOM serial: {}", e))?;
 
@@ -301,6 +304,7 @@ fn parse_atom_line(line: &str, is_hetatm: bool) -> Result<RawAtom, String> {
         temp_factor,
         element,
         is_hetatm,
+        segment_id,
     })
 }
 
@@ -384,6 +388,7 @@ fn resolve_alt_locs(raw_atoms: Vec<RawAtom>) -> Vec<RawAtom> {
 
     for (idx, atom) in raw_atoms.iter().enumerate() {
         let key: AltLocKey = (
+            atom.segment_id,
             atom.residue_name.clone(),
             atom.chain_id,
             atom.res_seq,
@@ -465,32 +470,46 @@ fn raw_to_pdb_atom(raw: &RawAtom) -> PdbAtom {
 
 /// Build residue and chain groupings from a list of atoms.
 ///
-/// Residues are identified by unique (chain_id, res_seq, i_code) tuples in the
-/// order they first appear. Chains are identified by chain_id in the order
-/// they first appear.
-fn build_hierarchy(atoms: &[PdbAtom]) -> (Vec<PdbResidue>, Vec<PdbChain>) {
+/// Residues are identified by unique (segment_id, chain_id, res_seq, i_code)
+/// tuples in the order they first appear. Chains are identified by chain_id in
+/// the order they first appear.
+fn build_hierarchy(
+    atoms: &[PdbAtom],
+    atom_segments: &[usize],
+    ter_segments: &std::collections::HashSet<usize>,
+) -> (Vec<PdbResidue>, Vec<PdbChain>) {
     // -- Build residues --
-    // Key: (chain_id, res_seq, i_code)
-    type ResKey = (char, i32, char);
+    // Key: (segment_id, chain_id, res_seq, i_code)
+    type ResKey = (usize, char, i32, char);
     let mut residue_map: HashMap<ResKey, usize> = HashMap::new();
     let mut residues: Vec<PdbResidue> = Vec::new();
-    let mut residue_order: Vec<ResKey> = Vec::new();
+    let mut last_res_for_segment: HashMap<usize, usize> = HashMap::new();
 
     for (atom_idx, atom) in atoms.iter().enumerate() {
-        let key: ResKey = (atom.chain_id, atom.res_seq, atom.i_code);
-        if let Some(&res_idx) = residue_map.get(&key) {
+        let seg = atom_segments[atom_idx];
+        let key: ResKey = (seg, atom.chain_id, atom.res_seq, atom.i_code);
+        let res_idx = if let Some(&res_idx) = residue_map.get(&key) {
             residues[res_idx].atom_indices.push(atom_idx);
+            res_idx
         } else {
             let res_idx = residues.len();
             residue_map.insert(key, res_idx);
-            residue_order.push(key);
             residues.push(PdbResidue {
                 name: atom.residue_name.clone(),
                 chain_id: atom.chain_id,
                 res_seq: atom.res_seq,
                 i_code: atom.i_code,
                 atom_indices: vec![atom_idx],
+                ter_after: false,
             });
+            res_idx
+        };
+        last_res_for_segment.insert(seg, res_idx);
+    }
+
+    for &seg in ter_segments {
+        if let Some(&res_idx) = last_res_for_segment.get(&seg) {
+            residues[res_idx].ter_after = true;
         }
     }
 
@@ -576,6 +595,9 @@ pub fn parse_pdb(content: &str) -> Result<PdbStructure, String> {
     let mut raw_atoms: Vec<RawAtom> = Vec::new();
     let mut conect_records: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut unit_cell: Option<UnitCell> = None;
+    let mut segment_id: usize = 0;
+    let mut segment_has_atoms = false;
+    let mut ter_segments: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     // MODEL tracking: if we see MODEL records, only parse model 1.
     let mut in_model = false;
@@ -649,8 +671,11 @@ pub fn parse_pdb(content: &str) -> Result<PdbStructure, String> {
 
         // ATOM / HETATM
         if line.starts_with("ATOM  ") || line.starts_with("ATOM\t") {
-            match parse_atom_line(line, false) {
-                Ok(atom) => raw_atoms.push(atom),
+            match parse_atom_line(line, false, segment_id) {
+                Ok(atom) => {
+                    raw_atoms.push(atom);
+                    segment_has_atoms = true;
+                }
                 Err(e) => {
                     return Err(format!("line {}: {}", line_num, e));
                 }
@@ -659,11 +684,25 @@ pub fn parse_pdb(content: &str) -> Result<PdbStructure, String> {
         }
 
         if line.starts_with("HETATM") {
-            match parse_atom_line(line, true) {
-                Ok(atom) => raw_atoms.push(atom),
+            match parse_atom_line(line, true, segment_id) {
+                Ok(atom) => {
+                    raw_atoms.push(atom);
+                    segment_has_atoms = true;
+                }
                 Err(e) => {
                     return Err(format!("line {}: {}", line_num, e));
                 }
+            }
+            continue;
+        }
+
+        // TER marks an explicit polymer chain termination.
+        if line.starts_with("TER") && (line.len() == 3 || line.as_bytes()[3].is_ascii_whitespace())
+        {
+            if segment_has_atoms {
+                ter_segments.insert(segment_id);
+                segment_id += 1;
+                segment_has_atoms = false;
             }
             continue;
         }
@@ -703,6 +742,7 @@ pub fn parse_pdb(content: &str) -> Result<PdbStructure, String> {
 
     // -- Convert to PdbAtom --
     let atoms: Vec<PdbAtom> = resolved.iter().map(raw_to_pdb_atom).collect();
+    let atom_segments: Vec<usize> = resolved.iter().map(|r| r.segment_id).collect();
 
     // -- Build serial-to-index map --
     let mut serial_to_index: HashMap<usize, usize> = HashMap::with_capacity(atoms.len());
@@ -715,7 +755,7 @@ pub fn parse_pdb(content: &str) -> Result<PdbStructure, String> {
     let conect_bonds = build_conect_bonds(&conect_records, &serial_to_index);
 
     // -- Build residue and chain hierarchy --
-    let (residues, chains) = build_hierarchy(&atoms);
+    let (residues, chains) = build_hierarchy(&atoms, &atom_segments, &ter_segments);
 
     Ok(PdbStructure {
         atoms,

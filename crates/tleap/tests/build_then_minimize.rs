@@ -25,7 +25,7 @@ fn built_peptide_minimizes_in_process_from_sander_energies() {
     builder.load_protein_ff19sb().unwrap();
     let system = builder.load_pdb(&pdb).unwrap();
     let topology = builder.parameterize(&system, "peptide").unwrap();
-    let positions: Vec<[f64; 3]> = system.atoms.iter().map(|a| a.position).collect();
+    let positions = system.positions();
 
     // Zero cycles: the starting energy terms are sander's for tleap's prmtop.
     let single_point = MinimizeConfig {
@@ -69,4 +69,32 @@ fn built_peptide_minimizes_in_process_from_sander_energies() {
         "minimization raised the energy: {initial} -> {}",
         result.final_energy
     );
+}
+
+#[test]
+fn write_amber_files_writes_explicit_prmtop_and_inpcrd_paths() {
+    let pdb =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ff19sb_peptide/peptide.pdb");
+    let mut builder = SystemBuilder::new();
+    builder.load_protein_ff19sb().unwrap();
+    let system = builder.load_pdb(&pdb).unwrap();
+
+    let dir = std::env::temp_dir();
+    let prmtop_path = dir.join(format!("rst_tleap_explicit_{}.parm7", std::process::id()));
+    let inpcrd_path = dir.join(format!("rst_tleap_explicit_{}.rst7", std::process::id()));
+
+    builder
+        .write_amber_files(&system, &prmtop_path, &inpcrd_path)
+        .expect("write_amber_files");
+
+    assert!(prmtop_path.exists());
+    assert!(inpcrd_path.exists());
+
+    let top = rst_core::amber::prmtop::parse_prmtop(&prmtop_path).expect("read written prmtop");
+    let inpcrd = rst_core::amber::inpcrd::parse_inpcrd(&inpcrd_path).expect("read written inpcrd");
+    assert_eq!(top.n_atoms(), system.n_atoms());
+    assert_eq!(inpcrd.positions.len(), system.n_atoms());
+
+    let _ = std::fs::remove_file(&prmtop_path);
+    let _ = std::fs::remove_file(&inpcrd_path);
 }

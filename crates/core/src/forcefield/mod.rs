@@ -12,20 +12,17 @@
 //! - [`frcmod`] - Parser for AMBER frcmod files
 //! - [`residue_lib`] - Parser for AMBER .lib/.off residue template files
 //! - [`data`] - Embedded force field data files
-//! - [`loader`] - Unified force field loading
 
 pub mod atom_types;
 pub mod data;
 mod fields;
 pub mod frcmod;
-pub mod loader;
 pub mod parameters;
 pub mod parm_dat;
 pub mod residue_lib;
 
 // Re-export key types for convenience
 pub use atom_types::element_from_type;
-pub use loader::LoadedForceField;
 pub use parameters::{
     AngleParam, AtomType, BondParam, CmapGrid, DihedralParam, DihedralTerm, ImproperParam, LjParam,
     NbEquiv, ParameterSet,

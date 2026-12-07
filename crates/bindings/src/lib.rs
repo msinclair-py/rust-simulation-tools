@@ -10,9 +10,9 @@ use ndarray::{Array2, Array3};
 use numpy::{
     PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, ToPyArray,
 };
-use pyo3::exceptions::{PyIOError, PyRuntimeWarning, PyValueError};
+use pyo3::exceptions::{PyIOError, PyRuntimeWarning, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use rst_core::amber::inpcrd::parse_inpcrd;
 use rst_core::amber::prmtop::parse_prmtop;
@@ -2151,6 +2151,12 @@ impl PySystem {
         self.inner.box_angles
     }
 
+    /// Atomic Cartesian coordinates as an (N, 3) float64 numpy array in Angstroms.
+    #[getter]
+    fn positions<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        coords_to_array2(&self.inner.positions()).to_pyarray(py)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "<System: {} atoms, {} residues, charge={:.2}>",
@@ -2334,25 +2340,24 @@ impl PySystemBuilder {
         let ion_count = match count {
             None => IonCount::Neutralize,
             Some(obj) => {
-                if let Ok(s) = obj.extract::<String>() {
-                    match s.to_lowercase().as_str() {
-                        "neutralize" => IonCount::Neutralize,
-                        _ => {
-                            return Err(PyValueError::new_err(format!(
-                                "Invalid count string '{}'. \
-                                 Use 'neutralize', an integer, or a float concentration in M.",
-                                s
-                            )));
-                        }
-                    }
-                } else if let Ok(n) = obj.extract::<usize>() {
-                    IonCount::Count(n)
-                } else if let Ok(c) = obj.extract::<f64>() {
-                    IonCount::Concentration(c)
+                if obj.is_instance_of::<PyBool>() {
+                    return Err(PyTypeError::new_err(
+                        "count must be 'neutralize', a non-negative integer, \
+                         or a positive float concentration in M, not bool",
+                    ));
+                } else if obj.is_instance_of::<PyString>() {
+                    let s: String = obj.extract()?;
+                    IonCount::parse_str(&s).map_err(PyValueError::new_err)?
+                } else if obj.is_instance_of::<PyInt>() {
+                    let n: i64 = obj.extract()?;
+                    IonCount::from_count(n).map_err(PyValueError::new_err)?
+                } else if obj.is_instance_of::<PyFloat>() {
+                    let c: f64 = obj.extract()?;
+                    IonCount::from_concentration(c).map_err(PyValueError::new_err)?
                 } else {
-                    return Err(PyValueError::new_err(
-                        "count must be 'neutralize', a positive integer, \
-                         or a float concentration in M (e.g. 0.150 for 150 mM)",
+                    return Err(PyTypeError::new_err(
+                        "count must be 'neutralize', a non-negative integer, \
+                         or a positive float concentration in M (e.g. 0.150 for 150 mM)",
                     ));
                 }
             }
@@ -2392,7 +2397,17 @@ impl PySystemBuilder {
             .map_err(PyValueError::new_err)
     }
 
-    // -- Output --
+    // -- Parameterization and output --
+
+    /// Parameterize the system and return an in-memory AmberTopology.
+    #[pyo3(signature = (system, title="system"))]
+    fn parameterize(&self, system: &PySystem, title: &str) -> PyResult<PyTopology> {
+        let topology = self
+            .inner
+            .parameterize(&system.inner, title)
+            .map_err(PyValueError::new_err)?;
+        Ok(PyTopology { inner: topology })
+    }
 
     /// Write the prmtop (topology) file.
     fn write_prmtop(&self, system: &PySystem, path: &str) -> PyResult<()> {
@@ -2423,12 +2438,12 @@ impl PySystemBuilder {
     /// * `inpcrd_path` - Path for the coordinate file.
     fn write_amber(&self, system: &PySystem, prmtop_path: &str, inpcrd_path: &str) -> PyResult<()> {
         self.inner
-            .write_prmtop(&system.inner, std::path::Path::new(prmtop_path))
-            .map_err(PyIOError::new_err)?;
-        self.inner
-            .write_inpcrd(&system.inner, std::path::Path::new(inpcrd_path))
-            .map_err(PyIOError::new_err)?;
-        Ok(())
+            .write_amber_files(
+                &system.inner,
+                std::path::Path::new(prmtop_path),
+                std::path::Path::new(inpcrd_path),
+            )
+            .map_err(PyIOError::new_err)
     }
 
     fn __repr__(&self) -> String {

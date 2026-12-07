@@ -37,6 +37,42 @@ pub enum IonCount {
     Concentration(f64),
 }
 
+impl IonCount {
+    /// Parse a string specification (currently `"neutralize"`, case-insensitive).
+    pub fn parse_str(s: &str) -> Result<Self, String> {
+        if s.trim().eq_ignore_ascii_case("neutralize") {
+            Ok(Self::Neutralize)
+        } else {
+            Err(format!(
+                "Invalid ion count string '{s}'. \
+                 Use 'neutralize', a non-negative integer, or a positive float concentration in M."
+            ))
+        }
+    }
+
+    /// Construct an exact ion count from a signed integer, rejecting negative values.
+    pub fn from_count(n: i64) -> Result<Self, String> {
+        if n < 0 {
+            return Err(format!("Ion count must be non-negative, got {n}"));
+        }
+        Ok(Self::Count(n as usize))
+    }
+
+    /// Construct a molar salt concentration, rejecting non-finite or non-positive values.
+    pub fn from_concentration(conc: f64) -> Result<Self, String> {
+        validate_concentration(conc).map(Self::Concentration)
+    }
+}
+
+fn validate_concentration(conc: f64) -> Result<f64, String> {
+    if !conc.is_finite() || conc <= 0.0 {
+        return Err(format!(
+            "Concentration must be a finite positive number, got {conc}"
+        ));
+    }
+    Ok(conc)
+}
+
 /// Configuration for ion placement.
 pub struct IonConfig {
     /// Minimum distance between any two ions (Angstroms).
@@ -104,6 +140,20 @@ fn template_charge(lib: &ResidueLibrary, ion_name: &str) -> Result<f64, String> 
 struct WaterCandidate {
     residue_idx: usize,
     oxygen_pos: [f64; 3],
+}
+
+/// Collect positions of all ions already present in the system so new ion
+/// placements enforce `min_ion_distance` against them.
+fn collect_existing_ion_positions(system: &System, ion_name: &str) -> Vec<[f64; 3]> {
+    let mut positions = Vec::new();
+    for res in &system.residues {
+        if rst_core::residues::is_ion_residue(&res.name) || res.name == ion_name {
+            for atom in &system.atoms[res.atom_range.clone()] {
+                positions.push(atom.position);
+            }
+        }
+    }
+    positions
 }
 
 /// Count the number of water residues in the system.
@@ -187,9 +237,7 @@ fn resolve_count(
             Ok(n_f64.round() as usize)
         }
         IonCount::Concentration(conc) => {
-            if conc <= 0.0 {
-                return Err(format!("Concentration must be positive, got {conc:.4} M"));
-            }
+            let conc = validate_concentration(conc)?;
             if n_water == 0 {
                 return Err("Cannot compute ion count from concentration: \
                      no water molecules in the system"
@@ -348,8 +396,9 @@ pub fn add_ions(
     let mut rng = SimpleRng::new(seed);
     let min_dist_sq = config.min_ion_distance * config.min_ion_distance;
 
-    // Positions of ions placed so far (for distance checking).
-    let mut placed_positions: Vec<[f64; 3]> = Vec::with_capacity(n_ions);
+    // Positions of all existing ions plus ions placed in this call (for distance checking).
+    let mut placed_positions: Vec<[f64; 3]> = collect_existing_ion_positions(system, ion_name);
+    placed_positions.reserve(n_ions);
     // (water_residue_idx, ion_position) pairs for the replacements.
     let mut replacements: Vec<(usize, [f64; 3])> = Vec::with_capacity(n_ions);
 
@@ -405,6 +454,74 @@ pub fn add_ions(
     );
 
     Ok(n_placed)
+}
+
+/// Add a 1:1 salt (e.g. NaCl, KCl) at a target molar concentration.
+///
+/// 1. Neutralizes the system charge with the appropriate counterion.
+/// 2. Computes the excess cation/anion pair count once from the
+///    post-neutralization water count so 1:1 salt placement preserves
+///    electroneutrality.
+/// 3. Places the excess cations and anions while enforcing `min_ion_distance`
+///    against all ions already present in the system.
+///
+/// Returns `(total_cations_placed, total_anions_placed)`.
+pub fn add_salt(
+    system: &mut System,
+    residue_lib: &ResidueLibrary,
+    cation: &str,
+    anion: &str,
+    concentration: f64,
+    config: &IonConfig,
+    rng_seed: Option<u64>,
+) -> Result<(usize, usize), String> {
+    let conc = IonCount::from_concentration(concentration)?;
+    let base_seed = rng_seed.unwrap_or(42);
+
+    // Step 1: Neutralize system charge.
+    let n_neutralize_cat = add_ions(
+        system,
+        residue_lib,
+        cation,
+        IonCount::Neutralize,
+        config,
+        Some(base_seed),
+    )?;
+    let n_neutralize_an = add_ions(
+        system,
+        residue_lib,
+        anion,
+        IonCount::Neutralize,
+        config,
+        Some(base_seed.wrapping_add(1)),
+    )?;
+
+    // Step 2: Compute excess ion-pair count once from post-neutralization waters.
+    let n_water = count_water_residues(system);
+    let n_pairs = resolve_count(conc, 0.0, 1.0, n_water)?;
+
+    // Step 3: Place equal numbers of excess cations and anions.
+    let n_excess_cat = add_ions(
+        system,
+        residue_lib,
+        cation,
+        IonCount::Count(n_pairs),
+        config,
+        Some(base_seed.wrapping_add(2)),
+    )?;
+    let n_excess_an = add_ions(
+        system,
+        residue_lib,
+        anion,
+        IonCount::Count(n_pairs),
+        config,
+        Some(base_seed.wrapping_add(3)),
+    )?;
+
+    Ok((
+        n_neutralize_cat + n_excess_cat,
+        n_neutralize_an + n_excess_an,
+    ))
 }
 
 /// Attempt to place a single ion by randomly selecting a water molecule that
@@ -498,8 +615,6 @@ fn apply_replacements(
             atomic_number: ion_atomic_number,
             position: *pos,
             residue_idx: 0, // overwritten by add_residue
-            born_radius: 0.0,
-            screen: 0.0,
         };
 
         // Give each ion a residue number after every existing one, so PDB
