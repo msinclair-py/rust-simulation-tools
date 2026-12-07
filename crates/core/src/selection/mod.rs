@@ -177,14 +177,20 @@ impl SubsetSelection {
         coordinates: Option<&[[f64; 3]]>,
     ) -> Result<AtomSelection, SubsetSelectionError> {
         match self {
-            Self::Residues(residues) => topology
-                .build_selection(residues)
-                .map_err(SubsetSelectionError::Residue),
+            Self::Residues(residues) => {
+                let mut seen = HashSet::with_capacity(residues.len());
+                let unique: Vec<usize> = residues
+                    .iter()
+                    .copied()
+                    .filter(|&r| seen.insert(r))
+                    .collect();
+                topology
+                    .build_selection(&unique)
+                    .map_err(SubsetSelectionError::Residue)
+            }
             Self::Atoms(_) | Self::Selection(_) | Self::Expr(_) => {
                 let canonical = self.resolve_canonical(topology, coordinates)?;
-                topology
-                    .atom_selection_from_atoms(canonical)
-                    .map_err(SubsetSelectionError::Residue)
+                Ok(topology.group_canonical_atoms(canonical))
             }
         }
     }

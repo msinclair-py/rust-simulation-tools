@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 
 from rust_simulation_tools import (
-    FingerprintSession,
     MinimizeConfig,
     minimize,
     minimize_topology,
@@ -61,21 +60,9 @@ def test_vmd_type_matches_amber_atom_types_and_rejects_mismatched_coordinates():
     assert list(topo.select("type '2C'").indices) == list(two_c.indices)
     assert list(topo.select(r"type 2C").indices) == list(two_c.indices)
     assert topo.select(r"type O\*").n_atoms == 0
-
-    # build_selection and FingerprintSession stay synchronized on duplicate residue indices
-    grouped = topo.build_selection([0, 1, 0])
-    assert list(grouped["residue_indices"]) == [0, 1]
-    assert len(grouped["residue_offsets"]) == 3
-    assert len(grouped["residue_labels"]) == 2
-
-    solute_prmtop = str(REPO_ROOT / "crates" / "mmpbsa" / "tests" / "fixtures" / "solute" / "solute.prmtop")
-    session = FingerprintSession(solute_prmtop)
-    session.set_target_residues([0, 1, 0])
-    session.set_binder_residues([2, 3, 2])
-    assert session.n_fingerprint_residues == 2
-    assert session.target_residue_indices == [0, 1]
-    assert session.binder_residue_indices == [2, 3]
-    assert len(session.residue_labels) == 2
+    assert topo.select(r"type \α").n_atoms == 0
+    with pytest.raises(ValueError):
+        topo.select("α")
 
     # Mismatched coordinate counts or shapes raise ValueError rather than panicking
     with pytest.raises(ValueError):

@@ -162,8 +162,14 @@ impl<'a> Lexer<'a> {
                 }
                 b'\'' | b'"' => self.lex_quoted(ch)?,
                 b'0'..=b'9' => self.lex_number()?,
-                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'*' | b'?' | b'\\' => self.lex_word()?,
-                _ => return Err(self.err(format!("Unexpected character '{}'", ch as char), start)),
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'*' | b'?' | b'\\' => {
+                    self.finish_word(start)?
+                }
+                _ => {
+                    let bad = self.input[self.pos..].chars().next().unwrap();
+                    self.pos += bad.len_utf8();
+                    return Err(self.err(format!("Unexpected character '{bad}'"), start));
+                }
             };
             tokens.push(SpannedToken {
                 token,
@@ -242,11 +248,6 @@ impl<'a> Lexer<'a> {
             || b == b'-'
     }
 
-    fn lex_word(&mut self) -> Result<Token, SelectionError> {
-        let start = self.pos;
-        self.finish_word(start)
-    }
-
     fn finish_word(&mut self, start: usize) -> Result<Token, SelectionError> {
         while self.pos < self.bytes.len() {
             if self.bytes[self.pos] == b'\\' {
@@ -254,7 +255,8 @@ impl<'a> Lexer<'a> {
                 if self.pos >= self.bytes.len() {
                     return Err(self.err("Trailing backslash escape", start));
                 }
-                self.pos += 1;
+                let ch = self.input[self.pos..].chars().next().unwrap();
+                self.pos += ch.len_utf8();
             } else if Self::is_word_cont(self.bytes[self.pos]) {
                 self.pos += 1;
             } else {

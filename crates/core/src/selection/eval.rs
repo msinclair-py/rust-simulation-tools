@@ -104,7 +104,6 @@ impl<'a> SelectionContext<'a> {
                 let coords = self.coordinates.ok_or_else(|| {
                     SelectionError::new("'within' selection requires coordinates")
                 })?;
-                check_coordinate_count(coords, n)?;
                 let inner_mask = self.eval_mask(inner)?;
                 let inner_indices: Vec<usize> = mask_to_indices(&inner_mask);
                 let cutoff_sq = distance * distance;

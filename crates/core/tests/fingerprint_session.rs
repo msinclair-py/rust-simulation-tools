@@ -129,16 +129,3 @@ fn empty_binder_counts_as_unset() {
         Err(SessionError::Invalid(_))
     ));
 }
-
-#[test]
-fn duplicate_residue_indices_stay_synchronized_with_frame_fingerprints() {
-    let (mut session, positions) = session_and_positions();
-    session.set_target_residues(vec![0, 1, 0]).unwrap();
-    session.set_binder_residues(vec![2, 3, 2]).unwrap();
-
-    assert_eq!(session.target_residues(), &[0, 1]);
-    assert_eq!(session.binder_residues(), &[2, 3]);
-    let fp = session.compute_frame(&positions).unwrap();
-    assert_eq!(fp.vdw.len(), session.fingerprint_residues().len());
-    assert_eq!(fp.elec.len(), session.fingerprint_residue_labels().len());
-}

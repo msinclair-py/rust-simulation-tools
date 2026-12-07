@@ -58,6 +58,9 @@ fn vmd_type_expression_matches_topology_amber_types_not_atom_names() {
     assert_eq!(select(&top, "type \"C*\"").unwrap(), vec![8]);
     assert_eq!(select(&top, r"type C\*").unwrap(), vec![8]);
     assert_eq!(select(&top, "type C*").unwrap(), vec![1, 7, 8]);
+    // Multi-byte UTF-8 after backslash or as unexpected token must not panic on char boundaries
+    assert!(select(&top, r"type \α").unwrap().is_empty());
+    assert!(select(&top, "α").is_err());
 }
 
 #[test]

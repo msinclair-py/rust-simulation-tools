@@ -525,14 +525,8 @@ impl PyTopology {
             .iter()
             .map(|&x| x as i64)
             .collect();
-        let res_indices: Vec<i64> = selection
-            .residue_indices
-            .iter()
-            .map(|&x| x as i64)
-            .collect();
         dict.set_item("atom_indices", PyArray1::from_vec(py, atom_indices))?;
         dict.set_item("residue_offsets", PyArray1::from_vec(py, offsets))?;
-        dict.set_item("residue_indices", PyArray1::from_vec(py, res_indices))?;
         dict.set_item(
             "residue_labels",
             PyList::new(py, &selection.residue_labels)?,
@@ -2405,7 +2399,7 @@ impl PyMinimizeConfig {
                 ));
             }
             (Some(obj), None) => Some(extract_atom_target(obj, "restraints")?),
-            (None, Some(mask)) => Some(SubsetSelection::Expr(mask)),
+            (None, Some(legacy_expr)) => Some(SubsetSelection::Expr(legacy_expr)),
             (None, None) => None,
         };
 

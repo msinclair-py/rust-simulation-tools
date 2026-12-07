@@ -100,7 +100,7 @@ impl Session {
             .topology
             .build_selection(&residues)
             .map_err(SessionError::Invalid)?;
-        self.target_residues = selection.residue_indices.clone();
+        self.target_residues = residues;
         self.target = Some(selection);
         Ok(())
     }
@@ -118,7 +118,7 @@ impl Session {
             .topology
             .build_selection(&residues)
             .map_err(SessionError::Invalid)?;
-        self.binder_residues = selection.residue_indices.clone();
+        self.binder_residues = residues;
         self.binder = Some(selection);
         Ok(())
     }

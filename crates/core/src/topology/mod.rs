@@ -474,27 +474,22 @@ impl Topology {
         (indices, offsets)
     }
 
-    /// Atoms of the given residues, grouped contiguously by residue (deduplicating repeated residue indices).
+    /// Atoms of the given residues, grouped by residue.
     pub fn build_selection(&self, residue_indices: &[usize]) -> Result<AtomSelection, String> {
         let mut atom_indices = Vec::new();
         let mut residue_offsets = Vec::with_capacity(residue_indices.len() + 1);
-        let mut unique_residue_indices = Vec::with_capacity(residue_indices.len());
         let mut residue_labels = Vec::with_capacity(residue_indices.len());
-        let mut seen = std::collections::HashSet::with_capacity(residue_indices.len());
         for &r in residue_indices {
             self.check_residue(r)?;
-            if seen.insert(r) {
-                residue_offsets.push(atom_indices.len());
-                atom_indices.extend(self.residue_range(r));
-                unique_residue_indices.push(r);
-                residue_labels.push(self.residue_labels[r].clone());
-            }
+            residue_offsets.push(atom_indices.len());
+            atom_indices.extend(self.residue_range(r));
+            residue_labels.push(self.residue_labels[r].clone());
         }
         residue_offsets.push(atom_indices.len());
         Ok(AtomSelection {
             atom_indices,
             residue_offsets,
-            residue_indices: unique_residue_indices,
+            residue_indices: residue_indices.to_vec(),
             residue_labels,
         })
     }
@@ -506,8 +501,10 @@ impl Topology {
     ) -> Result<AtomSelection, String> {
         self.check_atoms(&atom_indices)?;
         let sorted: std::collections::BTreeSet<usize> = atom_indices.into_iter().collect();
-        let canonical_atoms: Vec<usize> = sorted.into_iter().collect();
+        Ok(self.group_canonical_atoms(sorted.into_iter().collect()))
+    }
 
+    pub(crate) fn group_canonical_atoms(&self, canonical_atoms: Vec<usize>) -> AtomSelection {
         let atom_res = self.atom_residue_indices();
         let mut residue_offsets = Vec::new();
         let mut residue_indices = Vec::new();
@@ -523,12 +520,12 @@ impl Topology {
             }
         }
         residue_offsets.push(canonical_atoms.len());
-        Ok(AtomSelection {
+        AtomSelection {
             atom_indices: canonical_atoms,
             residue_offsets,
             residue_indices,
             residue_labels,
-        })
+        }
     }
 
     /// Atoms of the given residues, as one flat list.

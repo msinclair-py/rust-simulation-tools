@@ -34,18 +34,19 @@ pub enum StringField {
     Type,
 }
 
-/// String matching pattern (supports * and ? globs).
-#[derive(Debug, Clone)]
-pub enum StringPattern {
-    Exact(String),
-    Glob(String),
-}
-
+/// Compiled atom inside a glob pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GlobAtom {
+pub enum GlobAtom {
     Star,
     Question,
     Literal(char),
+}
+
+/// String matching pattern (supports `*`, `?`, and `\`-escaped literals).
+#[derive(Debug, Clone)]
+pub enum StringPattern {
+    Exact(String),
+    Glob(Vec<GlobAtom>),
 }
 
 fn parse_unquoted_atoms(raw: &str) -> Vec<GlobAtom> {
@@ -73,7 +74,7 @@ impl StringPattern {
             .iter()
             .any(|a| matches!(a, GlobAtom::Star | GlobAtom::Question))
         {
-            StringPattern::Glob(raw.to_string())
+            StringPattern::Glob(atoms)
         } else {
             let exact: String = atoms
                 .into_iter()
@@ -94,9 +95,8 @@ impl StringPattern {
     }
 }
 
-/// Simple glob matcher supporting `*`, `?`, and `\`-escaped literals.
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let pat = parse_unquoted_atoms(pattern);
+/// Simple glob matcher over pre-compiled [`GlobAtom`] tokens.
+fn glob_match(pat: &[GlobAtom], text: &str) -> bool {
     let txt: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0, 0);
     let (mut star_pi, mut star_ti) = (usize::MAX, 0);
@@ -210,23 +210,26 @@ mod tests {
 
     #[test]
     fn test_glob_exact() {
-        assert!(glob_match("CA", "CA"));
-        assert!(!glob_match("CA", "CB"));
+        let pat = StringPattern::from_unquoted("CA");
+        assert!(pat.matches("CA"));
+        assert!(!pat.matches("CB"));
     }
 
     #[test]
     fn test_glob_star() {
-        assert!(glob_match("C*", "CA"));
-        assert!(glob_match("C*", "CB"));
-        assert!(glob_match("C*", "C"));
-        assert!(!glob_match("C*", "NA"));
+        let pat = StringPattern::from_unquoted("C*");
+        assert!(pat.matches("CA"));
+        assert!(pat.matches("CB"));
+        assert!(pat.matches("C"));
+        assert!(!pat.matches("NA"));
     }
 
     #[test]
     fn test_glob_question() {
-        assert!(glob_match("C?", "CA"));
-        assert!(!glob_match("C?", "C"));
-        assert!(!glob_match("C?", "CAB"));
+        let pat = StringPattern::from_unquoted("C?");
+        assert!(pat.matches("CA"));
+        assert!(!pat.matches("C"));
+        assert!(!pat.matches("CAB"));
     }
 
     #[test]
