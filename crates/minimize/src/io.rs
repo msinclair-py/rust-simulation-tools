@@ -121,36 +121,6 @@ pub fn minimize_file(
     )
 }
 
-/// Write minimized coordinates to an inpcrd file.
-///
-/// Uses the `rst_core` inpcrd writer to produce a properly formatted AMBER
-/// restart file.  Coordinates and box dimensions must be in Angstroms.
-///
-/// # Arguments
-///
-/// * `path` - Destination file path.
-/// * `positions` - Atomic coordinates as `[x, y, z]` triples in Angstroms.
-/// * `box_dims` - Optional periodic box dimensions `[x, y, z]` in Angstroms.
-/// * `title` - Title line for the file header.
-///
-/// # Errors
-///
-/// Returns `Err(String)` if the file cannot be created or written.
-pub fn write_minimized_coords(
-    path: &Path,
-    positions: &[[f64; 3]],
-    box_dims: Option<[f64; 3]>,
-    title: &str,
-) -> Result<(), String> {
-    let data = Inpcrd {
-        title: title.to_string(),
-        positions: positions.to_vec(),
-        box_dimensions: box_dims,
-        box_angles: None, // defaults to [90, 90, 90] in the writer
-    };
-    write_inpcrd(&data, path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,11 +130,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("failed to create temp dir");
         let path = dir.path().join("roundtrip.inpcrd");
 
-        let positions = vec![[1.1234567, 2.2345678, 3.3456789], [4.0, 5.0, 6.0]];
-        let box_dims = Some([50.0, 60.0, 70.0]);
+        let data = Inpcrd {
+            title: "roundtrip test".to_string(),
+            positions: vec![[1.1234567, 2.2345678, 3.3456789], [4.0, 5.0, 6.0]],
+            box_dimensions: Some([50.0, 60.0, 70.0]),
+            box_angles: None,
+        };
 
-        write_minimized_coords(&path, &positions, box_dims, "roundtrip test")
-            .expect("write failed");
+        write_inpcrd(&data, &path).expect("write failed");
 
         let crd = parse_inpcrd(&path).expect("read failed");
         assert_eq!(crd.positions.len(), 2);

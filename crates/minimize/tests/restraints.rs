@@ -1,7 +1,7 @@
+use rst_core::amber::inpcrd::{write_inpcrd, Inpcrd};
 use rst_core::selection::{select_full, Selection, SubsetSelection};
 use rst_core::topology::{Atom, Bond, BondType, LjTable, Topology, TopologyBuilder};
 use rst_minimize::config::MinimizeConfig;
-use rst_minimize::io::write_minimized_coords;
 use rst_minimize::minimizer::minimize;
 use rst_minimize::{minimize_file, MinimizeFileError};
 
@@ -212,7 +212,16 @@ fn positive_restraint_weight_with_invalid_out_of_range_or_empty_selection_errors
     // Verify minimize_file surfaces MinimizeFileError::Minimize on empty restraint selection
     let dir = tempfile::tempdir().unwrap();
     let inpcrd = dir.path().join("in.inpcrd");
-    write_minimized_coords(&inpcrd, &initial, None, "test").unwrap();
+    write_inpcrd(
+        &Inpcrd {
+            title: "test".to_string(),
+            positions: initial.clone(),
+            box_dimensions: None,
+            box_angles: None,
+        },
+        &inpcrd,
+    )
+    .unwrap();
     let bad_file_cfg = MinimizeConfig {
         max_cycles: 5,
         restraints: Some(SubsetSelection::Expr("resname NONEXISTENT".into())),

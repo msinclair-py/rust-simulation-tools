@@ -6,13 +6,13 @@
 //! molecule, plus its share of the SA non-polar term.
 
 use crate::binding::{BindingModel, BindingSpec, SolvationMethod};
-use crate::gb_energy::GbParams;
-use crate::sa_energy::{compute_sa_energy_with_model, SaParams};
-use crate::subsystem::{extract_coords, CovalentCutWarning, PartnerSubsystem};
+use crate::gb_energy::{GbEnergy, GbParams};
+use crate::sa_energy::{SaEnergy, SaParams};
+use crate::subsystem::{CovalentCutWarning, PartnerSubsystem};
 use crate::MmpbsaError;
 use rst_core::selection::SubsetSelection;
 use rst_core::topology::Topology;
-use rst_mm::nonbonded;
+use rst_mm::{nonbonded, MmModel};
 
 /// Per-residue energy contributions to binding.
 #[derive(Debug, Clone)]
@@ -133,26 +133,51 @@ fn assemble_contributions(
         .collect()
 }
 
-pub(crate) fn decompose_model_frame(
-    model: &BindingModel,
-    coords: &[[f64; 3]],
-) -> Result<DecompositionResult, MmpbsaError> {
-    let gb_params = match &model.solvation_method {
-        SolvationMethod::GB(gb) => gb,
-        SolvationMethod::PB(_) => return Err(MmpbsaError::DecompositionRequiresGb),
-    };
+pub(crate) struct FrameDecompositionInputs<'a> {
+    pub complex_top: &'a Topology,
+    pub complex_mm: &'a MmModel,
+    pub complex_coords: &'a [[f64; 3]],
+    pub complex_gb: GbEnergy,
+    pub receptor_gb: GbEnergy,
+    pub ligand_gb: GbEnergy,
+    pub complex_sa: SaEnergy,
+    pub receptor_sa: SaEnergy,
+    pub ligand_sa: SaEnergy,
+    pub receptor: &'a PartnerSubsystem,
+    pub ligand: &'a PartnerSubsystem,
+    pub source_residue_labels: &'a [String],
+    pub gb_params: &'a GbParams,
+    pub sa_params: &'a SaParams,
+    pub warnings: &'a [CovalentCutWarning],
+}
 
-    let complex_coords = model.sub.extract_frame_coords(coords)?;
-    let effective_complex_top = &model.sub.topology;
-    let rec_sel = &model.sub.receptor.sel;
-    let lig_sel = &model.sub.ligand.sel;
+pub(crate) fn decompose_from_inputs(inputs: FrameDecompositionInputs<'_>) -> DecompositionResult {
+    let FrameDecompositionInputs {
+        complex_top,
+        complex_mm: mm,
+        complex_coords,
+        complex_gb,
+        receptor_gb: rec_gb,
+        ligand_gb: lig_gb,
+        complex_sa,
+        receptor_sa: rec_sa,
+        ligand_sa: lig_sa,
+        receptor,
+        ligand,
+        source_residue_labels,
+        gb_params,
+        sa_params,
+        warnings,
+    } = inputs;
 
-    let atom_res = effective_complex_top.atom_residue_indices();
-    let mm = &model.mm_complex;
-    let q = effective_complex_top.charges();
+    let rec_sel = &receptor.sel;
+    let lig_sel = &ligand.sel;
 
-    let mut rec_terms = vec![ResidueTerms::default(); effective_complex_top.n_residues()];
-    let mut lig_terms = vec![ResidueTerms::default(); effective_complex_top.n_residues()];
+    let atom_res = complex_top.atom_residue_indices();
+    let q = complex_top.charges();
+
+    let mut rec_terms = vec![ResidueTerms::default(); complex_top.n_residues()];
+    let mut lig_terms = vec![ResidueTerms::default(); complex_top.n_residues()];
 
     // Accumulate pairwise vdW + elec per partner residue (kept separate so even an
     // intra-residue covalent split under allow_covalent_cuts=true never double-counts).
@@ -166,8 +191,7 @@ pub(crate) fn decompose_model_frame(
             if r2 < nonbonded::MIN_R2 {
                 continue;
             }
-            let (vdw_e, elec_e, _) =
-                nonbonded::pair(effective_complex_top, mm, ri, li, r2, scaling);
+            let (vdw_e, elec_e, _) = nonbonded::pair(complex_top, mm, ri, li, r2, scaling);
 
             let res_ri = atom_res[ri];
             let res_li = atom_res[li];
@@ -177,14 +201,6 @@ pub(crate) fn decompose_model_frame(
             lig_terms[res_li].elec += elec_e * 0.5;
         }
     }
-
-    let rec_coords = extract_coords(&complex_coords, &rec_sel.atom_indices);
-    let lig_coords = extract_coords(&complex_coords, &lig_sel.atom_indices);
-
-    let complex_gb =
-        crate::gb_energy::compute_gb_energy(effective_complex_top, &complex_coords, gb_params);
-    let rec_gb = crate::gb_energy::compute_gb_energy(&model.receptor_top, &rec_coords, gb_params);
-    let lig_gb = crate::gb_energy::compute_gb_energy(&model.ligand_top, &lig_coords, gb_params);
 
     let total_delta_gb = complex_gb.total - rec_gb.total - lig_gb.total;
     let dielectric_factor =
@@ -216,33 +232,20 @@ pub(crate) fn decompose_model_frame(
         distribute_gb(&lig_sel.atom_indices, &lig_gb_weights, &mut lig_terms);
     }
 
-    let complex_sa =
-        compute_sa_energy_with_model(&model.sasa_complex, &complex_coords, &model.sa_params);
-    let rec_sa = compute_sa_energy_with_model(&model.sasa_receptor, &rec_coords, &model.sa_params);
-    let lig_sa = compute_sa_energy_with_model(&model.sasa_ligand, &lig_coords, &model.sa_params);
-
     let distribute_sa = |atoms: &[usize], sub_sasa: &[f64], terms: &mut [ResidueTerms]| {
         for (local_i, &global_i) in atoms.iter().enumerate() {
             let delta_sasa = complex_sa.per_atom_sasa[global_i] - sub_sasa[local_i];
-            terms[atom_res[global_i]].sa += model.sa_params.surface_tension * delta_sasa;
+            terms[atom_res[global_i]].sa += sa_params.surface_tension * delta_sasa;
         }
     };
     distribute_sa(&rec_sel.atom_indices, &rec_sa.per_atom_sasa, &mut rec_terms);
     distribute_sa(&lig_sel.atom_indices, &lig_sa.per_atom_sasa, &mut lig_terms);
 
-    Ok(DecompositionResult {
-        receptor_residues: assemble_contributions(
-            &model.sub.receptor,
-            &model.source_residue_labels,
-            &rec_terms,
-        ),
-        ligand_residues: assemble_contributions(
-            &model.sub.ligand,
-            &model.source_residue_labels,
-            &lig_terms,
-        ),
-        warnings: model.sub.warnings.clone(),
-    })
+    DecompositionResult {
+        receptor_residues: assemble_contributions(receptor, source_residue_labels, &rec_terms),
+        ligand_residues: assemble_contributions(ligand, source_residue_labels, &lig_terms),
+        warnings: warnings.to_vec(),
+    }
 }
 
 #[cfg(test)]

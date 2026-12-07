@@ -138,6 +138,45 @@ pub(crate) struct PartnerSubsystem {
     pub residues: Vec<MappedResidue>,
 }
 
+/// Remapped receptor/ligand selections and coordinate-slicing metadata for a
+/// prepared complex subsystem (without owning the [`Topology`]).
+pub(crate) struct ComplexLayout {
+    pub source_n_atoms: usize,
+    pub complex_n_atoms: usize,
+    /// `None` when the stripped complex covers all atoms in the input topology.
+    pub complex_atom_indices: Option<Vec<usize>>,
+    pub receptor: PartnerSubsystem,
+    pub ligand: PartnerSubsystem,
+    pub warnings: Vec<CovalentCutWarning>,
+}
+
+impl ComplexLayout {
+    /// Extract complex coordinates from `coords`.
+    ///
+    /// Accepts either full-topology coordinates (`coords.len() == source_n_atoms`)
+    /// or pre-sliced complex coordinates (`coords.len() == complex_n_atoms`,
+    /// such as [`crate::binding::BindingResult::last_frame_coords`]).
+    pub fn extract_frame_coords(
+        &self,
+        coords: &[[f64; 3]],
+    ) -> Result<Vec<[f64; 3]>, SubsystemError> {
+        if coords.len() == self.source_n_atoms {
+            Ok(match &self.complex_atom_indices {
+                Some(indices) => extract_coords(coords, indices),
+                None => coords.to_vec(),
+            })
+        } else if coords.len() == self.complex_n_atoms {
+            Ok(coords.to_vec())
+        } else {
+            Err(SubsystemError::ComplexCoordinateCountMismatch {
+                got: coords.len(),
+                source_atoms: self.source_n_atoms,
+                complex_atoms: self.complex_n_atoms,
+            })
+        }
+    }
+}
+
 /// Extracted complex sub-topology and remapped receptor/ligand selections
 /// after stripping explicit water and mobile ions.
 pub(crate) struct ComplexSubsystem {
@@ -164,29 +203,21 @@ impl ComplexSubsystem {
         Ok((receptor_top, ligand_top))
     }
 
-    /// Extract complex coordinates from `coords`.
-    ///
-    /// Accepts either full-topology coordinates (`coords.len() == source_n_atoms`)
-    /// or pre-sliced complex coordinates (`coords.len() == self.topology.n_atoms()`,
-    /// such as [`crate::binding::BindingResult::last_frame_coords`]).
-    pub fn extract_frame_coords(
-        &self,
-        coords: &[[f64; 3]],
-    ) -> Result<Vec<[f64; 3]>, SubsystemError> {
-        if coords.len() == self.source_n_atoms {
-            Ok(match &self.complex_atom_indices {
-                Some(indices) => extract_coords(coords, indices),
-                None => coords.to_vec(),
-            })
-        } else if coords.len() == self.topology.n_atoms() {
-            Ok(coords.to_vec())
-        } else {
-            Err(SubsystemError::ComplexCoordinateCountMismatch {
-                got: coords.len(),
-                source_atoms: self.source_n_atoms,
-                complex_atoms: self.topology.n_atoms(),
-            })
-        }
+    /// Consume this subsystem into `(complex_top, receptor_top, ligand_top, layout)`.
+    pub fn into_parts(
+        self,
+    ) -> Result<(Topology, Topology, Topology, ComplexLayout), SubsystemError> {
+        let (receptor_top, ligand_top) = self.partner_topologies()?;
+        let complex_n_atoms = self.topology.n_atoms();
+        let layout = ComplexLayout {
+            source_n_atoms: self.source_n_atoms,
+            complex_n_atoms,
+            complex_atom_indices: self.complex_atom_indices,
+            receptor: self.receptor,
+            ligand: self.ligand,
+            warnings: self.warnings,
+        };
+        Ok((self.topology, receptor_top, ligand_top, layout))
     }
 }
 

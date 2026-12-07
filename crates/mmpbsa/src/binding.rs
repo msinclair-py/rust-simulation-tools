@@ -6,12 +6,12 @@
 //! For each frame, computes MM energy, GB polar solvation, and SA non-polar
 //! solvation for the complex, receptor, and ligand subsystems.
 
-use crate::decomposition::DecompositionResult;
-use crate::gb_energy::{compute_gb_energy, GbParams};
+use crate::decomposition::{decompose_from_inputs, DecompositionResult, FrameDecompositionInputs};
+use crate::gb_energy::{compute_gb_energy, GbEnergy, GbParams};
 use crate::pb_energy::{compute_pb_energy, PbParams};
-use crate::sa_energy::{compute_sa_energy_with_model, SaParams};
+use crate::sa_energy::{compute_sa_energy_with_model, SaEnergy, SaParams};
 use crate::subsystem::{
-    build_complex_subsystem_targets, extract_coords, ComplexSubsystem, CovalentCutWarning,
+    build_complex_subsystem_targets, extract_coords, ComplexLayout, CovalentCutWarning,
 };
 use crate::MmpbsaError;
 use rayon::prelude::*;
@@ -21,7 +21,7 @@ pub use rst_core::trajectory::TrajectoryFormat;
 use rst_core::trajectory::{FrameRange, TrajectoryReader};
 use rst_core::wrapping::reimage_frame;
 use rst_mm::MmModel;
-use rst_sasa::SasaModel;
+use rst_sasa::{SasaConfig, SasaModel};
 use std::path::Path;
 
 /// Solvation method selection for polar solvation energy.
@@ -123,6 +123,46 @@ pub struct TrajectoryOptions {
     pub range: FrameRange,
 }
 
+/// Prebuilt topology, MM, and SASA evaluators for a single subsystem
+/// (complex, receptor, or ligand).
+struct PreparedSubsystem {
+    topology: Topology,
+    mm: MmModel,
+    sasa: SasaModel,
+}
+
+impl PreparedSubsystem {
+    fn new(topology: Topology, sasa_cfg: SasaConfig) -> Self {
+        let mm = MmModel::new(&topology);
+        let sasa = SasaModel::from_radii(topology.radii(), sasa_cfg);
+        Self { topology, mm, sasa }
+    }
+
+    fn evaluate(
+        &self,
+        coords: &[[f64; 3]],
+        solvation_method: &SolvationMethod,
+        sa_params: &SaParams,
+    ) -> SubsystemEnergy {
+        let mm = self.mm.energy(&self.topology, coords);
+        let polar = compute_polar_energy(&self.topology, coords, solvation_method);
+        let sa = self.compute_sa(coords, sa_params);
+        SubsystemEnergy {
+            mm: mm.total(),
+            polar,
+            sa: sa.total,
+        }
+    }
+
+    fn compute_gb(&self, coords: &[[f64; 3]], gb_params: &GbParams) -> GbEnergy {
+        compute_gb_energy(&self.topology, coords, gb_params)
+    }
+
+    fn compute_sa(&self, coords: &[[f64; 3]], sa_params: &SaParams) -> SaEnergy {
+        compute_sa_energy_with_model(&self.sasa, coords, sa_params)
+    }
+}
+
 /// Prepared MM-PBSA/GBSA binding model.
 ///
 /// Owns the stripped complex, receptor, and ligand [`Topology`] instances along
@@ -130,18 +170,13 @@ pub struct TrajectoryOptions {
 /// evaluation, trajectory evaluation, and per-residue decomposition share the
 /// same prepared subsystems without rebuilding them per frame.
 pub struct BindingModel {
-    pub(crate) sub: ComplexSubsystem,
-    pub(crate) receptor_top: Topology,
-    pub(crate) ligand_top: Topology,
-    pub(crate) source_residue_labels: Vec<String>,
-    pub(crate) mm_complex: MmModel,
-    pub(crate) mm_receptor: MmModel,
-    pub(crate) mm_ligand: MmModel,
-    pub(crate) sasa_complex: SasaModel,
-    pub(crate) sasa_receptor: SasaModel,
-    pub(crate) sasa_ligand: SasaModel,
-    pub(crate) solvation_method: SolvationMethod,
-    pub(crate) sa_params: SaParams,
+    layout: ComplexLayout,
+    source_residue_labels: Vec<String>,
+    complex: PreparedSubsystem,
+    receptor: PreparedSubsystem,
+    ligand: PreparedSubsystem,
+    solvation_method: SolvationMethod,
+    sa_params: SaParams,
 }
 
 impl BindingModel {
@@ -153,44 +188,35 @@ impl BindingModel {
         spec: &BindingSpec,
         ref_coords: Option<&[[f64; 3]]>,
     ) -> Result<Self, MmpbsaError> {
-        let sub = build_complex_subsystem_targets(
+        let (complex_sub_top, receptor_top, ligand_top, layout) = build_complex_subsystem_targets(
             complex_top,
             &spec.receptor,
             &spec.ligand,
             ref_coords,
             spec.allow_covalent_cuts,
-        )?;
-        let (receptor_top, ligand_top) = sub.partner_topologies()?;
+        )?
+        .into_parts()?;
 
         log::info!(
             "Complex: {} atoms, Receptor: {} atoms ({} residues), Ligand: {} atoms ({} residues)",
-            sub.topology.n_atoms(),
+            complex_sub_top.n_atoms(),
             receptor_top.n_atoms(),
-            sub.receptor.residues.len(),
+            layout.receptor.residues.len(),
             ligand_top.n_atoms(),
-            sub.ligand.residues.len(),
+            layout.ligand.residues.len(),
         );
 
-        let mm_complex = MmModel::new(&sub.topology);
-        let mm_receptor = MmModel::new(&receptor_top);
-        let mm_ligand = MmModel::new(&ligand_top);
-
         let sasa_cfg = spec.sa_params.sasa_config();
-        let sasa_complex = SasaModel::from_radii(sub.topology.radii(), sasa_cfg);
-        let sasa_receptor = SasaModel::from_radii(receptor_top.radii(), sasa_cfg);
-        let sasa_ligand = SasaModel::from_radii(ligand_top.radii(), sasa_cfg);
+        let complex = PreparedSubsystem::new(complex_sub_top, sasa_cfg);
+        let receptor = PreparedSubsystem::new(receptor_top, sasa_cfg);
+        let ligand = PreparedSubsystem::new(ligand_top, sasa_cfg);
 
         Ok(Self {
-            sub,
-            receptor_top,
-            ligand_top,
+            layout,
             source_residue_labels: complex_top.residue_labels().to_vec(),
-            mm_complex,
-            mm_receptor,
-            mm_ligand,
-            sasa_complex,
-            sasa_receptor,
-            sasa_ligand,
+            complex,
+            receptor,
+            ligand,
             solvation_method: spec.solvation_method.clone(),
             sa_params: spec.sa_params.clone(),
         })
@@ -198,31 +224,31 @@ impl BindingModel {
 
     /// Stripped complex topology (solute atoms only).
     pub fn complex_topology(&self) -> &Topology {
-        &self.sub.topology
+        &self.complex.topology
     }
 
     /// Stripped receptor topology.
     pub fn receptor_topology(&self) -> &Topology {
-        &self.receptor_top
+        &self.receptor.topology
     }
 
     /// Stripped ligand topology.
     pub fn ligand_topology(&self) -> &Topology {
-        &self.ligand_top
+        &self.ligand.topology
     }
 
     /// Covalent-cut boundary warnings emitted during subsystem construction.
     pub fn warnings(&self) -> &[CovalentCutWarning] {
-        &self.sub.warnings
+        &self.layout.warnings
     }
 
     /// Evaluate binding energy for a single frame.
     ///
     /// Accepts either full-topology coordinates or pre-sliced complex coordinates.
     pub fn evaluate_frame(&self, coords: &[[f64; 3]]) -> Result<FrameEnergy, MmpbsaError> {
-        let complex_coords = self.sub.extract_frame_coords(coords)?;
+        let complex_coords = self.layout.extract_frame_coords(coords)?;
         let mut frame = self.evaluate_complex_coords(&complex_coords);
-        frame.warnings = self.sub.warnings.clone();
+        frame.warnings = self.layout.warnings.clone();
         Ok(frame)
     }
 
@@ -231,69 +257,53 @@ impl BindingModel {
     /// Returns [`MmpbsaError::DecompositionRequiresGb`] if this model is
     /// configured with PB solvation.
     pub fn decompose_frame(&self, coords: &[[f64; 3]]) -> Result<DecompositionResult, MmpbsaError> {
-        crate::decomposition::decompose_model_frame(self, coords)
+        let gb_params = match &self.solvation_method {
+            SolvationMethod::GB(gb) => gb,
+            SolvationMethod::PB(_) => return Err(MmpbsaError::DecompositionRequiresGb),
+        };
+
+        let complex_coords = self.layout.extract_frame_coords(coords)?;
+        let rec_coords = extract_coords(&complex_coords, &self.layout.receptor.sel.atom_indices);
+        let lig_coords = extract_coords(&complex_coords, &self.layout.ligand.sel.atom_indices);
+
+        let inputs = FrameDecompositionInputs {
+            complex_top: &self.complex.topology,
+            complex_mm: &self.complex.mm,
+            complex_coords: &complex_coords,
+            complex_gb: self.complex.compute_gb(&complex_coords, gb_params),
+            receptor_gb: self.receptor.compute_gb(&rec_coords, gb_params),
+            ligand_gb: self.ligand.compute_gb(&lig_coords, gb_params),
+            complex_sa: self.complex.compute_sa(&complex_coords, &self.sa_params),
+            receptor_sa: self.receptor.compute_sa(&rec_coords, &self.sa_params),
+            ligand_sa: self.ligand.compute_sa(&lig_coords, &self.sa_params),
+            receptor: &self.layout.receptor,
+            ligand: &self.layout.ligand,
+            source_residue_labels: &self.source_residue_labels,
+            gb_params,
+            sa_params: &self.sa_params,
+            warnings: &self.layout.warnings,
+        };
+        Ok(decompose_from_inputs(inputs))
     }
 
     fn evaluate_complex_coords(&self, complex_coords: &[[f64; 3]]) -> FrameEnergy {
-        let r_coords = extract_coords(complex_coords, &self.sub.receptor.sel.atom_indices);
-        let l_coords = extract_coords(complex_coords, &self.sub.ligand.sel.atom_indices);
+        let r_coords = extract_coords(complex_coords, &self.layout.receptor.sel.atom_indices);
+        let l_coords = extract_coords(complex_coords, &self.layout.ligand.sel.atom_indices);
 
         let (complex_e, (receptor_e, ligand_e)) = rayon::join(
             || {
-                let c_mm = self.mm_complex.energy(&self.sub.topology, complex_coords);
-                let c_polar = compute_polar_energy(
-                    &self.sub.topology,
-                    complex_coords,
-                    &self.solvation_method,
-                );
-                let c_sa = compute_sa_energy_with_model(
-                    &self.sasa_complex,
-                    complex_coords,
-                    &self.sa_params,
-                );
-                SubsystemEnergy {
-                    mm: c_mm.total(),
-                    polar: c_polar,
-                    sa: c_sa.total,
-                }
+                self.complex
+                    .evaluate(complex_coords, &self.solvation_method, &self.sa_params)
             },
             || {
                 rayon::join(
                     || {
-                        let r_mm = self.mm_receptor.energy(&self.receptor_top, &r_coords);
-                        let r_polar = compute_polar_energy(
-                            &self.receptor_top,
-                            &r_coords,
-                            &self.solvation_method,
-                        );
-                        let r_sa = compute_sa_energy_with_model(
-                            &self.sasa_receptor,
-                            &r_coords,
-                            &self.sa_params,
-                        );
-                        SubsystemEnergy {
-                            mm: r_mm.total(),
-                            polar: r_polar,
-                            sa: r_sa.total,
-                        }
+                        self.receptor
+                            .evaluate(&r_coords, &self.solvation_method, &self.sa_params)
                     },
                     || {
-                        let l_mm = self.mm_ligand.energy(&self.ligand_top, &l_coords);
-                        let l_polar = compute_polar_energy(
-                            &self.ligand_top,
-                            &l_coords,
-                            &self.solvation_method,
-                        );
-                        let l_sa = compute_sa_energy_with_model(
-                            &self.sasa_ligand,
-                            &l_coords,
-                            &self.sa_params,
-                        );
-                        SubsystemEnergy {
-                            mm: l_mm.total(),
-                            polar: l_polar,
-                            sa: l_sa.total,
-                        }
+                        self.ligand
+                            .evaluate(&l_coords, &self.solvation_method, &self.sa_params)
                     },
                 )
             },
@@ -357,7 +367,7 @@ impl BindingModel {
             ..traj.range
         };
         let mut reader =
-            TrajectoryReader::open(trajectory_path, traj.format, self.sub.source_n_atoms)
+            TrajectoryReader::open(trajectory_path, traj.format, self.layout.source_n_atoms)
                 .map_err(MmpbsaError::TrajectoryIo)?;
         let iter = reader
             .frames(range)
@@ -385,9 +395,9 @@ impl BindingModel {
 
         for item in frames_iter {
             let (raw_coords, box_dims) = item?;
-            let mut coords = self.sub.extract_frame_coords(&raw_coords)?;
+            let mut coords = self.layout.extract_frame_coords(&raw_coords)?;
             if let Some(box_dims) = box_dims {
-                reimage_frame(&mut coords, self.sub.topology.bonds(), box_dims);
+                reimage_frame(&mut coords, self.complex.topology.bonds(), box_dims);
             }
             last_frame_coords = coords.clone();
             batch.push(coords);
@@ -456,7 +466,7 @@ impl BindingModel {
             std_delta_sa,
             sem_delta_total,
             last_frame_coords,
-            warnings: self.sub.warnings.clone(),
+            warnings: self.layout.warnings.clone(),
         })
     }
 }

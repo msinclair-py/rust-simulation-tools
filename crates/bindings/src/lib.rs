@@ -810,6 +810,17 @@ struct PyFingerprintSession {
     inner: FingerprintSession,
 }
 
+fn extract_selection_and_coords(
+    selection: &Bound<'_, PyAny>,
+    coordinates: Option<PyReadonlyArray2<'_, f64>>,
+) -> PyResult<(SubsetSelection, Option<Vec<[f64; 3]>>)> {
+    let target = extract_atom_target(selection, "selection")?;
+    let coords = coordinates
+        .map(|c| try_array2_to_coords(&c.as_array(), "coordinates"))
+        .transpose()?;
+    Ok((target, coords))
+}
+
 #[pymethods]
 impl PyFingerprintSession {
     #[new]
@@ -818,8 +829,6 @@ impl PyFingerprintSession {
         let dcd = dcd_path.map(std::path::Path::new);
         let inner = if let Ok(t) = topology.extract::<PyRef<PyTopology>>() {
             FingerprintSession::from_topology(t.inner.clone(), dcd).map_err(session_err)?
-        } else if let Ok(path) = topology.extract::<&str>() {
-            FingerprintSession::open(path, dcd).map_err(session_err)?
         } else if let Ok(path) = topology.extract::<std::path::PathBuf>() {
             FingerprintSession::open(path, dcd).map_err(session_err)?
         } else {
@@ -850,10 +859,7 @@ impl PyFingerprintSession {
         selection: &Bound<'_, PyAny>,
         coordinates: Option<PyReadonlyArray2<'_, f64>>,
     ) -> PyResult<()> {
-        let target = extract_atom_target(selection, "selection")?;
-        let coords = coordinates
-            .map(|c| try_array2_to_coords(&c.as_array(), "coordinates"))
-            .transpose()?;
+        let (target, coords) = extract_selection_and_coords(selection, coordinates)?;
         self.inner
             .set_target_selection(&target, coords.as_deref())
             .map_err(session_err)
@@ -865,10 +871,7 @@ impl PyFingerprintSession {
         selection: &Bound<'_, PyAny>,
         coordinates: Option<PyReadonlyArray2<'_, f64>>,
     ) -> PyResult<()> {
-        let binder = extract_atom_target(selection, "selection")?;
-        let coords = coordinates
-            .map(|c| try_array2_to_coords(&c.as_array(), "coordinates"))
-            .transpose()?;
+        let (binder, coords) = extract_selection_and_coords(selection, coordinates)?;
         self.inner
             .set_binder_selection(&binder, coords.as_deref())
             .map_err(session_err)
