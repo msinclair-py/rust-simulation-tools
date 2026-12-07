@@ -33,7 +33,7 @@ use rst_tleap::IonCount;
 use rst_minimize::config::MinimizeConfig;
 use rst_minimize::force::EnergyComponents;
 use rst_minimize::minimizer;
-use rst_minimize::{minimize_file, MinimizeFileError};
+use rst_minimize::{minimize_with_options, CoordinatesInput, MinimizeFileError, TopologyInput};
 
 use rst_mmpbsa::binding::{self, BindingSpec, SolvationMethod, TrajectoryOptions};
 use rst_mmpbsa::decomposition;
@@ -2555,6 +2555,11 @@ struct PyMinimizeResult {
 #[pymethods]
 impl PyMinimizeResult {
     #[getter]
+    fn positions<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        coords_to_array2(&self.inner.positions).to_pyarray(py)
+    }
+
+    #[getter]
     fn final_energy(&self) -> f64 {
         self.inner.final_energy
     }
@@ -2589,77 +2594,132 @@ impl PyMinimizeResult {
     }
 }
 
-/// Shared by `minimize` and `minimize_topology`: config default, error mapping.
-fn run_minimize_file(
-    topology: &Topology,
-    inpcrd_path: &str,
+fn extract_box_dimensions(obj: &Bound<'_, PyAny>) -> PyResult<[f64; 3]> {
+    if let Ok(arr) = obj.extract::<[f64; 3]>() {
+        return Ok(arr);
+    }
+    if let Ok(v) = obj.extract::<Vec<f64>>() {
+        if v.len() == 3 {
+            return Ok([v[0], v[1], v[2]]);
+        }
+        return Err(PyValueError::new_err(format!(
+            "box_dimensions must have length 3, got {}",
+            v.len()
+        )));
+    }
+    Err(PyValueError::new_err(
+        "box_dimensions must be a 3-element sequence (lx, ly, lz) in Angstroms",
+    ))
+}
+
+/// Shared translation layer for `minimize` and `minimize_topology`.
+fn run_minimize(
+    topology: &Bound<'_, PyAny>,
+    coordinates: &Bound<'_, PyAny>,
     config: Option<&PyMinimizeConfig>,
-    output: Option<&str>,
+    output: Option<&std::path::Path>,
+    box_dimensions: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyMinimizeResult> {
+    let topo_ref = topology.extract::<PyRef<PyTopology>>().ok();
+    let topo_path = if topo_ref.is_none() {
+        Some(topology.extract::<std::path::PathBuf>().map_err(|_| {
+            PyValueError::new_err("topology must be an AmberTopology object or a prmtop path")
+        })?)
+    } else {
+        None
+    };
+    let topo_input = match (&topo_ref, &topo_path) {
+        (Some(t), _) => TopologyInput::Topology(&t.inner),
+        (None, Some(p)) => TopologyInput::PrmtopPath(p.as_path()),
+        (None, None) => unreachable!(),
+    };
+
+    let coords_vec = if let Ok(arr) = coordinates.extract::<PyReadonlyArray2<f64>>() {
+        Some(try_array2_to_coords(&arr.as_array(), "coordinates")?)
+    } else {
+        None
+    };
+    let coords_path = if coords_vec.is_none() {
+        Some(coordinates.extract::<std::path::PathBuf>().map_err(|_| {
+            PyValueError::new_err(
+                "coordinates must be an (N, 3) float64 numpy array or an inpcrd path",
+            )
+        })?)
+    } else {
+        None
+    };
+    let coords_input = match (&coords_vec, &coords_path) {
+        (Some(v), _) => CoordinatesInput::Positions(v.as_slice()),
+        (None, Some(p)) => CoordinatesInput::InpcrdPath(p.as_path()),
+        (None, None) => unreachable!(),
+    };
+
+    let box_dims = box_dimensions.map(extract_box_dimensions).transpose()?;
     let cfg = config.map(|c| c.inner.clone()).unwrap_or_default();
-    minimize_file(
-        topology,
-        std::path::Path::new(inpcrd_path),
-        &cfg,
-        output.map(std::path::Path::new),
-    )
-    .map(|inner| PyMinimizeResult { inner })
-    .map_err(|e| match e {
-        MinimizeFileError::Io(m) => PyIOError::new_err(m),
-        MinimizeFileError::Minimize(m) => PyValueError::new_err(m),
-    })
+
+    minimize_with_options(topo_input, coords_input, &cfg, output, box_dims)
+        .map(|inner| PyMinimizeResult { inner })
+        .map_err(|e| match e {
+            MinimizeFileError::Io(m) => PyIOError::new_err(m),
+            MinimizeFileError::Minimize(m) => PyValueError::new_err(m),
+        })
 }
 
-/// Run energy minimization from file paths.
-///
-/// Reads the topology and coordinates, performs minimization, optionally
-/// writes the result to an output file, and returns the minimization result.
+/// Run energy minimization from an `AmberTopology` or prmtop path and either
+/// an `(N, 3)` numpy array in Å or an inpcrd path.
 ///
 /// # Arguments
-/// * `prmtop_path` - Path to an AMBER prmtop file.
-/// * `inpcrd_path` - Path to an AMBER inpcrd file.
-/// * `config` - Minimization configuration.
+/// * `topology` - An `AmberTopology` object or path to an AMBER prmtop file.
+/// * `coordinates` - An `(N, 3)` float64 numpy array in Å or path to an AMBER inpcrd/rst7 file.
+/// * `config` - Optional `MinimizeConfig`.
 /// * `output` - Optional path to write minimized coordinates (inpcrd format).
+/// * `box_dimensions` - Optional `(lx, ly, lz)` periodic box override in Å. When `None`,
+///   defaults from the inpcrd box (for file inputs) or topology box metadata (for array inputs).
 ///
 /// # Returns
-/// A `MinimizeResult` with final energy, RMS gradient, cycle count, and
-/// convergence status.
+/// A `MinimizeResult` exposing `positions` as an `(N, 3)` numpy array in Å, along with
+/// `final_energy`, `final_rms`, `cycles`, `converged`, and `energy_components`.
 #[pyfunction]
-#[pyo3(name = "minimize", signature = (prmtop_path, inpcrd_path, config=None, output=None))]
+#[pyo3(
+    name = "minimize",
+    signature = (topology, coordinates, config=None, output=None, box_dimensions=None)
+)]
 fn minimize_py(
-    prmtop_path: &str,
-    inpcrd_path: &str,
+    topology: &Bound<'_, PyAny>,
+    coordinates: &Bound<'_, PyAny>,
     config: Option<&PyMinimizeConfig>,
-    output: Option<&str>,
+    output: Option<std::path::PathBuf>,
+    box_dimensions: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyMinimizeResult> {
-    let topology = parse_prmtop(prmtop_path).map_err(PyIOError::new_err)?;
-
-    run_minimize_file(&topology, inpcrd_path, config, output)
+    run_minimize(
+        topology,
+        coordinates,
+        config,
+        output.as_deref(),
+        box_dimensions,
+    )
 }
 
-/// Run energy minimization using an existing AmberTopology object.
-///
-/// Similar to `minimize()` but accepts a pre-loaded topology instead of
-/// a file path, avoiding redundant file I/O.
-///
-/// # Arguments
-/// * `topology` - An AmberTopology object (from `read_prmtop`).
-/// * `inpcrd_path` - Path to an AMBER inpcrd file.
-/// * `config` - Minimization configuration.
-/// * `output` - Optional path to write minimized coordinates (inpcrd format).
-///
-/// # Returns
-/// A `MinimizeResult` with final energy, RMS gradient, cycle count, and
-/// convergence status.
+/// Thin alias for `minimize()`.
 #[pyfunction]
-#[pyo3(name = "minimize_topology", signature = (topology, inpcrd_path, config=None, output=None))]
+#[pyo3(
+    name = "minimize_topology",
+    signature = (topology, coordinates, config=None, output=None, box_dimensions=None)
+)]
 fn minimize_topology_py(
-    topology: &PyTopology,
-    inpcrd_path: &str,
+    topology: &Bound<'_, PyAny>,
+    coordinates: &Bound<'_, PyAny>,
     config: Option<&PyMinimizeConfig>,
-    output: Option<&str>,
+    output: Option<std::path::PathBuf>,
+    box_dimensions: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyMinimizeResult> {
-    run_minimize_file(&topology.inner, inpcrd_path, config, output)
+    run_minimize(
+        topology,
+        coordinates,
+        config,
+        output.as_deref(),
+        box_dimensions,
+    )
 }
 
 // ============================================================================

@@ -34,7 +34,7 @@ fn inpcrd_positions_and_box_are_angstrom() {
 
     let crd = parse_inpcrd(&path).unwrap();
 
-    assert_eq!(crd.n_atoms, 2);
+    assert_eq!(crd.n_atoms(), 2);
     assert_close(crd.positions[0][0], 42.5233844, 1e-9);
     assert_close(crd.positions[1][2], 67.5901161, 1e-9);
     let box_dims = crd.box_dimensions.expect("box line present");

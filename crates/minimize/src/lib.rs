@@ -15,5 +15,7 @@ mod pme;
 mod restraints;
 
 pub use config::MinimizeConfig;
-pub use io::{minimize_file, MinimizeFileError};
+pub use io::{
+    minimize_file, minimize_with_options, CoordinatesInput, MinimizeFileError, TopologyInput,
+};
 pub use minimizer::{minimize, MinimizeResult};

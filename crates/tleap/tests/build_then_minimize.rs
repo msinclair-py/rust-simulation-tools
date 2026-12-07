@@ -25,7 +25,7 @@ fn built_peptide_minimizes_in_process_from_sander_energies() {
     builder.load_protein_ff19sb().unwrap();
     let system = builder.load_pdb(&pdb).unwrap();
     let topology = builder.parameterize(&system, "peptide").unwrap();
-    let mut positions: Vec<[f64; 3]> = system.atoms.iter().map(|a| a.position).collect();
+    let positions: Vec<[f64; 3]> = system.atoms.iter().map(|a| a.position).collect();
 
     // Zero cycles: the starting energy terms are sander's for tleap's prmtop.
     let single_point = MinimizeConfig {
@@ -33,7 +33,7 @@ fn built_peptide_minimizes_in_process_from_sander_energies() {
         cutoff: 999.0,
         ..MinimizeConfig::default()
     };
-    let start = minimize(&topology, &mut positions.clone(), &mut None, &single_point)
+    let start = minimize(&topology, &positions, None, &single_point)
         .unwrap()
         .energy_components;
     for (term, ours, sander) in [
@@ -59,10 +59,10 @@ fn built_peptide_minimizes_in_process_from_sander_energies() {
         cutoff: 999.0,
         ..MinimizeConfig::default()
     };
-    let initial = minimize(&topology, &mut positions.clone(), &mut None, &single_point)
+    let initial = minimize(&topology, &positions, None, &single_point)
         .unwrap()
         .final_energy;
-    let result = minimize(&topology, &mut positions, &mut None, &config).unwrap();
+    let result = minimize(&topology, &positions, None, &config).unwrap();
     assert!(result.final_energy.is_finite());
     assert!(
         result.final_energy < initial,
