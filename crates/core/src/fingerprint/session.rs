@@ -5,8 +5,9 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::{compute_fingerprints_from_residues, PartnerData, ResidueData};
+use super::compute_fingerprints;
 use crate::amber::prmtop::parse_prmtop;
+use crate::selection::SubsetSelection;
 use crate::topology::{AtomSelection, Topology};
 use crate::trajectory::dcd::DcdReader;
 
@@ -23,6 +24,8 @@ pub enum FingerprintMode {
 pub struct FrameFingerprint {
     pub vdw: Vec<f64>,
     pub elec: Vec<f64>,
+    /// Populated when [`Session::return_residue_names`] is enabled.
+    pub residue_labels: Option<Vec<String>>,
 }
 
 /// Why a [`Session`] operation failed.
@@ -53,9 +56,8 @@ pub struct Session {
     epsilons: Vec<f64>,
     trajectory: Option<DcdReader>,
     mode: FingerprintMode,
-    target_residues: Vec<usize>,
+    return_residue_names: bool,
     target: Option<AtomSelection>,
-    binder_residues: Vec<usize>,
     binder: Option<AtomSelection>,
 }
 
@@ -70,11 +72,22 @@ impl Session {
             epsilons,
             trajectory,
             mode: FingerprintMode::default(),
-            target_residues: Vec::new(),
+            return_residue_names: false,
             target: None,
-            binder_residues: Vec::new(),
             binder: None,
         }
+    }
+
+    /// A session over an in-memory `topology`, opening `dcd_path` if given.
+    pub fn from_topology(
+        topology: Topology,
+        dcd_path: Option<&Path>,
+    ) -> Result<Self, SessionError> {
+        let trajectory = dcd_path
+            .map(DcdReader::open)
+            .transpose()
+            .map_err(|e| SessionError::Io(format!("Failed to open DCD: {}", e)))?;
+        Ok(Self::new(topology, trajectory))
     }
 
     /// Read a prmtop and, if given, open a DCD trajectory.
@@ -84,51 +97,101 @@ impl Session {
     ) -> Result<Self, SessionError> {
         let topology = parse_prmtop(topology_path)
             .map_err(|e| SessionError::Io(format!("Failed to read topology: {}", e)))?;
-        let trajectory = dcd_path
-            .map(DcdReader::open)
-            .transpose()
-            .map_err(|e| SessionError::Io(format!("Failed to open DCD: {}", e)))?;
-        Ok(Self::new(topology, trajectory))
+        Self::from_topology(topology, dcd_path)
     }
 
     pub fn topology(&self) -> &Topology {
         &self.topology
     }
 
-    pub fn set_target_residues(&mut self, residues: Vec<usize>) -> Result<(), SessionError> {
-        let selection = self
-            .topology
-            .build_selection(&residues)
-            .map_err(SessionError::Invalid)?;
-        self.target_residues = residues;
-        self.target = Some(selection);
+    /// Set the target using a general [`SubsetSelection`], optionally resolving
+    /// spatial (`within`) expressions once against setup `coordinates` (Å).
+    /// Target atoms must not overlap binder atoms.
+    pub fn set_target_selection(
+        &mut self,
+        selection: &SubsetSelection,
+        coordinates: Option<&[[f64; 3]]>,
+    ) -> Result<(), SessionError> {
+        let resolved = self.resolve_selection(selection, coordinates)?;
+        Self::check_disjoint_atoms(&resolved, self.binder.as_ref())?;
+        self.target = Some(resolved);
         Ok(())
     }
 
-    /// Set the binder residues; they must not overlap the target residues.
+    /// Set the binder using a general [`SubsetSelection`], optionally resolving
+    /// spatial (`within`) expressions once against setup `coordinates` (Å).
+    /// Binder atoms must not overlap target atoms.
+    pub fn set_binder_selection(
+        &mut self,
+        selection: &SubsetSelection,
+        coordinates: Option<&[[f64; 3]]>,
+    ) -> Result<(), SessionError> {
+        let resolved = self.resolve_selection(selection, coordinates)?;
+        Self::check_disjoint_atoms(&resolved, self.target.as_ref())?;
+        self.binder = Some(resolved);
+        Ok(())
+    }
+
+    /// Set the target residues; their atoms must not overlap the binder selection.
+    pub fn set_target_residues(&mut self, residues: Vec<usize>) -> Result<(), SessionError> {
+        self.set_target_selection(&SubsetSelection::Residues(residues), None)
+    }
+
+    /// Set the binder residues; their atoms must not overlap the target selection.
     pub fn set_binder_residues(&mut self, residues: Vec<usize>) -> Result<(), SessionError> {
-        let target: HashSet<usize> = self.target_residues.iter().copied().collect();
-        if let Some(&idx) = residues.iter().find(|r| target.contains(r)) {
+        self.set_binder_selection(&SubsetSelection::Residues(residues), None)
+    }
+
+    fn resolve_selection(
+        &self,
+        selection: &SubsetSelection,
+        coordinates: Option<&[[f64; 3]]>,
+    ) -> Result<AtomSelection, SessionError> {
+        if let Some(coords) = coordinates {
+            if coords.len() != self.topology.n_atoms() {
+                return Err(SessionError::Invalid(format!(
+                    "Setup coordinates have {} atoms but topology has {}",
+                    coords.len(),
+                    self.topology.n_atoms()
+                )));
+            }
+        }
+        selection
+            .resolve_residue_grouped(&self.topology, coordinates)
+            .map_err(|e| SessionError::Invalid(e.to_string()))
+    }
+
+    fn check_disjoint_atoms(
+        candidate: &AtomSelection,
+        other: Option<&AtomSelection>,
+    ) -> Result<(), SessionError> {
+        let Some(other) = other else {
+            return Ok(());
+        };
+        let other_atoms: HashSet<usize> = other.atom_indices.iter().copied().collect();
+        if let Some(&atom_idx) = candidate
+            .atom_indices
+            .iter()
+            .find(|a| other_atoms.contains(a))
+        {
             return Err(SessionError::Invalid(format!(
-                "Binder and target selections overlap at residue {}",
-                idx
+                "Target and binder selections overlap at atom {}",
+                atom_idx
             )));
         }
-        let selection = self
-            .topology
-            .build_selection(&residues)
-            .map_err(SessionError::Invalid)?;
-        self.binder_residues = residues;
-        self.binder = Some(selection);
         Ok(())
     }
 
     pub fn target_residues(&self) -> &[usize] {
-        &self.target_residues
+        self.target
+            .as_ref()
+            .map_or(&[], |sel| sel.residue_indices.as_slice())
     }
 
     pub fn binder_residues(&self) -> &[usize] {
-        &self.binder_residues
+        self.binder
+            .as_ref()
+            .map_or(&[], |sel| sel.residue_indices.as_slice())
     }
 
     pub fn mode(&self) -> FingerprintMode {
@@ -139,32 +202,39 @@ impl Session {
         self.mode = mode;
     }
 
+    pub fn return_residue_names(&self) -> bool {
+        self.return_residue_names
+    }
+
+    pub fn set_return_residue_names(&mut self, value: bool) {
+        self.return_residue_names = value;
+    }
+
     /// Residues fingerprinted under the current mode.
     pub fn fingerprint_residues(&self) -> &[usize] {
         match self.mode {
-            FingerprintMode::Target => &self.target_residues,
-            FingerprintMode::Binder => &self.binder_residues,
+            FingerprintMode::Target => self.target_residues(),
+            FingerprintMode::Binder => self.binder_residues(),
         }
     }
 
     pub fn fingerprint_residue_labels(&self) -> Vec<&str> {
-        self.labels(self.fingerprint_residues())
+        match self.mode {
+            FingerprintMode::Target => self.target_residue_labels(),
+            FingerprintMode::Binder => self.binder_residue_labels(),
+        }
     }
 
     pub fn target_residue_labels(&self) -> Vec<&str> {
-        self.labels(&self.target_residues)
+        self.target.as_ref().map_or_else(Vec::new, |sel| {
+            sel.residue_labels.iter().map(String::as_str).collect()
+        })
     }
 
     pub fn binder_residue_labels(&self) -> Vec<&str> {
-        self.labels(&self.binder_residues)
-    }
-
-    fn labels(&self, residues: &[usize]) -> Vec<&str> {
-        let all = self.topology.residue_labels();
-        residues
-            .iter()
-            .filter_map(|&i| all.get(i).map(String::as_str))
-            .collect()
+        self.binder.as_ref().map_or_else(Vec::new, |sel| {
+            sel.residue_labels.iter().map(String::as_str).collect()
+        })
     }
 
     /// Frames in the trajectory (0 without one).
@@ -207,30 +277,24 @@ impl Session {
         }
         let (fingerprinted, partner) = self.sides()?;
 
-        let charges = self.topology.charges();
-        let residues: Vec<ResidueData> = fingerprinted
-            .residue_offsets
-            .windows(2)
-            .map(|w| {
-                ResidueData::from_global_indices(
-                    positions,
-                    charges,
-                    &self.sigmas,
-                    &self.epsilons,
-                    &fingerprinted.atom_indices[w[0]..w[1]],
-                )
-            })
-            .collect();
-        let partner = PartnerData::new(
+        let (vdw, elec) = compute_fingerprints(
             positions,
-            charges,
+            self.topology.charges(),
             &self.sigmas,
             &self.epsilons,
+            &fingerprinted.atom_indices,
+            &fingerprinted.residue_offsets,
             &partner.atom_indices,
-        );
-
-        let (elec, vdw) = compute_fingerprints_from_residues(&residues, &partner);
-        Ok(FrameFingerprint { vdw, elec })
+        )
+        .map_err(|e| SessionError::Invalid(e.to_string()))?;
+        let residue_labels = self
+            .return_residue_names
+            .then(|| fingerprinted.residue_labels.clone());
+        Ok(FrameFingerprint {
+            vdw,
+            elec,
+            residue_labels,
+        })
     }
 
     /// `(fingerprinted, partner)` selections under the current mode.
@@ -246,8 +310,8 @@ impl Session {
         let target = self
             .target
             .as_ref()
+            .filter(|t| !t.atom_indices.is_empty())
             .ok_or_else(|| SessionError::Invalid("Target selection not set".into()))?;
-        // An empty binder has no partner atoms, so treat it as unset.
         let binder = self
             .binder
             .as_ref()
