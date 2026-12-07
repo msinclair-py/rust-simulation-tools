@@ -9,6 +9,7 @@ pub use session::{FingerprintMode, FrameFingerprint, Session, SessionError};
 
 use rayon::prelude::*;
 use std::cell::RefCell;
+use std::fmt;
 
 use crate::units::COULOMB_KCAL_ANGSTROM;
 use crate::util::distance_squared;
@@ -19,11 +20,75 @@ const EPSILON_SOLVENT: f64 = 80.0;
 const CUTOFF_DISTANCE: f64 = 10.0; // Å
 const CUTOFF_SQUARED: f64 = CUTOFF_DISTANCE * CUTOFF_DISTANCE;
 
+/// Why [`compute_fingerprints`] rejected its inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FingerprintError {
+    /// A per-atom parameter slice did not match `positions.len()`.
+    LengthMismatch {
+        parameter: &'static str,
+        expected: usize,
+        got: usize,
+    },
+    /// `resmap_offsets` has fewer than 2 entries (empty residue map).
+    EmptyResidueMap,
+    /// `resmap_offsets` is not monotonically non-decreasing.
+    NonMonotonicOffsets {
+        index: usize,
+        prev: usize,
+        next: usize,
+    },
+    /// A `resmap_offsets` entry exceeds `resmap_indices.len()`.
+    OffsetOutOfBounds { offset: usize, resmap_len: usize },
+    /// An atom index in `resmap_indices` or `binder_indices` is out of bounds.
+    AtomIndexOutOfBounds {
+        source: &'static str,
+        index: usize,
+        n_atoms: usize,
+    },
+}
+
+impl fmt::Display for FingerprintError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LengthMismatch {
+                parameter,
+                expected,
+                got,
+            } => write!(
+                f,
+                "{parameter} length ({got}) does not match positions length ({expected})"
+            ),
+            Self::EmptyResidueMap => {
+                write!(f, "resmap_offsets must contain at least 2 entries (1 residue)")
+            }
+            Self::NonMonotonicOffsets { index, prev, next } => write!(
+                f,
+                "resmap_offsets must be monotonically non-decreasing: offset[{index}] ({prev}) > offset[{}] ({next})",
+                index + 1
+            ),
+            Self::OffsetOutOfBounds { offset, resmap_len } => write!(
+                f,
+                "resmap_offsets entry {offset} exceeds resmap_indices length ({resmap_len})"
+            ),
+            Self::AtomIndexOutOfBounds {
+                source,
+                index,
+                n_atoms,
+            } => write!(
+                f,
+                "{source} atom index {index} out of bounds for {n_atoms} atoms"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FingerprintError {}
+
 /// Reaction field parameters for electrostatic calculations.
 #[derive(Debug, Clone, Copy)]
-pub struct ReactionFieldParams {
-    pub krf: f64,
-    pub crf: f64,
+struct ReactionFieldParams {
+    krf: f64,
+    crf: f64,
 }
 
 impl Default for ReactionFieldParams {
@@ -78,7 +143,7 @@ thread_local! {
 
 /// Cell list data structure for efficient neighbor searching.
 #[derive(Debug)]
-pub struct CellList {
+struct CellList {
     cell_size: f64,
     nx: usize,
     ny: usize,
@@ -221,11 +286,11 @@ impl CellList {
 
 /// Data for partner molecules/residues.
 #[derive(Debug, Clone)]
-pub struct PartnerData {
-    pub positions: Vec<[f64; 3]>,
-    pub charges: Vec<f64>,
-    pub sigmas: Vec<f64>,
-    pub epsilons: Vec<f64>,
+struct PartnerData {
+    positions: Vec<[f64; 3]>,
+    charges: Vec<f64>,
+    sigmas: Vec<f64>,
+    epsilons: Vec<f64>,
 }
 
 impl PartnerData {
@@ -268,80 +333,20 @@ impl PartnerData {
             epsilons,
         }
     }
-
-    /// Create partner data from pre-extracted vectors (for FingerprintSession).
-    pub fn from_vecs(
-        positions: Vec<[f64; 3]>,
-        charges: Vec<f64>,
-        sigmas: Vec<f64>,
-        epsilons: Vec<f64>,
-    ) -> Self {
-        Self {
-            positions,
-            charges,
-            sigmas,
-            epsilons,
-        }
-    }
 }
 
 /// Data for a single residue.
 #[derive(Debug, Clone)]
-pub struct ResidueData {
-    pub positions: Vec<[f64; 3]>,
-    pub charges: Vec<f64>,
-    pub sigmas: Vec<f64>,
-    pub epsilons: Vec<f64>,
-    pub residue_index: usize,
+struct ResidueData {
+    positions: Vec<[f64; 3]>,
+    charges: Vec<f64>,
+    sigmas: Vec<f64>,
+    epsilons: Vec<f64>,
 }
 
 impl ResidueData {
-    /// Create new residue data from slices.
-    ///
-    /// # Arguments
-    /// * `positions` - All particle positions
-    /// * `charges` - All particle charges
-    /// * `sigmas` - All particle LJ sigma parameters
-    /// * `epsilons` - All particle LJ epsilon parameters
-    /// * `resmap_indices` - Residue assignment for each particle
-    /// * `start` - Start index in arrays
-    /// * `end` - End index in arrays (exclusive)
-    pub fn new(
-        positions: &[[f64; 3]],
-        charges: &[f64],
-        sigmas: &[f64],
-        epsilons: &[f64],
-        resmap_indices: &[usize],
-        start: usize,
-        end: usize,
-    ) -> Self {
-        let residue_index = resmap_indices[start];
-
-        let mut res_positions = Vec::new();
-        let mut res_charges = Vec::new();
-        let mut res_sigmas = Vec::new();
-        let mut res_epsilons = Vec::new();
-
-        for i in start..end {
-            if resmap_indices[i] == residue_index {
-                res_positions.push(positions[i]);
-                res_charges.push(charges[i]);
-                res_sigmas.push(sigmas[i]);
-                res_epsilons.push(epsilons[i]);
-            }
-        }
-
-        Self {
-            positions: res_positions,
-            charges: res_charges,
-            sigmas: res_sigmas,
-            epsilons: res_epsilons,
-            residue_index,
-        }
-    }
-
-    /// Create residue data from global atom indices (for FingerprintSession).
-    pub fn from_global_indices(
+    /// Create residue data from global atom indices.
+    fn from_global_indices(
         positions: &[[f64; 3]],
         charges: &[f64],
         sigmas: &[f64],
@@ -365,27 +370,21 @@ impl ResidueData {
             charges: res_charges,
             sigmas: res_sigmas,
             epsilons: res_epsilons,
-            residue_index: 0,
         }
     }
 }
 
 /// Compute interaction energy between a residue and partner.
 ///
-/// # Arguments
-/// * `residue` - Residue data
-/// * `partner` - Partner data
-/// * `partner_cell_list` - Cell list for partner particles
-///
 /// # Returns
-/// Tuple of `(electrostatic_energy, van_der_waals_energy)` in kcal/mol
-pub fn compute_residue_energy(
+/// Tuple of `(van_der_waals_energy, electrostatic_energy)` in kcal/mol
+fn compute_residue_energy(
     residue: &ResidueData,
     partner: &PartnerData,
     partner_cell_list: &CellList,
 ) -> (f64, f64) {
-    let mut total_elec = 0.0;
     let mut total_vdw = 0.0;
+    let mut total_elec = 0.0;
 
     RF_PARAMS.with(|params| {
         let rf_params = params.borrow();
@@ -439,18 +438,14 @@ pub fn compute_residue_energy(
         });
     });
 
-    (total_elec, total_vdw)
+    (total_vdw, total_elec)
 }
 
 /// Compute fingerprints (per-residue energies) from residue and partner data.
 ///
-/// # Arguments
-/// * `residues` - Vector of residue data
-/// * `partner` - Partner data
-///
 /// # Returns
-/// Tuple of `(electrostatic_energies, vdw_energies)` vectors in kcal/mol
-pub fn compute_fingerprints_from_residues(
+/// Tuple of `(vdw_energies, electrostatic_energies)` vectors in kcal/mol
+fn compute_fingerprints_from_residues(
     residues: &[ResidueData],
     partner: &PartnerData,
 ) -> (Vec<f64>, Vec<f64>) {
@@ -463,16 +458,111 @@ pub fn compute_fingerprints_from_residues(
         .map(|residue| compute_residue_energy(residue, partner, &partner_cell_list))
         .collect();
 
-    // Separate into electrostatic and vdw vectors
-    let mut elec_energies = Vec::with_capacity(results.len());
+    // Separate into vdw and electrostatic vectors
     let mut vdw_energies = Vec::with_capacity(results.len());
+    let mut elec_energies = Vec::with_capacity(results.len());
 
-    for (elec, vdw) in results {
-        elec_energies.push(elec);
+    for (vdw, elec) in results {
         vdw_energies.push(vdw);
+        elec_energies.push(elec);
     }
 
-    (elec_energies, vdw_energies)
+    (vdw_energies, elec_energies)
+}
+
+/// Compute per-residue `(vdw, elec)` interaction fingerprints in kcal/mol.
+///
+/// `positions` and `sigmas` are in Å; `epsilons` is in kcal/mol; `charges` is in
+/// elementary charge units (`e`). `resmap_indices` and `resmap_offsets` describe the
+/// fingerprinted residues in CSR layout; `binder_indices` are the partner atom indices.
+pub fn compute_fingerprints(
+    positions: &[[f64; 3]],
+    charges: &[f64],
+    sigmas: &[f64],
+    epsilons: &[f64],
+    resmap_indices: &[usize],
+    resmap_offsets: &[usize],
+    binder_indices: &[usize],
+) -> Result<(Vec<f64>, Vec<f64>), FingerprintError> {
+    let n_atoms = positions.len();
+    for (parameter, len) in [
+        ("charges", charges.len()),
+        ("sigmas", sigmas.len()),
+        ("epsilons", epsilons.len()),
+    ] {
+        if len != n_atoms {
+            return Err(FingerprintError::LengthMismatch {
+                parameter,
+                expected: n_atoms,
+                got: len,
+            });
+        }
+    }
+
+    if resmap_offsets.len() < 2 {
+        return Err(FingerprintError::EmptyResidueMap);
+    }
+
+    let resmap_len = resmap_indices.len();
+    for (i, pair) in resmap_offsets.windows(2).enumerate() {
+        let (prev, next) = (pair[0], pair[1]);
+        if prev > next {
+            return Err(FingerprintError::NonMonotonicOffsets {
+                index: i,
+                prev,
+                next,
+            });
+        }
+        if next > resmap_len {
+            return Err(FingerprintError::OffsetOutOfBounds {
+                offset: next,
+                resmap_len,
+            });
+        }
+    }
+    if resmap_offsets[0] > resmap_len {
+        return Err(FingerprintError::OffsetOutOfBounds {
+            offset: resmap_offsets[0],
+            resmap_len,
+        });
+    }
+
+    for &idx in resmap_indices {
+        if idx >= n_atoms {
+            return Err(FingerprintError::AtomIndexOutOfBounds {
+                source: "resmap_indices",
+                index: idx,
+                n_atoms,
+            });
+        }
+    }
+
+    for &idx in binder_indices {
+        if idx >= n_atoms {
+            return Err(FingerprintError::AtomIndexOutOfBounds {
+                source: "binder_indices",
+                index: idx,
+                n_atoms,
+            });
+        }
+    }
+
+    let residues: Vec<ResidueData> = resmap_offsets
+        .windows(2)
+        .map(|w| {
+            ResidueData::from_global_indices(
+                positions,
+                charges,
+                sigmas,
+                epsilons,
+                &resmap_indices[w[0]..w[1]],
+            )
+        })
+        .collect();
+
+    let partner = PartnerData::new(positions, charges, sigmas, epsilons, binder_indices);
+
+    Ok(compute_fingerprints_from_residues(&residues, &partner))
 }
 
 #[cfg(test)]
@@ -533,27 +623,12 @@ mod tests {
     }
 
     #[test]
-    fn test_residue_data_creation() {
-        let positions = vec![[0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [20.0, 20.0, 20.0]];
-        let charges = vec![1.0, -1.0, 0.5];
-        let sigmas = vec![3.0, 3.0, 3.0];
-        let epsilons = vec![0.12, 0.12, 0.12];
-        let resmap = vec![0, 0, 1];
-
-        let residue = ResidueData::new(&positions, &charges, &sigmas, &epsilons, &resmap, 0, 3);
-
-        assert_eq!(residue.residue_index, 0);
-        assert_eq!(residue.positions.len(), 2);
-    }
-
-    #[test]
     fn test_compute_residue_energy() {
         let residue = ResidueData {
             positions: vec![[0.0, 0.0, 0.0]],
             charges: vec![1.0],
             sigmas: vec![3.0],
             epsilons: vec![0.12],
-            residue_index: 0,
         };
 
         let partner = PartnerData {
@@ -564,7 +639,7 @@ mod tests {
         };
 
         let cell_list = CellList::new(&partner.positions, CUTOFF_DISTANCE);
-        let (elec, vdw) = compute_residue_energy(&residue, &partner, &cell_list);
+        let (vdw, elec) = compute_residue_energy(&residue, &partner, &cell_list);
 
         // Should have negative electrostatic energy (opposite charges)
         assert!(elec < 0.0);
@@ -580,14 +655,12 @@ mod tests {
                 charges: vec![1.0],
                 sigmas: vec![3.0],
                 epsilons: vec![0.12],
-                residue_index: 0,
             },
             ResidueData {
                 positions: vec![[50.0, 50.0, 50.0]], // Far away (> 10 Å), no interaction
                 charges: vec![1.0],
                 sigmas: vec![3.0],
                 epsilons: vec![0.12],
-                residue_index: 1,
             },
         ];
 
@@ -598,18 +671,18 @@ mod tests {
             epsilons: vec![0.12],
         };
 
-        let (elec, vdw) = compute_fingerprints_from_residues(&residues, &partner);
+        let (vdw, elec) = compute_fingerprints_from_residues(&residues, &partner);
 
-        assert_eq!(elec.len(), 2);
         assert_eq!(vdw.len(), 2);
+        assert_eq!(elec.len(), 2);
 
         // First residue should have interactions
-        assert!(elec[0].abs() > 0.0);
         assert!(vdw[0].abs() > 0.0);
+        assert!(elec[0].abs() > 0.0);
 
         // Second residue should have no interactions (too far)
-        assert_eq!(elec[1], 0.0);
         assert_eq!(vdw[1], 0.0);
+        assert_eq!(elec[1], 0.0);
     }
 
     #[test]

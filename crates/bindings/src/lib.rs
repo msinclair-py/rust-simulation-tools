@@ -17,8 +17,8 @@ use pyo3::types::{PyDict, PyList};
 use rst_core::amber::inpcrd::parse_inpcrd;
 use rst_core::amber::prmtop::parse_prmtop;
 use rst_core::fingerprint::{
-    compute_fingerprints_from_residues, FingerprintMode, PartnerData, ResidueData,
-    Session as FingerprintSession, SessionError,
+    compute_fingerprints, FingerprintMode, FrameFingerprint, Session as FingerprintSession,
+    SessionError,
 };
 use rst_core::kabsch::kabsch_align;
 use rst_core::selection::{Selection, SubsetSelection};
@@ -191,6 +191,17 @@ fn kabsch_align_py<'py>(
 // FINGERPRINTS
 // ============================================================================
 
+fn i64_slice_to_usize_vec(slice: &[i64], name: &str) -> PyResult<Vec<usize>> {
+    slice
+        .iter()
+        .map(|&x| {
+            usize::try_from(x).map_err(|_| {
+                PyValueError::new_err(format!("{name} must contain non-negative indices, got {x}"))
+            })
+        })
+        .collect()
+}
+
 /// Compute per-residue `(vdw, elec)` interaction fingerprints in kcal/mol.
 ///
 /// `positions` `(n_atoms, 3)` and `sigmas` `(n_atoms,)` are in Å; `epsilons` `(n_atoms,)`
@@ -207,7 +218,7 @@ fn compute_fingerprints_py<'py>(
     resmap_offsets: PyReadonlyArray1<'py, i64>,
     binder_indices: PyReadonlyArray1<'py, i64>,
 ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
-    let positions_vec = array2_to_coords(&positions.as_array());
+    let positions_vec = try_array2_to_coords(&positions.as_array(), "positions")?;
     let charges_arr = charges.as_array();
     let sigmas_arr = sigmas.as_array();
     let epsilons_arr = epsilons.as_array();
@@ -234,36 +245,20 @@ fn compute_fingerprints_py<'py>(
         .as_slice()
         .ok_or_else(|| PyValueError::new_err("Binder indices array must be contiguous"))?;
 
-    // Build ResidueData for each residue
-    let n_residues = offsets_slice.len() - 1;
-    let mut residues = Vec::with_capacity(n_residues);
+    let resmap_indices_usize = i64_slice_to_usize_vec(indices_slice, "resmap_indices")?;
+    let resmap_offsets_usize = i64_slice_to_usize_vec(offsets_slice, "resmap_offsets")?;
+    let binder_indices_usize = i64_slice_to_usize_vec(binder_slice, "binder_indices")?;
 
-    for r in 0..n_residues {
-        let start = offsets_slice[r] as usize;
-        let end = offsets_slice[r + 1] as usize;
-        let atom_indices: Vec<usize> = (start..end).map(|k| indices_slice[k] as usize).collect();
-
-        let residue = ResidueData::from_global_indices(
-            &positions_vec,
-            charges_slice,
-            sigmas_slice,
-            epsilons_slice,
-            &atom_indices,
-        );
-        residues.push(residue);
-    }
-
-    // Build PartnerData
-    let binder_indices_usize: Vec<usize> = binder_slice.iter().map(|&i| i as usize).collect();
-    let partner = PartnerData::new(
+    let (vdw, elec) = compute_fingerprints(
         &positions_vec,
         charges_slice,
         sigmas_slice,
         epsilons_slice,
+        &resmap_indices_usize,
+        &resmap_offsets_usize,
         &binder_indices_usize,
-    );
-
-    let (elec, vdw) = compute_fingerprints_from_residues(&residues, &partner);
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     Ok((PyArray1::from_vec(py, vdw), PyArray1::from_vec(py, elec)))
 }
@@ -793,36 +788,89 @@ fn session_err(e: SessionError) -> PyErr {
     }
 }
 
+fn frame_fingerprint_to_py<'py>(
+    py: Python<'py>,
+    fp: FrameFingerprint,
+) -> PyResult<Bound<'py, PyAny>> {
+    let vdw = PyArray1::from_vec(py, fp.vdw);
+    let elec = PyArray1::from_vec(py, fp.elec);
+    match fp.residue_labels {
+        Some(labels) => {
+            let names = PyList::new(py, labels)?;
+            Ok((vdw, elec, names).into_pyobject(py)?.into_any())
+        }
+        None => Ok((vdw, elec).into_pyobject(py)?.into_any()),
+    }
+}
+
 /// Stateful interaction-fingerprint calculator streaming per-residue `(vdw, elec)`
-/// energies in kcal/mol over a DCD trajectory.
+/// energies in kcal/mol over a DCD trajectory or single-frame coordinate arrays.
 #[pyclass(name = "FingerprintSession")]
 struct PyFingerprintSession {
     inner: FingerprintSession,
-    return_residue_names: bool,
 }
 
 #[pymethods]
 impl PyFingerprintSession {
     #[new]
-    #[pyo3(signature = (topology_path, dcd_path=None))]
-    fn new(topology_path: &str, dcd_path: Option<&str>) -> PyResult<Self> {
-        let inner = FingerprintSession::open(topology_path, dcd_path.map(std::path::Path::new))
-            .map_err(session_err)?;
-        Ok(PyFingerprintSession {
-            inner,
-            return_residue_names: false,
-        })
+    #[pyo3(signature = (topology, dcd_path=None))]
+    fn new(topology: &Bound<'_, PyAny>, dcd_path: Option<&str>) -> PyResult<Self> {
+        let dcd = dcd_path.map(std::path::Path::new);
+        let inner = if let Ok(t) = topology.extract::<PyRef<PyTopology>>() {
+            FingerprintSession::from_topology(t.inner.clone(), dcd).map_err(session_err)?
+        } else if let Ok(path) = topology.extract::<&str>() {
+            FingerprintSession::open(path, dcd).map_err(session_err)?
+        } else if let Ok(path) = topology.extract::<std::path::PathBuf>() {
+            FingerprintSession::open(path, dcd).map_err(session_err)?
+        } else {
+            return Err(PyValueError::new_err(
+                "topology must be an AmberTopology object or a path string",
+            ));
+        };
+        Ok(PyFingerprintSession { inner })
     }
 
-    fn set_target_residues(&mut self, residue_indices: Vec<usize>) -> PyResult<()> {
+    fn set_target_residues(&mut self, residue_indices: &Bound<'_, PyAny>) -> PyResult<()> {
+        let residues = extract_usize_vec(residue_indices, "residue_indices")?;
         self.inner
-            .set_target_residues(residue_indices)
+            .set_target_residues(residues)
             .map_err(session_err)
     }
 
-    fn set_binder_residues(&mut self, residue_indices: Vec<usize>) -> PyResult<()> {
+    fn set_binder_residues(&mut self, residue_indices: &Bound<'_, PyAny>) -> PyResult<()> {
+        let residues = extract_usize_vec(residue_indices, "residue_indices")?;
         self.inner
-            .set_binder_residues(residue_indices)
+            .set_binder_residues(residues)
+            .map_err(session_err)
+    }
+
+    #[pyo3(signature = (selection, coordinates=None))]
+    fn set_target_selection(
+        &mut self,
+        selection: &Bound<'_, PyAny>,
+        coordinates: Option<PyReadonlyArray2<'_, f64>>,
+    ) -> PyResult<()> {
+        let target = extract_atom_target(selection, "selection")?;
+        let coords = coordinates
+            .map(|c| try_array2_to_coords(&c.as_array(), "coordinates"))
+            .transpose()?;
+        self.inner
+            .set_target_selection(&target, coords.as_deref())
+            .map_err(session_err)
+    }
+
+    #[pyo3(signature = (selection, coordinates=None))]
+    fn set_binder_selection(
+        &mut self,
+        selection: &Bound<'_, PyAny>,
+        coordinates: Option<PyReadonlyArray2<'_, f64>>,
+    ) -> PyResult<()> {
+        let binder = extract_atom_target(selection, "selection")?;
+        let coords = coordinates
+            .map(|c| try_array2_to_coords(&c.as_array(), "coordinates"))
+            .transpose()?;
+        self.inner
+            .set_binder_selection(&binder, coords.as_deref())
             .map_err(session_err)
     }
 
@@ -833,26 +881,29 @@ impl PyFingerprintSession {
 
     #[getter]
     fn return_residue_names(&self) -> bool {
-        self.return_residue_names
+        self.inner.return_residue_names()
     }
 
     #[setter]
     fn set_return_residue_names(&mut self, value: bool) {
-        self.return_residue_names = value;
+        self.inner.set_return_residue_names(value);
+    }
+
+    fn compute_frame<'py>(
+        &self,
+        py: Python<'py>,
+        positions: PyReadonlyArray2<'py, f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let coords = try_array2_to_coords(&positions.as_array(), "positions")?;
+        let fp = self.inner.compute_frame(&coords).map_err(session_err)?;
+        frame_fingerprint_to_py(py, fp)
     }
 
     fn compute_next_frame<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         let Some(fp) = self.inner.next_frame().map_err(session_err)? else {
             return Ok(None);
         };
-        let vdw = PyArray1::from_vec(py, fp.vdw);
-        let elec = PyArray1::from_vec(py, fp.elec);
-        if self.return_residue_names {
-            let names = PyList::new(py, self.inner.fingerprint_residue_labels())?;
-            Ok(Some((vdw, elec, names).into_pyobject(py)?.into_any()))
-        } else {
-            Ok(Some((vdw, elec).into_pyobject(py)?.into_any()))
-        }
+        Ok(Some(frame_fingerprint_to_py(py, fp)?))
     }
 
     fn __iter__(slf: PyRef<Self>) -> PyRef<Self> {

@@ -8,13 +8,19 @@ from rust_simulation_tools import (
     FingerprintSession,
     FingerprintMode,
     compute_fingerprints,
+    read_inpcrd,
     read_prmtop,
     DcdReader,
 )
 
 
-# Path to test data directory
-DATA_DIR = Path(__file__).parent.parent / "data"
+# Path to test data directories
+REPO_ROOT = Path(__file__).parent.parent
+DATA_DIR = REPO_ROOT / "data"
+SOLUTE_DIR = REPO_ROOT / "crates" / "mmpbsa" / "tests" / "fixtures" / "solute"
+SOLVATED_PRMTOP = (
+    REPO_ROOT / "crates" / "tleap" / "tests" / "fixtures" / "solvated_peptide" / "reference.prmtop"
+)
 
 
 class TestFingerprintSessionBasic:
@@ -451,6 +457,161 @@ class TestFingerprintSessionEdgeCases:
         lj_fp, es_fp = result
         assert len(lj_fp) == 1
         assert len(es_fp) == 1
+
+
+class TestFingerprintSessionInMemoryAndSubsetSelection:
+    """Tests for in-memory Topology, compute_frame, Subset selection, and spatial within."""
+
+    @pytest.fixture
+    def solute_topo_and_coords(self):
+        topo = read_prmtop(str(SOLUTE_DIR / "solute.prmtop"))
+        coords, _ = read_inpcrd(str(SOLUTE_DIR / "solute.inpcrd"))
+        return topo, np.asarray(coords, dtype=np.float64)
+
+    def test_construct_from_in_memory_topology_and_path(self, solute_topo_and_coords):
+        topo, coords = solute_topo_and_coords
+
+        s_topo = FingerprintSession(topo)
+        s_path = FingerprintSession(SOLUTE_DIR / "solute.prmtop")
+
+        assert s_topo.n_atoms == topo.n_atoms
+        assert s_topo.n_residues == topo.n_residues
+        assert s_topo.n_frames == 0
+
+        for s in (s_topo, s_path):
+            s.set_target_residues([0, 1, 2])
+            s.set_binder_residues([10, 11, 12, 13])
+
+        vdw_t, elec_t = s_topo.compute_frame(coords)
+        vdw_p, elec_p = s_path.compute_frame(coords)
+        np.testing.assert_array_almost_equal(vdw_t, vdw_p, decimal=12)
+        np.testing.assert_array_almost_equal(elec_t, elec_p, decimal=12)
+
+        with pytest.raises(ValueError, match="AmberTopology"):
+            FingerprintSession(12345)
+
+    def test_compute_frame_respects_return_residue_names_and_mode(self, solute_topo_and_coords):
+        topo, coords = solute_topo_and_coords
+        session = FingerprintSession(topo)
+        session.set_target_residues([0, 1])
+        session.set_binder_residues([2])
+
+        assert session.return_residue_names is False
+        res2 = session.compute_frame(coords)
+        assert len(res2) == 2
+
+        session.return_residue_names = True
+        assert session.return_residue_names is True
+        vdw, elec, labels = session.compute_frame(coords)
+        assert len(vdw) == 2
+        assert len(elec) == 2
+        assert labels == ["MET", "THR"]
+
+        session.set_fingerprint_mode(FingerprintMode.Binder)
+        vdw_b, elec_b, labels_b = session.compute_frame(coords)
+        assert len(vdw_b) == 1
+        assert len(elec_b) == 1
+        assert labels_b == ["GLU"]
+
+    def test_sub_residue_selection_groups_by_parent_residue(self, solute_topo_and_coords):
+        topo, coords = solute_topo_and_coords
+        session = FingerprintSession(topo)
+
+        session.set_target_selection("resid 1 to 3 and sidechain")
+        binder_sel = topo.select("resid 11 to 14")
+        session.set_binder_selection(binder_sel)
+
+        assert session.target_residue_indices == [0, 1, 2]
+        assert session.target_residue_labels == ["MET", "THR", "GLU"]
+        assert session.binder_residue_indices == [10, 11, 12, 13]
+
+        session.return_residue_names = True
+        vdw, elec, labels = session.compute_frame(coords)
+        assert len(vdw) == 3
+        assert len(elec) == 3
+        assert labels == ["MET", "THR", "GLU"]
+        assert np.all(np.isfinite(vdw))
+        assert np.all(np.isfinite(elec))
+
+    def test_subset_selection_preserves_water_and_ions_without_stripping(self):
+        topo = read_prmtop(str(SOLVATED_PRMTOP))
+        session = FingerprintSession(topo)
+
+        # Select ions + first water residue as target, peptide as binder.
+        session.set_target_selection("resname Na+ Cl- or (water and resid 13)")
+        session.set_binder_selection("protein")
+
+        assert session.target_residue_labels == ["Na+", "Na+", "Cl-", "Cl-", "WAT"]
+
+        # Place atoms in a compact grid so interactions are within 10 Å cutoff.
+        coords = np.zeros((topo.n_atoms, 3), dtype=np.float64)
+        coords[:, 0] = np.arange(topo.n_atoms, dtype=np.float64) * 0.1
+        coords[:, 1] = 2.0
+
+        session.return_residue_names = True
+        vdw, elec, labels = session.compute_frame(coords)
+        assert len(vdw) == 5
+        assert len(elec) == 5
+        assert labels == ["Na+", "Na+", "Cl-", "Cl-", "WAT"]
+
+    def test_symmetric_atom_level_overlap_rejection(self, solute_topo_and_coords):
+        topo, coords = solute_topo_and_coords
+
+        # Binder first, then overlapping target: rejected.
+        s1 = FingerprintSession(topo)
+        s1.set_binder_residues([2, 3])
+        with pytest.raises(ValueError, match="overlap"):
+            s1.set_target_residues([1, 2])
+        assert s1.target_residue_indices == []
+
+        # Atom-level overlap via set_target_selection / set_binder_selection in both orders.
+        s2 = FingerprintSession(topo)
+        s2.set_binder_selection([1, 2, 3])
+        with pytest.raises(ValueError, match="overlap"):
+            s2.set_target_selection([0, 1])
+
+        # Disjoint sub-residue selections in the SAME residue are allowed.
+        s3 = FingerprintSession(topo)
+        s3.set_target_selection("resid 1 and backbone")
+        s3.set_binder_selection("resid 1 and sidechain")
+        assert s3.target_residue_indices == [0]
+        assert s3.binder_residue_indices == [0]
+        vdw, elec = s3.compute_frame(coords)
+        assert len(vdw) == 1
+        assert abs(vdw[0]) > 0.0 or abs(elec[0]) > 0.0
+
+    def test_within_selection_resolves_once_and_requires_coordinates(self, solute_topo_and_coords):
+        topo, coords = solute_topo_and_coords
+        session = FingerprintSession(topo)
+
+        # Missing coordinates -> clear ValueError for both target and binder.
+        with pytest.raises(ValueError, match="within.*coordinates"):
+            session.set_target_selection("not resid 1 and within 5.0 of resid 1")
+        with pytest.raises(ValueError, match="within.*coordinates"):
+            session.set_binder_selection("not resid 1 and within 5.0 of resid 1")
+
+        # Providing setup coordinates resolves once and keeps residue count/labels fixed.
+        session.set_binder_selection("resid 1")
+        session.set_target_selection("not resid 1 and within 5.0 of resid 1", coordinates=coords)
+        fixed_labels = list(session.target_residue_labels)
+        fixed_count = len(fixed_labels)
+        assert fixed_count > 0
+
+        session.return_residue_names = True
+        vdw0, elec0, labels0 = session.compute_frame(coords)
+        assert len(vdw0) == fixed_count
+        assert labels0 == fixed_labels
+
+        # Move binder (resid 1) far away in a second frame; labels and count stay fixed,
+        # and energies drop to 0 rather than re-evaluating `within`.
+        shifted = coords.copy()
+        res1_atoms = topo.select("resid 1").indices
+        shifted[res1_atoms] += np.array([100.0, 0.0, 0.0])
+        vdw1, elec1, labels1 = session.compute_frame(shifted)
+        assert len(vdw1) == fixed_count
+        assert labels1 == fixed_labels
+        np.testing.assert_array_equal(vdw1, np.zeros(fixed_count))
+        np.testing.assert_array_equal(elec1, np.zeros(fixed_count))
 
 
 if __name__ == "__main__":
