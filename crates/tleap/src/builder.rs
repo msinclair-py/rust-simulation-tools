@@ -27,7 +27,7 @@ use std::path::Path;
 use rst_core::amber::inpcrd::{write_inpcrd, Inpcrd};
 use rst_core::amber::prmtop_writer::write_prmtop;
 use rst_core::element;
-use rst_core::forcefield::atom_types::element_from_type;
+use rst_core::forcefield::atom_types::{element_from_type, element_from_type_or_name};
 use rst_core::forcefield::data;
 use rst_core::forcefield::frcmod::parse_frcmod;
 use rst_core::forcefield::parameters::ParameterSet;
@@ -262,19 +262,26 @@ impl SystemBuilder {
     /// Load a ligand file (SDF or mol2) and parameterize it automatically.
     ///
     /// Runs the antechamber pipeline internally to assign GAFF2 atom types
-    /// and AM1-BCC charges, then converts to a System ready for simulation.
+    /// and partial charges (`Am1Bcc` by default, or `Gasteiger`), then converts
+    /// directly to a [`System`] in memory without round-tripping through mol2.
     ///
     /// # Arguments
     /// * `path` - Path to the input file (.sdf, .mol, or .mol2).
     /// * `net_charge` - Net molecular charge.
-    pub fn load_ligand(&self, path: &Path, net_charge: i32) -> Result<System, String> {
+    /// * `charge_method` - Optional charge method (defaults to `ChargeMethod::Am1Bcc`).
+    pub fn load_ligand(
+        &self,
+        path: &Path,
+        net_charge: i32,
+        charge_method: Option<rst_antechamber::ChargeMethod>,
+    ) -> Result<System, String> {
         let config = rst_antechamber::AntechamberConfig {
             net_charge,
-            charge_method: rst_antechamber::ChargeMethod::Am1Bcc,
+            charge_method: charge_method.unwrap_or(rst_antechamber::ChargeMethod::Am1Bcc),
         };
         let result =
             rst_antechamber::parameterize_file(path, &config).map_err(|e| e.to_string())?;
-        mol2_to_system(&rst_antechamber::to_mol2(&result))
+        Ok(System::from(&result))
     }
 
     /// Load an mmCIF file and convert to a [`System`].
@@ -835,9 +842,48 @@ fn mol2_to_system(mol2: &Mol2Molecule) -> Result<System, String> {
     Ok(system)
 }
 
+/// Convert an [`rst_antechamber::AntechamberResult`] directly into a [`System`]
+/// without round-tripping through a mol2 intermediate.
+impl From<&rst_antechamber::AntechamberResult> for System {
+    fn from(result: &rst_antechamber::AntechamberResult) -> Self {
+        let mol = &result.molecule;
+        let mut system = System::new();
+
+        let atoms: Vec<Atom> = mol
+            .atoms
+            .iter()
+            .map(|a| {
+                let elem_entry = element::from_atomic_number(a.atomic_number);
+                let symbol = elem_entry.map_or(a.element.as_str(), |e| e.symbol);
+                let mass = elem_entry.map_or_else(|| element::mass(symbol), |e| e.mass);
+                Atom {
+                    name: a.name.clone(),
+                    atom_type: a.gaff2_type.clone(),
+                    element: symbol.to_string(),
+                    charge: a.charge,
+                    mass,
+                    atomic_number: a.atomic_number as i32,
+                    position: a.position,
+                    residue_idx: 0,
+                }
+            })
+            .collect();
+
+        let bonds: Vec<(usize, usize)> = mol.bonds.iter().map(|b| (b.atom1, b.atom2)).collect();
+        let res_name = if mol.name.trim().is_empty() {
+            "UNK"
+        } else {
+            mol.name.trim()
+        };
+
+        system.add_residue(res_name, ' ', 1, atoms, bonds);
+        system
+    }
+}
+
 /// Convert a single mol2 atom to a system atom.
 fn mol2_atom_to_system_atom(ma: &rst_core::mol2::Mol2Atom) -> Atom {
-    let element = element_from_type(&ma.atom_type).unwrap_or("X");
+    let element = element_from_type_or_name(&ma.atom_type, &ma.name).unwrap_or("X");
     Atom {
         name: ma.name.clone(),
         atom_type: ma.atom_type.clone(),

@@ -160,36 +160,16 @@ impl AcMolecule {
 
     /// Build from a mol2 molecule.
     pub fn from_mol2(mol2: &rst_core::mol2::Mol2Molecule) -> Self {
-        let element_from_name = |name: &str, atom_type: &str| -> String {
-            // Try to extract element from atom type or name
-            let s = if !atom_type.is_empty() {
-                atom_type
-            } else {
-                name
-            };
-            let first = s.chars().next().unwrap_or('X');
-            if first.is_ascii_uppercase() {
-                let second = s.chars().nth(1);
-                match second {
-                    Some(c) if c.is_ascii_lowercase() => format!("{}{}", first, c),
-                    _ => first.to_string(),
-                }
-            } else {
-                "X".to_string()
-            }
-        };
-
-        let atomic_number_from_element = |e: &str| -> u8 { rst_core::element::atomic_number(e) };
-
         let mut atoms: Vec<AcAtom> = mol2
             .atoms
             .iter()
             .map(|a| {
-                let elem = element_from_name(&a.name, &a.atom_type);
-                let an = atomic_number_from_element(&elem);
+                let elem = rst_core::forcefield::element_from_type_or_name(&a.atom_type, &a.name)
+                    .unwrap_or("X");
+                let an = rst_core::element::atomic_number(elem);
                 AcAtom {
                     name: a.name.clone(),
-                    element: elem,
+                    element: elem.to_string(),
                     atomic_number: an,
                     position: a.position,
                     neighbors: Vec::new(),

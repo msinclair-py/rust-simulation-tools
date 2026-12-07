@@ -22,7 +22,7 @@ pub mod parm_dat;
 pub mod residue_lib;
 
 // Re-export key types for convenience
-pub use atom_types::element_from_type;
+pub use atom_types::{element_from_type, element_from_type_or_name};
 pub use parameters::{
     AngleParam, AtomType, BondParam, CmapGrid, DihedralParam, DihedralTerm, ImproperParam, LjParam,
     NbEquiv, ParameterSet,

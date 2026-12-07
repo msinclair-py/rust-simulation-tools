@@ -1,15 +1,27 @@
 //! Atom type utilities.
 //!
-//! Provides element lookup by AMBER atom type name. The mapping covers
-//! standard protein types (ff14SB/ff19SB), GAFF2 small-molecule types,
-//! and Lipid21 types.
+//! Provides unified element lookup for AMBER protein/ion types (ff14SB/ff19SB),
+//! GAFF2 small-molecule types, Lipid21 types, and SYBYL mol2 types, plus
+//! atom-name fallbacks.
 
-/// Map an AMBER atom type name to its element symbol.
+use crate::element;
+
+/// Whether an atom type denotes a virtual site (extra point / lone pair)
+/// with no chemical element.
+fn is_virtual_site_type(atom_type: &str) -> bool {
+    matches!(atom_type, "EP" | "LP")
+}
+
+/// Map an AMBER, GAFF2, Lipid21, or SYBYL atom type name to its element symbol.
 ///
 /// Returns `None` for virtual sites (extra points / lone pairs such as `"EP"`
-/// and `"LP"`) and for unrecognized atom types.
+/// and `"LP"`), dummy types (`"Du"`, `"du"`), and unrecognized atom types.
 #[allow(clippy::too_many_lines)]
 pub fn element_from_type(atom_type: &str) -> Option<&'static str> {
+    let atom_type = atom_type.trim();
+    if is_virtual_site_type(atom_type) {
+        return None;
+    }
     match atom_type {
         // ---- Hydrogen types ----
         // Standard AMBER protein hydrogen types
@@ -77,12 +89,68 @@ pub fn element_from_type(atom_type: &str) -> Option<&'static str> {
         "Rb+" => Some("Rb"),
         "Cs+" => Some("Cs"),
 
-        // ---- Extra points / lone pairs (no element) ----
-        "EP" | "LP" => None,
+        // ---- Dummy types (no element) ----
+        "Du" | "DU" | "du" => None,
 
-        // Unknown type: GAFF-style lowercase types start with the element.
-        _ => element_from_gaff_prefix(atom_type),
+        // SYBYL dotted types (C.3, N.am, O.co2), uppercase SYBYL/element symbols (CL, BR, SI),
+        // or unlisted lowercase GAFF2 types (cz9, br2).
+        _ => {
+            if let Some((prefix, _)) = atom_type.split_once('.') {
+                return element::from_symbol(prefix).map(|e| e.symbol);
+            }
+            if atom_type
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_uppercase)
+            {
+                if let Some(el) = element::from_symbol(atom_type) {
+                    return Some(el.symbol);
+                }
+            }
+            element_from_gaff_prefix(atom_type)
+        }
     }
+}
+
+/// Resolve an element symbol from an atom type, falling back to the atom name
+/// when the type is empty or unrecognized.
+///
+/// Explicit virtual sites (`"EP"`, `"LP"`) always return `None` without
+/// consulting the atom name.
+pub fn element_from_type_or_name(atom_type: &str, atom_name: &str) -> Option<&'static str> {
+    let trimmed_type = atom_type.trim();
+    if is_virtual_site_type(trimmed_type) {
+        return None;
+    }
+    element_from_type(trimmed_type).or_else(|| element_from_atom_name(atom_name))
+}
+
+/// Infer an element symbol from an atom name (e.g. `"CL1"` → `"Cl"`,
+/// `"Br2"` → `"Br"`, `"1HB"` → `"H"`, `"Si1"` → `"Si"`).
+fn element_from_atom_name(atom_name: &str) -> Option<&'static str> {
+    let stripped = atom_name
+        .trim()
+        .trim_start_matches(|c: char| c.is_ascii_digit());
+    let alpha_len = stripped.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let alpha = &stripped[..alpha_len];
+    if alpha.is_empty() {
+        return None;
+    }
+
+    if alpha.len() >= 2 {
+        let two = &alpha[..2];
+        let b = two.as_bytes();
+        let is_mixed_case = b[0].is_ascii_uppercase() && b[1].is_ascii_lowercase();
+        let is_unambiguous_upper =
+            matches!(two, "CL" | "BR" | "SI" | "SE" | "FE" | "ZN" | "MG" | "MN");
+        if is_mixed_case || is_unambiguous_upper {
+            if let Some(el) = element::from_symbol(two) {
+                return Some(el.symbol);
+            }
+        }
+    }
+
+    element::from_symbol(&alpha[..1]).map(|e| e.symbol)
 }
 
 /// Fallback for unlisted GAFF-style (lowercase) types: infer the element
@@ -106,16 +174,67 @@ fn element_from_gaff_prefix(atom_type: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::element_from_type;
+    use super::{element_from_type, element_from_type_or_name};
 
     #[test]
     fn known_and_fallback_types() {
         assert_eq!(element_from_type("CT"), Some("C"));
+        assert_eq!(element_from_type("CA"), Some("C"));
+        assert_eq!(element_from_type("NA"), Some("N"));
+        assert_eq!(element_from_type("OS"), Some("O"));
+        assert_eq!(element_from_type("Cl-"), Some("Cl"));
+        assert_eq!(element_from_type("Br-"), Some("Br"));
         assert_eq!(element_from_type("c3"), Some("C"));
+        assert_eq!(element_from_type("ca"), Some("C"));
+        assert_eq!(element_from_type("cl"), Some("Cl"));
+        assert_eq!(element_from_type("br"), Some("Br"));
         assert_eq!(element_from_type("cz9"), Some("C"));
         assert_eq!(element_from_type("br2"), Some("Br"));
         assert_eq!(element_from_type("EP"), None);
+        assert_eq!(element_from_type("LP"), None);
         assert_eq!(element_from_type("XYZ"), None);
         assert_eq!(element_from_type(""), None);
+    }
+
+    #[test]
+    fn sybyl_dotted_and_uppercase_types() {
+        assert_eq!(element_from_type("C.3"), Some("C"));
+        assert_eq!(element_from_type("C.ar"), Some("C"));
+        assert_eq!(element_from_type("N.am"), Some("N"));
+        assert_eq!(element_from_type("O.co2"), Some("O"));
+        assert_eq!(element_from_type("S.O2"), Some("S"));
+        assert_eq!(element_from_type("P.3"), Some("P"));
+        assert_eq!(element_from_type("H.t3p"), Some("H"));
+        assert_eq!(element_from_type("CL"), Some("Cl"));
+        assert_eq!(element_from_type("BR"), Some("Br"));
+        assert_eq!(element_from_type("SI"), Some("Si"));
+        assert_eq!(element_from_type("SE"), Some("Se"));
+        assert_eq!(element_from_type("Du"), None);
+        assert_eq!(element_from_type("Du.C"), None);
+        assert_eq!(element_from_type("du"), None);
+    }
+
+    #[test]
+    fn type_or_name_fallback_preserves_virtual_sites_and_halogens() {
+        // Type wins when known.
+        assert_eq!(element_from_type_or_name("C.3", "C1"), Some("C"));
+        assert_eq!(element_from_type_or_name("cl", "CL1"), Some("Cl"));
+        assert_eq!(element_from_type_or_name("CA", "CA"), Some("C"));
+
+        // Explicit virtual sites never fall back to atom name.
+        assert_eq!(element_from_type_or_name("EP", "EPW"), None);
+        assert_eq!(element_from_type_or_name("LP", "LP1"), None);
+
+        // Fallback to atom name when type is missing or unrecognized.
+        assert_eq!(element_from_type_or_name("", "CL1"), Some("Cl"));
+        assert_eq!(element_from_type_or_name("", "Cl1"), Some("Cl"));
+        assert_eq!(element_from_type_or_name("", "BR2"), Some("Br"));
+        assert_eq!(element_from_type_or_name("", "Br2"), Some("Br"));
+        assert_eq!(element_from_type_or_name("du", "Si1"), Some("Si"));
+        assert_eq!(element_from_type_or_name("du", "Se1"), Some("Se"));
+        assert_eq!(element_from_type_or_name("", "1HB"), Some("H"));
+        assert_eq!(element_from_type_or_name("X", "N2"), Some("N"));
+        assert_eq!(element_from_type_or_name("", "C1"), Some("C"));
+        assert_eq!(element_from_type_or_name("", "999"), None);
     }
 }

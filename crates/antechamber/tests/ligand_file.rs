@@ -2,7 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use rst_antechamber::{parameterize_file, AntechamberConfig, ChargeMethod, LigandFileError};
+use rst_antechamber::{
+    parameterize_file, parameterize_mol2, parameterize_sdf, AntechamberConfig, ChargeMethod,
+    LigandFileError,
+};
 
 fn repo_file(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -147,4 +150,62 @@ fn parameterize_file_to_mol2_writes_readable_mol2() {
     assert_eq!(parsed.bonds.len(), mol2.bonds.len());
     let parsed_types: Vec<&str> = parsed.atoms.iter().map(|a| a.atom_type.as_str()).collect();
     assert_eq!(parsed_types, ["c3", "oh", "h1", "h1", "h1", "ho"]);
+}
+
+#[test]
+fn parameterize_sdf_runs_in_memory_and_rejects_empty() {
+    let sdf =
+        std::fs::read_to_string(repo_file("tests/antechamber_validation/methanol.sdf")).unwrap();
+    let result = parameterize_sdf(&sdf, &AntechamberConfig::default()).unwrap();
+    assert_eq!(types(&result), ["c3", "oh", "h1", "h1", "h1", "ho"]);
+
+    let err = parameterize_sdf("", &AntechamberConfig::default()).unwrap_err();
+    assert!(matches!(err, LigandFileError::Read(_)), "got {err:?}");
+}
+
+#[test]
+fn parameterize_mol2_handles_pretyped_gaff2_with_cl_and_br() {
+    // Chlorobromomethane (CH2ClBr) pre-typed with lowercase GAFF2 atom types.
+    let gaff2_mol2 = "\
+@<TRIPOS>MOLECULE
+CBM
+ 5 4 1 0 0
+SMALL
+NO_CHARGES
+
+@<TRIPOS>ATOM
+      1 C1          0.0000    0.0000    0.0000 c3        1 CBM       0.0000
+      2 CL1         1.7700    0.0000    0.0000 cl        1 CBM       0.0000
+      3 BR1        -0.6400    1.8300    0.0000 br        1 CBM       0.0000
+      4 H1         -0.3600   -0.5100    0.8900 h1        1 CBM       0.0000
+      5 H2         -0.3600   -0.5100   -0.8900 h1        1 CBM       0.0000
+@<TRIPOS>BOND
+     1     1     2 1
+     2     1     3 1
+     3     1     4 1
+     4     1     5 1
+@<TRIPOS>SUBSTRUCTURE
+     1 CBM         1 RESIDUE           4 A     CBM     0 ROOT
+";
+
+    let result = parameterize_mol2(gaff2_mol2, &AntechamberConfig::default()).unwrap();
+
+    let elements: Vec<&str> = result
+        .molecule
+        .atoms
+        .iter()
+        .map(|a| a.element.as_str())
+        .collect();
+    let atomic_numbers: Vec<u8> = result
+        .molecule
+        .atoms
+        .iter()
+        .map(|a| a.atomic_number)
+        .collect();
+
+    assert_eq!(elements, ["C", "Cl", "Br", "H", "H"]);
+    assert_eq!(atomic_numbers, [6, 17, 35, 1, 1]);
+    assert_eq!(types(&result), ["c3", "cl", "br", "h2", "h2"]);
+    let total: f64 = result.molecule.atoms.iter().map(|a| a.charge).sum();
+    assert!(total.abs() < 1e-3, "net charge {total}");
 }

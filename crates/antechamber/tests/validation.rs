@@ -1,18 +1,14 @@
 //! Validation tests: compare our antechamber output against AmberTools.
 
-use rst_antechamber::molecule::AcMolecule;
-use rst_antechamber::{AntechamberConfig, ChargeMethod};
+use rst_antechamber::{parameterize_sdf, AntechamberConfig, ChargeMethod};
 
 fn run_pipeline(sdf_content: &str, name: &str) -> rst_antechamber::AntechamberResult {
-    let mols = rst_core::sdf::parse_sdf(sdf_content).expect("Failed to parse SDF");
-    let ac_mol = AcMolecule::from_sdf(&mols[0]);
-
     let config = AntechamberConfig {
         net_charge: 0,
         charge_method: ChargeMethod::Am1Bcc,
     };
 
-    rst_antechamber::run_antechamber(ac_mol, &config)
+    parameterize_sdf(sdf_content, &config)
         .unwrap_or_else(|e| panic!("Antechamber failed for {}: {}", name, e))
 }
 
