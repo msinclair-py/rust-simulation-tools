@@ -754,6 +754,7 @@ name = "rst-ipsae"
 version = "0.1.0"
 dependencies = [
  "rayon",
+ "rst-core",
 ]
 
 [[package]]

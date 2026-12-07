@@ -14,6 +14,13 @@ pub fn compute_ipsae_scores(
 ) -> Result<IpsaeResult, String> {
     let n = structure.coords.len();
 
+    if structure.chains.len() != n {
+        return Err(format!(
+            "Chains length ({}) does not match number of coordinates ({})",
+            structure.chains.len(),
+            n
+        ));
+    }
     if plddt.len() != n {
         return Err(format!(
             "pLDDT length ({}) does not match number of residues ({})",
@@ -21,11 +28,14 @@ pub fn compute_ipsae_scores(
             n
         ));
     }
-    if pae.len() != n * n {
+    let expected_pae = n
+        .checked_mul(n)
+        .ok_or_else(|| format!("Number of residues ({}) overflows PAE matrix size", n))?;
+    if pae.len() != expected_pae {
         return Err(format!(
             "PAE length ({}) does not match N*N ({})",
             pae.len(),
-            n * n
+            expected_pae
         ));
     }
 
@@ -434,7 +444,6 @@ mod tests {
         let structure = Structure {
             coords: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
             chains: vec!["A".into(), "A".into()],
-            residue_names: vec!["ALA".into(), "GLY".into()],
             chain_types: [("A".into(), ChainType::Protein)].into(),
         };
         let plddt = vec![90.0, 85.0];
@@ -458,7 +467,6 @@ mod tests {
                 [9.0, 0.0, 0.0],
             ],
             chains: vec!["A".into(), "A".into(), "B".into(), "B".into()],
-            residue_names: vec!["ALA".into(), "ALA".into(), "GLY".into(), "GLY".into()],
             chain_types: [
                 ("A".into(), ChainType::Protein),
                 ("B".into(), ChainType::Protein),

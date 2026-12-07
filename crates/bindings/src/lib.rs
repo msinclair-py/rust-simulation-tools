@@ -26,7 +26,7 @@ use rst_core::topology::Topology;
 use rst_core::trajectory::dcd::{read_dcd_header, DcdReader, ReadAllError};
 use rst_core::trajectory::{FrameRange, MdcrdReader, TrajectoryFormat};
 
-use rst_ipsae::{ChainType, ScoringParams};
+use rst_ipsae::ScoringParams;
 
 use rst_tleap::IonCount;
 
@@ -1971,42 +1971,18 @@ fn compute_ipsae_from_arrays_py<'py>(
     pae_cutoff: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let coords_arr = coords.as_array();
+    if coords_arr.shape()[1] != 3 {
+        return Err(PyValueError::new_err(format!(
+            "coords must have shape (N, 3), got ({}, {})",
+            coords_arr.shape()[0],
+            coords_arr.shape()[1]
+        )));
+    }
     let n = coords_arr.shape()[0];
     let mut coord_vec = Vec::with_capacity(n);
     for i in 0..n {
         coord_vec.push([coords_arr[[i, 0]], coords_arr[[i, 1]], coords_arr[[i, 2]]]);
     }
-
-    let rust_chain_types: std::collections::HashMap<String, ChainType> = chain_types
-        .into_iter()
-        .map(|(k, v)| {
-            let ct = if v == "nucleic_acid" {
-                ChainType::NucleicAcid
-            } else {
-                ChainType::Protein
-            };
-            (k, ct)
-        })
-        .collect();
-
-    // Derive residue_names from chain_types (default to protein-like names)
-    let residue_names: Vec<String> = chains
-        .iter()
-        .map(|c| {
-            if rust_chain_types.get(c) == Some(&ChainType::NucleicAcid) {
-                "DA".to_string()
-            } else {
-                "ALA".to_string()
-            }
-        })
-        .collect();
-
-    let structure = rst_ipsae::Structure {
-        coords: coord_vec,
-        chains,
-        residue_names,
-        chain_types: rust_chain_types,
-    };
 
     let params = ScoringParams {
         pdockq_cutoff,
@@ -2015,9 +1991,15 @@ fn compute_ipsae_from_arrays_py<'py>(
     let plddt_slice = plddt.as_slice().map_err(PyValueError::new_err)?;
     let pae_slice = pae.as_slice().map_err(PyValueError::new_err)?;
 
-    let result =
-        rst_ipsae::scoring::compute_ipsae_scores(&structure, plddt_slice, pae_slice, &params)
-            .map_err(PyValueError::new_err)?;
+    let result = rst_ipsae::compute_ipsae_from_arrays(
+        &coord_vec,
+        &chains,
+        &chain_types,
+        plddt_slice,
+        pae_slice,
+        &params,
+    )
+    .map_err(PyValueError::new_err)?;
 
     ipsae_result_to_dict(py, &result)
 }
