@@ -1,7 +1,7 @@
+use rst_core::amber::inpcrd::{write_inpcrd, Inpcrd};
 use rst_core::selection::{select_full, Selection, SubsetSelection};
 use rst_core::topology::{Atom, Bond, BondType, LjTable, Topology, TopologyBuilder};
 use rst_minimize::config::MinimizeConfig;
-use rst_minimize::io::write_minimized_coords;
 use rst_minimize::minimizer::minimize;
 use rst_minimize::{minimize_file, MinimizeFileError};
 
@@ -100,7 +100,7 @@ fn solvated_ala_with_clashing_water() -> (Topology, Vec<[f64; 3]>) {
 #[test]
 fn backbone_restraint_on_solvated_protein_pins_backbone_and_leaves_water_oxygens_unrestrained() {
     let (top, initial) = solvated_ala_with_clashing_water();
-    let mut positions = initial.clone();
+    let positions = initial.clone();
 
     let cfg = MinimizeConfig {
         max_cycles: 150,
@@ -110,12 +110,12 @@ fn backbone_restraint_on_solvated_protein_pins_backbone_and_leaves_water_oxygens
         ..MinimizeConfig::default()
     };
 
-    let result = minimize(&top, &mut positions, &mut None, &cfg).unwrap();
+    let result = minimize(&top, &positions, None, &cfg).unwrap();
     assert!(result.final_energy.is_finite());
 
     // Protein backbone atoms (0..=3) remain pinned near their initial coordinates
     for bb_idx in 0..=3 {
-        let moved = dist(positions[bb_idx], initial[bb_idx]);
+        let moved = dist(result.positions[bb_idx], initial[bb_idx]);
         assert!(
             moved < 0.05,
             "protein backbone atom {bb_idx} moved too far ({moved:.4} A)"
@@ -123,8 +123,8 @@ fn backbone_restraint_on_solvated_protein_pins_backbone_and_leaves_water_oxygens
     }
 
     // Sidechain CB (atom 4) and explicit water oxygen (atom 5, named "O") move freely to relax
-    let cb_moved = dist(positions[4], initial[4]);
-    let wat_o_moved = dist(positions[5], initial[5]);
+    let cb_moved = dist(result.positions[4], initial[4]);
+    let wat_o_moved = dist(result.positions[5], initial[5]);
     assert!(
         cb_moved > 0.3,
         "unrestrained sidechain CB should relax, moved only {cb_moved:.4} A"
@@ -140,7 +140,6 @@ fn minimize_restraints_accept_all_subset_selection_forms_and_legacy_comma_indice
     let (top, initial) = solvated_ala_with_clashing_water();
 
     let run = |restraints: SubsetSelection| {
-        let mut pos = initial.clone();
         let cfg = MinimizeConfig {
             max_cycles: 60,
             sd_cycles: 30,
@@ -148,7 +147,8 @@ fn minimize_restraints_accept_all_subset_selection_forms_and_legacy_comma_indice
             restraint_weight: 25.0,
             ..MinimizeConfig::default()
         };
-        let res = minimize(&top, &mut pos, &mut None, &cfg).unwrap();
+        let res = minimize(&top, &initial, None, &cfg).unwrap();
+        let pos = res.positions.clone();
         (res, pos)
     };
 
@@ -197,7 +197,6 @@ fn positive_restraint_weight_with_invalid_out_of_range_or_empty_selection_errors
         SubsetSelection::Residues(vec![]),
         SubsetSelection::from(empty_sel),
     ] {
-        let mut pos = initial.clone();
         let cfg = MinimizeConfig {
             max_cycles: 5,
             restraints: Some(bad.clone()),
@@ -205,7 +204,7 @@ fn positive_restraint_weight_with_invalid_out_of_range_or_empty_selection_errors
             ..MinimizeConfig::default()
         };
         assert!(
-            minimize(&top, &mut pos, &mut None, &cfg).is_err(),
+            minimize(&top, &initial, None, &cfg).is_err(),
             "expected error for restraint {bad:?}"
         );
     }
@@ -213,7 +212,16 @@ fn positive_restraint_weight_with_invalid_out_of_range_or_empty_selection_errors
     // Verify minimize_file surfaces MinimizeFileError::Minimize on empty restraint selection
     let dir = tempfile::tempdir().unwrap();
     let inpcrd = dir.path().join("in.inpcrd");
-    write_minimized_coords(&inpcrd, &initial, None, "test").unwrap();
+    write_inpcrd(
+        &Inpcrd {
+            title: "test".to_string(),
+            positions: initial.clone(),
+            box_dimensions: None,
+            box_angles: None,
+        },
+        &inpcrd,
+    )
+    .unwrap();
     let bad_file_cfg = MinimizeConfig {
         max_cycles: 5,
         restraints: Some(SubsetSelection::Expr("resname NONEXISTENT".into())),

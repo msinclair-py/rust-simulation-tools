@@ -20,6 +20,25 @@ use crate::config::MinimizeConfig;
 use crate::force::{EnergyComponents, ForceContext};
 use crate::restraints::PositionalRestraints;
 
+/// Maximum deviation (in degrees) from 90° allowed for orthorhombic PME boxes.
+pub(crate) const ORTHORHOMBIC_ANGLE_TOL_DEG: f64 = 1e-3;
+
+/// Verify that all periodic box angles are within [`ORTHORHOMBIC_ANGLE_TOL_DEG`] of 90°.
+pub(crate) fn validate_orthorhombic_angles(angles: [f64; 3]) -> Result<(), String> {
+    for (label, angle) in [
+        ("alpha", angles[0]),
+        ("beta", angles[1]),
+        ("gamma", angles[2]),
+    ] {
+        if !angle.is_finite() || (angle - 90.0).abs() > ORTHORHOMBIC_ANGLE_TOL_DEG {
+            return Err(format!(
+                "Non-orthorhombic periodic box is not supported by orthorhombic PME minimization: {label} = {angle}° (expected 90° ± {ORTHORHOMBIC_ANGLE_TOL_DEG}°)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Result type
 // ============================================================================
@@ -27,6 +46,8 @@ use crate::restraints::PositionalRestraints;
 /// Result of a minimization run.
 #[derive(Debug, Clone)]
 pub struct MinimizeResult {
+    /// Minimized atomic coordinates in Angstroms.
+    pub positions: Vec<[f64; 3]>,
     /// Final energy in kcal/mol.
     pub final_energy: f64,
     /// Final RMS gradient in kcal/(mol*A).
@@ -89,27 +110,26 @@ fn forces_norm(f: &[[f64; 3]]) -> f64 {
 /// # Arguments
 ///
 /// * `topology` - AMBER topology with force field parameters.
-/// * `positions` - Atomic positions in Angstroms.  Modified in-place to
-///   the minimized coordinates.
-/// * `box_dims` - Periodic box dimensions.  Pass `None` for vacuum
+/// * `positions` - Initial atomic positions in Angstroms. Borrowed immutably;
+///   the minimized coordinates are returned on [`MinimizeResult::positions`].
+/// * `box_dims` - Periodic box dimensions in Angstroms. Pass `None` for vacuum
 ///   simulations (no PBC, no PME, all-pairs Coulomb).
 /// * `config` - Minimization parameters (cycles, convergence, step size,
 ///   restraints, etc.).
 ///
 /// # Returns
 ///
-/// A [`MinimizeResult`] with the final energy, RMS gradient, cycle count,
-/// and convergence status.
+/// A [`MinimizeResult`] with the minimized positions, final energy, RMS
+/// gradient, cycle count, and convergence status.
 ///
 /// # Errors
 ///
-/// Returns `Err(String)` if the system has no atoms or if an internal
-/// inconsistency is detected.
-#[allow(clippy::ptr_arg)]
+/// Returns `Err(String)` if the system has no atoms, position count mismatches
+/// the topology, or a periodic system has non-orthorhombic box angles.
 pub fn minimize(
     topology: &Topology,
-    positions: &mut Vec<[f64; 3]>,
-    box_dims: &mut Option<[f64; 3]>,
+    positions: &[[f64; 3]],
+    box_dims: Option<[f64; 3]>,
     config: &MinimizeConfig,
 ) -> Result<MinimizeResult, String> {
     let n_atoms = positions.len();
@@ -122,6 +142,12 @@ pub fn minimize(
             n_atoms,
             topology.n_atoms()
         ));
+    }
+
+    if box_dims.is_some() {
+        if let Some(box_info) = topology.box_info() {
+            validate_orthorhombic_angles([90.0, box_info.beta, 90.0])?;
+        }
     }
 
     // --- Set up restraints if requested ---
@@ -144,8 +170,9 @@ pub fn minimize(
     };
 
     // --- Create force context ---
+    let mut coords = positions.to_vec();
     let mut ctx =
-        ForceContext::with_restraints(topology, positions, *box_dims, config.cutoff, restraints);
+        ForceContext::with_restraints(topology, &coords, box_dims, config.cutoff, restraints);
 
     // --- Allocate working arrays ---
     let mut forces = vec![[0.0f64; 3]; n_atoms];
@@ -163,7 +190,7 @@ pub fn minimize(
     let mut cg_initialized = false;
 
     // --- Initial force evaluation ---
-    energy_components = ctx.compute_forces(topology, positions, box_dims, &mut forces);
+    energy_components = ctx.compute_forces(topology, &coords, &mut forces);
     energy = energy_components.total();
     rms = compute_rms_gradient(&forces);
 
@@ -175,6 +202,7 @@ pub fn minimize(
     if rms <= config.convergence_rms {
         info!("Already converged at start.");
         return Ok(MinimizeResult {
+            positions: coords,
             final_energy: energy,
             final_rms: rms,
             cycles: 0,
@@ -199,19 +227,18 @@ pub fn minimize(
 
         let scale = step_size / grad_norm;
         for i in 0..n_atoms {
-            new_positions[i][0] = positions[i][0] + scale * forces[i][0];
-            new_positions[i][1] = positions[i][1] + scale * forces[i][1];
-            new_positions[i][2] = positions[i][2] + scale * forces[i][2];
+            new_positions[i][0] = coords[i][0] + scale * forces[i][0];
+            new_positions[i][1] = coords[i][1] + scale * forces[i][1];
+            new_positions[i][2] = coords[i][2] + scale * forces[i][2];
         }
 
         // Evaluate energy at new positions.
-        let new_components =
-            ctx.compute_forces(topology, &new_positions, box_dims, &mut new_forces);
+        let new_components = ctx.compute_forces(topology, &new_positions, &mut new_forces);
         let new_energy = new_components.total();
 
         if new_energy < energy {
             // Accept step, grow step size.
-            positions[..n_atoms].copy_from_slice(&new_positions[..n_atoms]);
+            coords[..n_atoms].copy_from_slice(&new_positions[..n_atoms]);
             forces[..n_atoms].copy_from_slice(&new_forces[..n_atoms]);
             energy = new_energy;
             energy_components = new_components;
@@ -238,6 +265,7 @@ pub fn minimize(
                 cycle, rms, config.convergence_rms
             );
             return Ok(MinimizeResult {
+                positions: coords,
                 final_energy: energy,
                 final_rms: rms,
                 cycles: cycle,
@@ -258,7 +286,7 @@ pub fn minimize(
     // Phase 2: Conjugate Gradient (Polak-Ribiere)
     // ====================================================================
     // Re-evaluate forces at current positions to ensure consistency.
-    energy_components = ctx.compute_forces(topology, positions, box_dims, &mut forces);
+    energy_components = ctx.compute_forces(topology, &coords, &mut forces);
     energy = energy_components.total();
 
     while cycle < total_cycles {
@@ -270,6 +298,7 @@ pub fn minimize(
                 cycle, rms, config.convergence_rms
             );
             return Ok(MinimizeResult {
+                positions: coords,
                 final_energy: energy,
                 final_rms: rms,
                 cycles: cycle,
@@ -320,19 +349,18 @@ pub fn minimize(
 
         let scale = step_size / dir_norm;
         for i in 0..n_atoms {
-            new_positions[i][0] = positions[i][0] + scale * search_dir[i][0];
-            new_positions[i][1] = positions[i][1] + scale * search_dir[i][1];
-            new_positions[i][2] = positions[i][2] + scale * search_dir[i][2];
+            new_positions[i][0] = coords[i][0] + scale * search_dir[i][0];
+            new_positions[i][1] = coords[i][1] + scale * search_dir[i][1];
+            new_positions[i][2] = coords[i][2] + scale * search_dir[i][2];
         }
 
         // Evaluate at new positions.
-        let new_components =
-            ctx.compute_forces(topology, &new_positions, box_dims, &mut new_forces);
+        let new_components = ctx.compute_forces(topology, &new_positions, &mut new_forces);
         let new_energy = new_components.total();
 
         if new_energy < energy {
             // Accept step.
-            positions[..n_atoms].copy_from_slice(&new_positions[..n_atoms]);
+            coords[..n_atoms].copy_from_slice(&new_positions[..n_atoms]);
             forces[..n_atoms].copy_from_slice(&new_forces[..n_atoms]);
             energy = new_energy;
             energy_components = new_components;
@@ -372,6 +400,7 @@ pub fn minimize(
     }
 
     Ok(MinimizeResult {
+        positions: coords,
         final_energy: energy,
         final_rms: rms,
         cycles: cycle,
@@ -438,12 +467,14 @@ mod tests {
     #[test]
     fn minimize_result_fields() {
         let result = MinimizeResult {
+            positions: vec![[0.0, 0.0, 0.0]],
             final_energy: -100.0,
             final_rms: 0.005,
             cycles: 500,
             converged: true,
             energy_components: EnergyComponents::default(),
         };
+        assert_eq!(result.positions.len(), 1);
         assert!((result.final_energy - (-100.0)).abs() < 1e-10);
         assert_eq!(result.cycles, 500);
         assert!(result.converged);

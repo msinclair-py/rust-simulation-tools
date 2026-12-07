@@ -3,11 +3,8 @@
 
 use rst_core::amber::inpcrd::parse_inpcrd;
 use rst_core::amber::prmtop::parse_prmtop;
-use rst_mmpbsa::binding::{
-    compute_binding_energy_single_frame, BindingConfig, SolvationMethod, TrajectoryFormat,
-};
+use rst_mmpbsa::binding::{compute_binding_energy_single_frame, BindingSpec, SolvationMethod};
 use rst_mmpbsa::pb_energy::{compute_pb_energy_solvated, PbParams};
-use rst_mmpbsa::sa_energy::SaParams;
 use std::time::Instant;
 
 fn main() {
@@ -50,21 +47,14 @@ fn main() {
 
     // --- Full MM-PBSA binding energy ---
     println!("\n--- Full MM-PBSA binding energy ---");
-    let config = BindingConfig {
-        receptor_residues,
-        ligand_residues,
+    let spec = BindingSpec {
         solvation_method: SolvationMethod::PB(pb_params),
-        sa_params: SaParams::default(),
-        trajectory_format: TrajectoryFormat::Dcd,
-        stride: 1,
-        start_frame: 0,
-        end_frame: usize::MAX,
-        ..BindingConfig::default()
+        ..BindingSpec::from_residues(receptor_residues, ligand_residues)
     };
 
     let start = Instant::now();
-    let result = compute_binding_energy_single_frame(&topo, &coords, &config)
-        .expect("Binding energy failed");
+    let result =
+        compute_binding_energy_single_frame(&topo, &coords, &spec).expect("Binding energy failed");
     let elapsed = start.elapsed();
 
     println!("  Delta MM:    {:10.2} kcal/mol", result.delta_mm);

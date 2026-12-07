@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::system::System;
-use rst_core::amber::inpcrd_writer::InpcrdData;
+use rst_core::amber::inpcrd::Inpcrd;
 use rst_core::forcefield::parameters::ParameterSet;
 use rst_core::forcefield::CmapGrid;
 use rst_core::topology::{
@@ -272,12 +272,12 @@ fn assign_cmaps(
 
 /// Generate inpcrd data from a system.
 ///
-/// Extracts atomic positions and box information into the [`InpcrdData`]
+/// Extracts atomic positions and box information into the [`Inpcrd`]
 /// structure ready for writing to an inpcrd/rst7 file.
-pub fn generate_inpcrd_data(system: &System, title: &str) -> InpcrdData {
+pub fn generate_inpcrd_data(system: &System, title: &str) -> Inpcrd {
     let positions: Vec<[f64; 3]> = system.atoms.iter().map(|a| a.position).collect();
 
-    InpcrdData {
+    Inpcrd {
         title: title.to_owned(),
         positions,
         box_dimensions: system.box_dimensions,
