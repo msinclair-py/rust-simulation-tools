@@ -8,11 +8,13 @@
 
 use crate::pb_grid::{DielectricMaps, PbGrid};
 use rayon::prelude::*;
+use rst_core::units::COULOMB_KCAL_ANGSTROM;
 
 /// Boundary condition for the PB solve.
 #[derive(Debug, Clone)]
 pub enum BoundaryCondition {
     /// phi = 0 on all boundaries.
+    #[cfg(test)]
     Zero,
     /// Debye-Huckel single-sphere approximation on boundaries.
     DebyeHuckel,
@@ -64,7 +66,7 @@ fn for_each_boundary_point(dims: &[usize; 3], mut f: impl FnMut(usize, usize, us
 /// For a collection of charges, the DH potential at a boundary point is:
 ///   phi(r) = sum_i q_i * exp(-kappa|r-r_i|) / (eps_out * |r-r_i|)
 ///
-/// where the sum is over all atoms, with conversion factor 332.0522 for kcal*A/(mol*e^2).
+/// where the sum is over all atoms, with conversion factor `COULOMB_KCAL_ANGSTROM` for kcal*A/(mol*e^2).
 fn set_dh_boundary(
     potential: &mut [f64],
     grid: &PbGrid,
@@ -73,8 +75,6 @@ fn set_dh_boundary(
     kappa: f64,
     eps_out: f64,
 ) {
-    let conversion = 332.0522; // kcal*A/(mol*e^2)
-
     for_each_boundary_point(&grid.dims, |ix, iy, iz| {
         let pt = grid.point(ix, iy, iz);
         let mut phi = 0.0;
@@ -84,7 +84,7 @@ fn set_dh_boundary(
             let dz = pt[2] - c[2];
             let r = (dx * dx + dy * dy + dz * dz).sqrt();
             if r > 1e-10 {
-                phi += conversion * q * (-kappa * r).exp() / (eps_out * r);
+                phi += COULOMB_KCAL_ANGSTROM * q * (-kappa * r).exp() / (eps_out * r);
             }
         }
         let idx = grid.index(ix, iy, iz);
@@ -151,8 +151,8 @@ pub struct PbSolveResult {
     pub converged: bool,
 }
 
-// 4pi * 332.0522 converts from e/A^3 charge density to kcal/mol/e potential units
-const FOUR_PI_EC: f64 = 4.0 * std::f64::consts::PI * 332.0522;
+// 4pi * COULOMB_KCAL_ANGSTROM converts from e/A^3 charge density to kcal/mol/e potential units
+const FOUR_PI_EC: f64 = 4.0 * std::f64::consts::PI * COULOMB_KCAL_ANGSTROM;
 
 /// Compute the neighbor sum and diagonal coefficient at a grid point.
 ///
@@ -386,6 +386,7 @@ fn solve_lpbe_initial(
 
     // Set boundary conditions (re-applied even with initial potential)
     match &boundary {
+        #[cfg(test)]
         BoundaryCondition::Zero => {}
         BoundaryCondition::DebyeHuckel => {
             set_dh_boundary(&mut potential, grid, coords, charges, kappa_bulk, eps_out);
@@ -1033,6 +1034,7 @@ pub fn solve_lpbe_multigrid(
 
     // Set boundary conditions
     match &boundary {
+        #[cfg(test)]
         BoundaryCondition::Zero => {}
         BoundaryCondition::DebyeHuckel => {
             set_dh_boundary(&mut potential, grid, coords, charges, kappa_bulk, eps_out);

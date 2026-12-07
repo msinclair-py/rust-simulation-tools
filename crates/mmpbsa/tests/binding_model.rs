@@ -1,0 +1,268 @@
+use rst_core::selection::SubsetSelection;
+use rst_core::topology::{Atom, Bond, BondType, LjTable, Topology, TopologyBuilder};
+use rst_core::trajectory::FrameRange;
+use rst_mmpbsa::binding::{
+    compute_binding_energy, compute_binding_energy_single_frame, BindingModel, BindingSpec,
+    SolvationMethod, TrajectoryFormat, TrajectoryOptions,
+};
+use rst_mmpbsa::decomposition::decompose_binding_energy_selections;
+use rst_mmpbsa::gb_energy::GbParams;
+use rst_mmpbsa::pb_energy::PbParams;
+use rst_mmpbsa::sa_energy::SaParams;
+use rst_mmpbsa::MmpbsaError;
+
+/// Small solvated complex fixture:
+/// - Res 0: "ALA" (2 atoms) — receptor
+/// - Res 1: "LIG" (2 atoms) — ligand
+/// - Res 2: "WAT" (3 atoms) — explicit water (stripped)
+fn solvated_dimer_fixture() -> (Topology, Vec<[f64; 3]>) {
+    let mut b = TopologyBuilder::new("solvated dimer");
+    b.set_lj_table(LjTable::from_rmin_half_epsilon(&[
+        (1.90, 0.10), // 0: heavy atom
+        (1.20, 0.02), // 1: hydrogen
+    ]));
+    b.add_bond_type(BondType { k: 300.0, r0: 1.5 });
+    b.add_bond_type(BondType {
+        k: 553.0,
+        r0: 0.9572,
+    });
+
+    let mut coords = Vec::new();
+    let mut add = |b: &mut TopologyBuilder,
+                   name: &str,
+                   lj_type: usize,
+                   charge: f64,
+                   z: i32,
+                   mass: f64,
+                   radius: f64,
+                   pos: [f64; 3]| {
+        b.add_atom(Atom {
+            name: name.into(),
+            amber_type: name.into(),
+            lj_type,
+            charge,
+            atomic_number: z,
+            mass,
+            radius,
+            screen: 0.8,
+        });
+        coords.push(pos);
+    };
+
+    // Res 0: ALA (atoms 0, 1)
+    b.add_residue("ALA");
+    add(&mut b, "CA", 0, 0.30, 6, 12.01, 1.70, [0.0, 0.0, 0.0]);
+    add(&mut b, "O", 0, -0.30, 8, 16.00, 1.50, [1.5, 0.0, 0.0]);
+    b.add_bond(Bond { i: 0, j: 1, ty: 0 });
+
+    // Res 1: LIG (atoms 2, 3)
+    b.add_residue("LIG");
+    add(&mut b, "C1", 0, 0.40, 6, 12.01, 1.70, [4.2, 0.0, 0.0]);
+    add(&mut b, "O1", 0, -0.40, 8, 16.00, 1.50, [5.7, 0.0, 0.0]);
+    b.add_bond(Bond { i: 2, j: 3, ty: 0 });
+
+    // Res 2: WAT (atoms 4, 5, 6)
+    b.add_residue("WAT");
+    add(&mut b, "O", 0, -0.834, 8, 16.00, 1.50, [2.8, 0.0, 2.5]);
+    add(&mut b, "H1", 1, 0.417, 1, 1.008, 1.20, [3.4, 0.6, 2.5]);
+    add(&mut b, "H2", 1, 0.417, 1, 1.008, 1.20, [2.2, 0.6, 2.5]);
+    b.add_bond(Bond { i: 4, j: 5, ty: 1 });
+    b.add_bond(Bond { i: 4, j: 6, ty: 1 });
+
+    (b.build().unwrap(), coords)
+}
+
+#[test]
+fn binding_model_owns_stripped_topologies_and_evaluates_single_frame() {
+    let (top, coords) = solvated_dimer_fixture();
+    let spec = BindingSpec {
+        receptor: SubsetSelection::Residues(vec![0, 2]),
+        ligand: SubsetSelection::Residues(vec![1]),
+        allow_covalent_cuts: false,
+        solvation_method: SolvationMethod::GB(GbParams::default()),
+        sa_params: SaParams::default(),
+    };
+
+    let model = BindingModel::new(&top, &spec, Some(&coords)).expect("BindingModel::new failed");
+
+    // Stripped complex owns only solute atoms (ALA + LIG = 4 atoms)
+    assert_eq!(model.complex_topology().n_atoms(), 4);
+    assert_eq!(model.receptor_topology().n_atoms(), 2);
+    assert_eq!(model.ligand_topology().n_atoms(), 2);
+    assert!(model.warnings().is_empty());
+
+    let frame = model
+        .evaluate_frame(&coords)
+        .expect("evaluate_frame failed");
+    let via_free_fn = compute_binding_energy_single_frame(&top, &coords, &spec)
+        .expect("compute_binding_energy_single_frame failed");
+
+    assert!((frame.delta_mm - via_free_fn.delta_mm).abs() < 1e-12);
+    assert!((frame.delta_polar - via_free_fn.delta_polar).abs() < 1e-12);
+    assert!((frame.delta_sa - via_free_fn.delta_sa).abs() < 1e-12);
+    assert!((frame.delta_total - via_free_fn.delta_total).abs() < 1e-12);
+
+    // Pre-sliced complex coordinates (4 atoms) are also accepted directly
+    let complex_coords = &coords[..4];
+    let frame_presliced = model
+        .evaluate_frame(complex_coords)
+        .expect("evaluate_frame on pre-sliced coords failed");
+    assert!((frame_presliced.delta_total - frame.delta_total).abs() < 1e-12);
+}
+
+fn write_multi_frame_mdcrd(path: &std::path::Path, frames: &[Vec<[f64; 3]>]) {
+    use std::fmt::Write;
+    let mut out = String::from("synthetic multi-frame mdcrd\n");
+    for frame in frames {
+        let flat: Vec<f64> = frame.iter().flat_map(|c| c.iter().copied()).collect();
+        for (idx, val) in flat.iter().enumerate() {
+            write!(out, "{val:8.3}").unwrap();
+            if (idx + 1) % 10 == 0 || idx + 1 == flat.len() {
+                out.push('\n');
+            }
+        }
+    }
+    std::fs::write(path, out).unwrap();
+}
+
+#[test]
+fn binding_model_evaluates_trajectory_matching_per_frame_results() {
+    let (top, base_coords) = solvated_dimer_fixture();
+    let frame0 = base_coords.clone();
+    let mut frame1 = base_coords.clone();
+    frame1[2][0] += 0.25;
+    frame1[3][0] += 0.25;
+    let mut frame2 = base_coords.clone();
+    frame2[2][0] += 0.50;
+    frame2[3][0] += 0.50;
+    let all_frames = vec![frame0, frame1, frame2];
+
+    let traj_path = std::env::temp_dir().join(format!(
+        "rst_mmpbsa_binding_model_traj_{}.mdcrd",
+        std::process::id()
+    ));
+    write_multi_frame_mdcrd(&traj_path, &all_frames);
+
+    let spec = BindingSpec {
+        receptor: SubsetSelection::Residues(vec![0, 2]),
+        ligand: SubsetSelection::Residues(vec![1]),
+        allow_covalent_cuts: false,
+        solvation_method: SolvationMethod::GB(GbParams::default()),
+        sa_params: SaParams::default(),
+    };
+    let traj_opts = TrajectoryOptions {
+        format: TrajectoryFormat::Mdcrd { has_box: false },
+        range: FrameRange::default(),
+    };
+
+    let model = BindingModel::new(&top, &spec, None).expect("BindingModel::new failed");
+    let traj_res = model
+        .evaluate_trajectory(&traj_path, &traj_opts)
+        .expect("evaluate_trajectory failed");
+    let free_res = compute_binding_energy(&top, &traj_path, &spec, &traj_opts)
+        .expect("compute_binding_energy failed");
+    let _ = std::fs::remove_file(&traj_path);
+
+    assert_eq!(traj_res.frames.len(), 3);
+    assert_eq!(
+        traj_res.last_frame_coords.len(),
+        model.complex_topology().n_atoms()
+    );
+
+    for (i, coords) in all_frames.iter().enumerate() {
+        let single = model.evaluate_frame(coords).unwrap();
+        assert!((traj_res.frames[i].delta_total - single.delta_total).abs() < 1e-12);
+        assert!((traj_res.frames[i].delta_sa - single.delta_sa).abs() < 1e-12);
+    }
+    assert!((traj_res.mean_delta_total - free_res.mean_delta_total).abs() < 1e-12);
+    assert!((traj_res.std_delta_total - free_res.std_delta_total).abs() < 1e-12);
+}
+
+#[test]
+fn binding_model_decomposes_gb_frame_and_matches_free_function() {
+    let (top, coords) = solvated_dimer_fixture();
+    let gb_params = GbParams::default();
+    let sa_params = SaParams::default();
+    let spec = BindingSpec {
+        receptor: SubsetSelection::Residues(vec![0, 2]),
+        ligand: SubsetSelection::Residues(vec![1]),
+        allow_covalent_cuts: false,
+        solvation_method: SolvationMethod::GB(gb_params.clone()),
+        sa_params: sa_params.clone(),
+    };
+
+    let model = BindingModel::new(&top, &spec, Some(&coords)).expect("BindingModel::new failed");
+    let frame = model
+        .evaluate_frame(&coords)
+        .expect("evaluate_frame failed");
+    let decomp = model
+        .decompose_frame(&coords)
+        .expect("decompose_frame failed");
+    let via_free = decompose_binding_energy_selections(
+        &top,
+        &coords,
+        &spec.receptor,
+        &spec.ligand,
+        &gb_params,
+        &sa_params,
+        false,
+    )
+    .expect("decompose_binding_energy_selections failed");
+
+    assert_eq!(decomp.receptor_residues.len(), 1);
+    assert_eq!(decomp.receptor_residues[0].residue_index, 0);
+    assert_eq!(decomp.receptor_residues[0].residue_label, "ALA");
+    assert_eq!(decomp.ligand_residues.len(), 1);
+    assert_eq!(decomp.ligand_residues[0].residue_index, 1);
+    assert_eq!(decomp.ligand_residues[0].residue_label, "LIG");
+
+    let all: Vec<_> = decomp
+        .receptor_residues
+        .iter()
+        .chain(decomp.ligand_residues.iter())
+        .collect();
+    let sum_mm: f64 = all.iter().map(|r| r.vdw + r.elec).sum();
+    let sum_polar: f64 = all.iter().map(|r| r.polar).sum();
+    let sum_sa: f64 = all.iter().map(|r| r.sa).sum();
+
+    assert!((sum_mm - frame.delta_mm).abs() < 1e-10);
+    assert!((sum_polar - frame.delta_polar).abs() < 1e-10);
+    assert!((sum_sa - frame.delta_sa).abs() < 1e-10);
+
+    assert!(
+        (decomp.receptor_residues[0].total() - via_free.receptor_residues[0].total()).abs() < 1e-12
+    );
+    assert!(
+        (decomp.ligand_residues[0].total() - via_free.ligand_residues[0].total()).abs() < 1e-12
+    );
+
+    // Pre-sliced complex coordinates also work
+    let decomp_presliced = model
+        .decompose_frame(&coords[..4])
+        .expect("decompose_frame on pre-sliced coords failed");
+    assert!(
+        (decomp_presliced.receptor_residues[0].total() - decomp.receptor_residues[0].total()).abs()
+            < 1e-12
+    );
+}
+
+#[test]
+fn binding_model_decompose_frame_rejects_pb_with_typed_error() {
+    let (top, coords) = solvated_dimer_fixture();
+    let spec = BindingSpec {
+        receptor: SubsetSelection::Residues(vec![0]),
+        ligand: SubsetSelection::Residues(vec![1]),
+        allow_covalent_cuts: false,
+        solvation_method: SolvationMethod::PB(PbParams::default()),
+        sa_params: SaParams::default(),
+    };
+
+    let model = BindingModel::new(&top, &spec, Some(&coords)).expect("BindingModel::new failed");
+    let err = model
+        .decompose_frame(&coords)
+        .expect_err("PB BindingModel::decompose_frame must return an error");
+    assert!(
+        matches!(err, MmpbsaError::DecompositionRequiresGb),
+        "expected MmpbsaError::DecompositionRequiresGb, got {err:?}"
+    );
+}

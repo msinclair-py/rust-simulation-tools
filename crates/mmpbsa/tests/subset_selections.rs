@@ -1,8 +1,8 @@
 use rst_core::selection::{select_full, SubsetSelection};
 use rst_core::topology::{Atom, Bond, BondType, LjTable, Topology, TopologyBuilder};
 use rst_mmpbsa::binding::{
-    compute_binding_energy, compute_binding_energy_single_frame, BindingConfig, SolvationMethod,
-    TrajectoryFormat,
+    compute_binding_energy, compute_binding_energy_single_frame, BindingSpec, TrajectoryFormat,
+    TrajectoryOptions,
 };
 use rst_mmpbsa::decomposition::decompose_binding_energy_selections;
 use rst_mmpbsa::gb_energy::{compute_gb_energy_subset, GbParams};
@@ -84,20 +84,15 @@ fn pocket_complex_fixture() -> (Topology, Vec<[f64; 3]>) {
 fn binding_and_decomposition_accept_selections_and_preserve_original_residue_indices() {
     let (top, coords) = pocket_complex_fixture();
 
-    let baseline_cfg = BindingConfig {
-        receptor_residues: vec![2],
-        ligand_residues: vec![4],
-        solvation_method: SolvationMethod::GB(GbParams::default()),
-        ..BindingConfig::default()
-    };
-    let expected = compute_binding_energy_single_frame(&top, &coords, &baseline_cfg).unwrap();
+    let baseline_spec = BindingSpec::from_residues(vec![2], vec![4]);
+    let expected = compute_binding_energy_single_frame(&top, &coords, &baseline_spec).unwrap();
 
     // Pocket shell via coordinate-dependent VMD `within` expression (also matches WAT, which gets stripped!)
     let pocket_expr = SubsetSelection::Expr("not resname LIG and within 6.0 of resname LIG".into());
     let lig_sel = SubsetSelection::from(select_full(&top, "resname LIG").unwrap());
 
-    let expr_cfg = BindingConfig::with_selections(pocket_expr.clone(), lig_sel.clone());
-    let got_single = compute_binding_energy_single_frame(&top, &coords, &expr_cfg).unwrap();
+    let expr_spec = BindingSpec::new(pocket_expr.clone(), lig_sel.clone());
+    let got_single = compute_binding_energy_single_frame(&top, &coords, &expr_spec).unwrap();
     assert!((got_single.delta_total - expected.delta_total).abs() < 1e-10);
 
     // Trajectory path with coordinate-dependent `within` expression
@@ -115,12 +110,14 @@ fn binding_and_decomposition_accept_selections_and_preserve_original_residue_ind
         }
         std::fs::write(&mdcrd_path, out).unwrap();
     }
-    let got_traj = compute_binding_energy(&top, &mdcrd_path, &expr_cfg).unwrap();
+    let got_traj =
+        compute_binding_energy(&top, &mdcrd_path, &expr_spec, &TrajectoryOptions::default())
+            .unwrap();
     let _ = std::fs::remove_file(&mdcrd_path);
     assert!((got_traj.mean_delta_total - expected.delta_total).abs() < 1e-6);
 
     // PBC-wrapped trajectory frame 0: shift LIG +50 Å across a 50 Å box boundary so raw distance > 50 Å,
-    // verifying `prepare_pipeline` reimages frame 0 BEFORE evaluating `within 6.0 of resname LIG`!
+    // verifying trajectory setup reimages frame 0 BEFORE evaluating `within 6.0 of resname LIG`!
     let pbc_mdcrd_path = std::env::temp_dir().join(format!(
         "rst_mmpbsa_pbc_within_{}.mdcrd",
         std::process::id()
@@ -141,11 +138,12 @@ fn binding_and_decomposition_accept_selections_and_preserve_original_residue_ind
         writeln!(out, "{:8.3}{:8.3}{:8.3}", 50.0, 50.0, 50.0).unwrap();
         std::fs::write(&pbc_mdcrd_path, out).unwrap();
     }
-    let pbc_cfg = BindingConfig {
-        trajectory_format: TrajectoryFormat::Mdcrd { has_box: true },
-        ..expr_cfg.clone()
+    let pbc_traj_opts = TrajectoryOptions {
+        format: TrajectoryFormat::Mdcrd { has_box: true },
+        ..TrajectoryOptions::default()
     };
-    let got_pbc_traj = compute_binding_energy(&top, &pbc_mdcrd_path, &pbc_cfg).unwrap();
+    let got_pbc_traj =
+        compute_binding_energy(&top, &pbc_mdcrd_path, &expr_spec, &pbc_traj_opts).unwrap();
     let _ = std::fs::remove_file(&pbc_mdcrd_path);
     assert!((got_pbc_traj.mean_delta_total - expected.delta_total).abs() < 1e-6);
 
@@ -254,21 +252,13 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
     let top = b.build().unwrap();
 
     // 1. Overlapping receptor and ligand must fail.
-    let overlap_cfg = BindingConfig {
-        receptor_residues: vec![1, 2],
-        ligand_residues: vec![2, 4],
-        ..BindingConfig::default()
-    };
-    assert!(compute_binding_energy_single_frame(&top, &coords, &overlap_cfg).is_err());
+    let overlap_spec = BindingSpec::from_residues(vec![1, 2], vec![2, 4]);
+    assert!(compute_binding_energy_single_frame(&top, &coords, &overlap_spec).is_err());
 
     // 2. Pocket excision (Res 2 severed from Res 1 and Res 3, paired with non-covalent Res 4)
     // succeeds by default, emits a covalent-cut warning, AND internal strained bond energy inside Res 2 cancels!
-    let pocket_cfg = BindingConfig {
-        receptor_residues: vec![2],
-        ligand_residues: vec![4],
-        ..BindingConfig::default()
-    };
-    let pocket_e = compute_binding_energy_single_frame(&top, &coords, &pocket_cfg).unwrap();
+    let pocket_spec = BindingSpec::from_residues(vec![2], vec![4]);
+    let pocket_e = compute_binding_energy_single_frame(&top, &coords, &pocket_spec).unwrap();
     assert_eq!(
         pocket_e.warnings,
         vec![rst_mmpbsa::CovalentCutWarning::ExcisedComplexBoundary { severed_bonds: 2 }]
@@ -296,11 +286,7 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
 
     // 3. Direct covalent bond (or 1-3/1-4 excluded pair across an omitted linker atom) between
     // receptor and ligand is rejected by default, and allowed with a warning when allow_covalent_cuts = true.
-    let partner_cut_default = BindingConfig {
-        receptor_residues: vec![0, 1],
-        ligand_residues: vec![2, 3],
-        ..BindingConfig::default()
-    };
+    let partner_cut_default = BindingSpec::from_residues(vec![0, 1], vec![2, 3]);
     let cut_err = compute_binding_energy_single_frame(&top, &coords, &partner_cut_default)
         .expect_err("receptor-ligand covalent cut should error by default");
     assert!(
@@ -310,7 +296,7 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
 
     // Omitting 1 linker atom (atom 3) between atom 2 (Res 1) and atom 4 (Res 2) leaves a 1-3 covalent pair:
     // must ALSO be rejected by default!
-    let one_three_cut = BindingConfig::with_selections(
+    let one_three_cut = BindingSpec::new(
         SubsetSelection::Atoms(vec![2]),
         SubsetSelection::Atoms(vec![4]),
     );
@@ -327,7 +313,7 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
     )
     .is_err());
 
-    let partner_cut_allowed = BindingConfig {
+    let partner_cut_allowed = BindingSpec {
         allow_covalent_cuts: true,
         ..partner_cut_default
     };
@@ -364,9 +350,9 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
     let intra_frame = compute_binding_energy_single_frame(
         &top,
         &coords,
-        &BindingConfig {
+        &BindingSpec {
             allow_covalent_cuts: true,
-            ..BindingConfig::with_selections(
+            ..BindingSpec::new(
                 SubsetSelection::Atoms(vec![0, 8]),
                 SubsetSelection::Atoms(vec![9]),
             )
