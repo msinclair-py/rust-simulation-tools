@@ -538,7 +538,7 @@ class TestFingerprintSessionInMemoryAndSubsetSelection:
         session = FingerprintSession(topo)
 
         # Select ions + first water residue as target, peptide as binder.
-        session.set_target_selection("resname Na+ Cl- or (water and resid 13)")
+        session.set_target_selection("resname Na+ or resname Cl- or (water and resid 13)")
         session.set_binder_selection("protein")
 
         assert session.target_residue_labels == ["Na+", "Na+", "Cl-", "Cl-", "WAT"]
