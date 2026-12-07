@@ -128,7 +128,7 @@ impl<'a> SelectionContext<'a> {
                 let mut mask = vec![false; n];
                 for i in 0..n {
                     let resname = &self.topology.residue_labels()[residue_indices[i]];
-                    mask[i] = keywords::is_protein_residue(resname);
+                    mask[i] = keywords::is_protein_selection_residue(resname);
                 }
                 Ok(mask)
             }
@@ -145,7 +145,7 @@ impl<'a> SelectionContext<'a> {
                 for i in 0..n {
                     let resname = &self.topology.residue_labels()[residue_indices[i]];
                     let atomname = &self.topology.atom_names()[i];
-                    mask[i] = keywords::is_protein_residue(resname)
+                    mask[i] = keywords::is_protein_selection_residue(resname)
                         && keywords::is_backbone_atom(atomname);
                 }
                 Ok(mask)
