@@ -85,6 +85,20 @@ pub(crate) fn array2_to_coords(arr: &ndarray::ArrayView2<f64>) -> Vec<[f64; 3]> 
         .collect()
 }
 
+pub(crate) fn try_array2_to_coords(
+    arr: &ndarray::ArrayView2<f64>,
+    name: &str,
+) -> PyResult<Vec<[f64; 3]>> {
+    if arr.shape()[1] != 3 {
+        return Err(PyValueError::new_err(format!(
+            "{name} must have shape (n_atoms, 3), got ({}, {})",
+            arr.shape()[0],
+            arr.shape()[1]
+        )));
+    }
+    Ok(array2_to_coords(arr))
+}
+
 pub(crate) fn coords_to_array2(coords: &[[f64; 3]]) -> Array2<f64> {
     Array2::from(coords.to_vec())
 }
@@ -336,6 +350,14 @@ impl PySelection {
         self.inner.has_positions()
     }
 
+    /// Set or update the positions (in Å) for this selection from full-topology `(n_atoms, 3)` coordinates.
+    fn set_positions(&mut self, coordinates: PyReadonlyArray2<'_, f64>) -> PyResult<()> {
+        let coords_vec = try_array2_to_coords(&coordinates.as_array(), "coordinates")?;
+        self.inner
+            .set_positions(&coords_vec)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
     /// Unique residue names in the selection (deduplicated, sorted by residue index).
     #[getter]
     fn unique_residue_names<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -537,7 +559,7 @@ impl PyTopology {
     ) -> PyResult<Vec<usize>> {
         match coordinates {
             Some(coords) => {
-                let coords_vec = array2_to_coords(&coords.as_array());
+                let coords_vec = try_array2_to_coords(&coords.as_array(), "coordinates")?;
                 rst_core::selection::select_with_coordinates(&self.inner, expression, &coords_vec)
                     .map_err(|e| PyValueError::new_err(e.to_string()))
             }
@@ -573,7 +595,7 @@ impl PyTopology {
     ) -> PyResult<PySelection> {
         let selection = match coordinates {
             Some(coords) => {
-                let coords_vec = array2_to_coords(&coords.as_array());
+                let coords_vec = try_array2_to_coords(&coords.as_array(), "coordinates")?;
                 rst_core::selection::select_full_with_coordinates(
                     &self.inner,
                     expression,
@@ -2355,19 +2377,32 @@ impl PyMinimizeConfig {
         sd_cycles=None,
         convergence_rms=None,
         cutoff=None,
-        restraint_mask=None,
+        restraints=None,
         restraint_weight=None,
         initial_step_size=None,
+        restraint_mask=None,
     ))]
     fn new(
         max_cycles: Option<usize>,
         sd_cycles: Option<usize>,
         convergence_rms: Option<f64>,
         cutoff: Option<f64>,
-        restraint_mask: Option<String>,
+        restraints: Option<&Bound<'_, PyAny>>,
         restraint_weight: Option<f64>,
         initial_step_size: Option<f64>,
-    ) -> Self {
+        restraint_mask: Option<String>,
+    ) -> PyResult<Self> {
+        let restraints_sel = match (restraints, restraint_mask) {
+            (Some(_), Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "Pass either 'restraints' or 'restraint_mask', not both",
+                ));
+            }
+            (Some(obj), None) => Some(extract_atom_target(obj, "restraints")?),
+            (None, Some(legacy_expr)) => Some(SubsetSelection::Expr(legacy_expr)),
+            (None, None) => None,
+        };
+
         let mut config = MinimizeConfig::default();
         if let Some(v) = max_cycles {
             config.max_cycles = v;
@@ -2381,16 +2416,14 @@ impl PyMinimizeConfig {
         if let Some(v) = cutoff {
             config.cutoff = v;
         }
-        if restraint_mask.is_some() {
-            config.restraint_mask = restraint_mask;
-        }
+        config.restraints = restraints_sel;
         if let Some(v) = restraint_weight {
             config.restraint_weight = v;
         }
         if let Some(v) = initial_step_size {
             config.initial_step_size = v;
         }
-        PyMinimizeConfig { inner: config }
+        Ok(PyMinimizeConfig { inner: config })
     }
 
     #[getter]
@@ -2410,8 +2443,29 @@ impl PyMinimizeConfig {
         self.inner.cutoff
     }
     #[getter]
+    fn restraints<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.inner.restraints {
+            None => Ok(py.None().into_bound(py)),
+            Some(SubsetSelection::Expr(s)) => Ok(s.as_str().into_pyobject(py)?.into_any()),
+            Some(SubsetSelection::Atoms(v)) => Ok(PyList::new(py, v)?.into_any()),
+            Some(SubsetSelection::Residues(_)) => {
+                unreachable!("PyMinimizeConfig only constructs Expr, Atoms, or Selection")
+            }
+            Some(SubsetSelection::Selection(sel)) => Ok(Bound::new(
+                py,
+                PySelection {
+                    inner: (**sel).clone(),
+                },
+            )?
+            .into_any()),
+        }
+    }
+    #[getter]
     fn restraint_mask(&self) -> Option<String> {
-        self.inner.restraint_mask.clone()
+        match &self.inner.restraints {
+            Some(SubsetSelection::Expr(s)) => Some(s.clone()),
+            _ => None,
+        }
     }
     #[getter]
     fn restraint_weight(&self) -> f64 {

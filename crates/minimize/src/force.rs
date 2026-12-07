@@ -130,21 +130,21 @@ pub struct ForceContext {
     /// Exclusions, 1-4 scaling and Coulomb-scaled charges.
     pub mm: MmModel,
     /// Neighbour list and PME for periodic systems; `None` in vacuum.
-    pub periodic: Option<Periodic>,
+    periodic: Option<Periodic>,
     /// Optional positional restraints.
-    pub restraints: Option<PositionalRestraints>,
+    restraints: Option<PositionalRestraints>,
 }
 
 /// The long-range machinery of a periodic system.
-pub struct Periodic {
+struct Periodic {
     /// Cell-list neighbour list for the direct-space sum.
-    pub neighbor_list: NeighborList,
+    neighbor_list: NeighborList,
     /// Reciprocal-space electrostatics.
-    pub pme: PmeCalculator,
+    pme: PmeCalculator,
 }
 
 impl ForceContext {
-    /// Create a new force evaluation context.
+    /// Create a new force evaluation context without positional restraints.
     ///
     /// # Arguments
     ///
@@ -153,8 +153,16 @@ impl ForceContext {
     /// * `box_dims` - Orthorhombic box dimensions.  Pass `None` for vacuum
     ///   (no PBC, no PME, all-pairs Coulomb with no cutoff).
     /// * `cutoff` - Direct-space cutoff in Angstroms (periodic only).
-    /// * `restraints` - Optional positional restraints.
     pub fn new(
+        topology: &Topology,
+        positions: &[[f64; 3]],
+        box_dims: Option<[f64; 3]>,
+        cutoff: f64,
+    ) -> Self {
+        Self::with_restraints(topology, positions, box_dims, cutoff, None)
+    }
+
+    pub(crate) fn with_restraints(
         topology: &Topology,
         positions: &[[f64; 3]],
         box_dims: Option<[f64; 3]>,
@@ -333,7 +341,7 @@ mod tests {
         let (top, coords, dims) = periodic_system();
         assert!(top.excluded_pairs().count() > 0);
         let box_dims = Some(dims);
-        let mut ctx = ForceContext::new(&top, &coords, box_dims, 9.0, None);
+        let mut ctx = ForceContext::new(&top, &coords, box_dims, 9.0);
         let mut forces = vec![[0.0; 3]; coords.len()];
         let e = ctx.compute_forces(&top, &coords, &box_dims, &mut forces);
         assert!(e.cmap != 0.0 && e.elec_recip != 0.0 && e.elec_14 != 0.0 && e.vdw != 0.0);
@@ -387,7 +395,7 @@ mod tests {
         let dims = [40.0; 3];
         let box_dims = Some(dims);
         let coords = vec![[20.0, 20.0, 20.0], [21.5, 20.0, 20.0]];
-        let mut ctx = ForceContext::new(&top, &coords, box_dims, 9.0, None);
+        let mut ctx = ForceContext::new(&top, &coords, box_dims, 9.0);
         let mut forces = vec![[0.0; 3]; 2];
         let e = ctx.compute_forces(&top, &coords, &box_dims, &mut forces);
 

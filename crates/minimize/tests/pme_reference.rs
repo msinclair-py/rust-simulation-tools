@@ -42,7 +42,7 @@ fn solvated_peptide_periodic_electrostatics_matches_sander() {
     let want_14_eel = want["1-4 EEL"];
 
     // reference.energies was generated with cut=7.0, ntb=1.
-    let mut ctx = ForceContext::new(&top, &coords, box_dims, 7.0, None);
+    let mut ctx = ForceContext::new(&top, &coords, box_dims, 7.0);
     let mut forces = vec![[0.0; 3]; coords.len()];
     let e = ctx.compute_forces(&top, &coords, &box_dims, &mut forces);
 
@@ -67,7 +67,7 @@ fn solvated_peptide_periodic_electrostatics_matches_sander() {
 
     // With cut=9.0 (< half shortest box edge 9.93 A), alpha drops to 0.377
     // and the PME grid aliasing error shrinks to ~1.2 kcal/mol (< 0.03%).
-    let mut ctx9 = ForceContext::new(&top, &coords, box_dims, 9.0, None);
+    let mut ctx9 = ForceContext::new(&top, &coords, box_dims, 9.0);
     let e9 = ctx9.compute_forces(&top, &coords, &box_dims, &mut forces);
     let got_eel_9 = e9.elec_direct + e9.elec_recip;
     assert!(

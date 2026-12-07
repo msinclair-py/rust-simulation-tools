@@ -1,5 +1,6 @@
 //! Object-oriented Selection API providing MDAnalysis-style access to atom properties.
 
+use crate::selection::error::{check_coordinate_count, SelectionError};
 use crate::topology::Topology;
 use std::collections::HashSet;
 
@@ -39,6 +40,8 @@ pub struct Selection {
     pub n_atoms: usize,
     /// Number of unique residues in the selection
     pub n_residues: usize,
+    /// Total atom count of the parent Topology (for coordinate-length validation)
+    topology_n_atoms: usize,
     /// Optional positions for selected atoms (frame-dependent)
     positions: Option<Vec<[f64; 3]>>,
 }
@@ -52,7 +55,11 @@ impl Selection {
     ///
     /// # Returns
     /// A Selection containing copies of the relevant atom properties
-    pub fn from_indices(topology: &Topology, indices: Vec<usize>) -> Self {
+    pub fn from_indices(topology: &Topology, indices: Vec<usize>) -> Result<Self, SelectionError> {
+        topology
+            .check_atoms(&indices)
+            .map_err(SelectionError::new)?;
+        let topology_n_atoms = topology.n_atoms();
         let n_atoms = indices.len();
 
         // Pre-compute residue indices for the entire topology
@@ -90,7 +97,7 @@ impl Selection {
         unique_residue_data.sort_by_key(|(idx, _)| *idx);
         let n_residues = unique_residue_data.len();
 
-        Selection {
+        Ok(Selection {
             indices,
             atom_names,
             residue_names,
@@ -101,8 +108,9 @@ impl Selection {
             unique_residue_data,
             n_atoms,
             n_residues,
+            topology_n_atoms,
             positions: None,
-        }
+        })
     }
 
     /// Create a new Selection from atom indices, topology, and coordinates.
@@ -118,14 +126,10 @@ impl Selection {
         topology: &Topology,
         indices: Vec<usize>,
         coordinates: &[[f64; 3]],
-    ) -> Self {
-        let mut sel = Self::from_indices(topology, indices);
-
-        // Extract positions for selected atoms
-        let positions: Vec<[f64; 3]> = sel.indices.iter().map(|&idx| coordinates[idx]).collect();
-        sel.positions = Some(positions);
-
-        sel
+    ) -> Result<Self, SelectionError> {
+        let mut sel = Self::from_indices(topology, indices)?;
+        sel.set_positions(coordinates)?;
+        Ok(sel)
     }
 
     /// Get the positions of selected atoms, if available.
@@ -145,9 +149,11 @@ impl Selection {
     /// # Arguments
     /// * `coordinates` - Full coordinate array for all atoms in the topology.
     ///   Positions will be extracted for the selected atom indices.
-    pub fn set_positions(&mut self, coordinates: &[[f64; 3]]) {
+    pub fn set_positions(&mut self, coordinates: &[[f64; 3]]) -> Result<(), SelectionError> {
+        check_coordinate_count(coordinates, self.topology_n_atoms)?;
         let positions: Vec<[f64; 3]> = self.indices.iter().map(|&idx| coordinates[idx]).collect();
         self.positions = Some(positions);
+        Ok(())
     }
 
     /// Clear the positions from this selection.
@@ -279,6 +285,7 @@ impl Selection {
             unique_residue_data,
             n_atoms,
             n_residues,
+            topology_n_atoms: self.topology_n_atoms,
             positions,
         }
     }
@@ -369,6 +376,7 @@ impl Selection {
             unique_residue_data,
             n_atoms,
             n_residues,
+            topology_n_atoms: self.topology_n_atoms.max(other.topology_n_atoms),
             positions,
         }
     }
@@ -385,7 +393,7 @@ mod tests {
     #[test]
     fn test_selection_from_indices() {
         let top = make_test_topology();
-        let sel = Selection::from_indices(&top, vec![0, 1, 2]);
+        let sel = Selection::from_indices(&top, vec![0, 1, 2]).unwrap();
 
         assert_eq!(sel.n_atoms, 3);
         assert_eq!(sel.n_residues, 1);
@@ -399,7 +407,7 @@ mod tests {
     #[test]
     fn test_selection_multiple_residues() {
         let top = make_test_topology();
-        let sel = Selection::from_indices(&top, vec![1, 4]); // CA from ALA, H1 from WAT
+        let sel = Selection::from_indices(&top, vec![1, 4]).unwrap(); // CA from ALA, H1 from WAT
 
         assert_eq!(sel.n_atoms, 2);
         assert_eq!(sel.n_residues, 2);
@@ -412,7 +420,7 @@ mod tests {
     #[test]
     fn test_selection_total_mass() {
         let top = make_test_topology();
-        let sel = Selection::from_indices(&top, vec![0, 1, 2]); // N, CA, C
+        let sel = Selection::from_indices(&top, vec![0, 1, 2]).unwrap(); // N, CA, C
         let expected_mass = 14.0 + 12.0 + 12.0;
         assert!((sel.total_mass() - expected_mass).abs() < 1e-10);
     }
@@ -420,7 +428,7 @@ mod tests {
     #[test]
     fn test_selection_total_charge() {
         let top = make_test_topology();
-        let sel = Selection::from_indices(&top, vec![0, 1, 2]); // charges: 0.1, -0.2, 0.3
+        let sel = Selection::from_indices(&top, vec![0, 1, 2]).unwrap(); // charges: 0.1, -0.2, 0.3
         let expected_charge = 0.1 + (-0.2) + 0.3;
         assert!((sel.total_charge() - expected_charge).abs() < 1e-10);
     }
@@ -428,8 +436,8 @@ mod tests {
     #[test]
     fn test_selection_union() {
         let top = make_test_topology();
-        let sel1 = Selection::from_indices(&top, vec![0, 1]);
-        let sel2 = Selection::from_indices(&top, vec![1, 2, 3]);
+        let sel1 = Selection::from_indices(&top, vec![0, 1]).unwrap();
+        let sel2 = Selection::from_indices(&top, vec![1, 2, 3]).unwrap();
 
         let union = sel1.union(&sel2);
         assert_eq!(union.indices, vec![0, 1, 2, 3]);
@@ -440,8 +448,8 @@ mod tests {
     #[test]
     fn test_selection_intersection() {
         let top = make_test_topology();
-        let sel1 = Selection::from_indices(&top, vec![0, 1, 2]);
-        let sel2 = Selection::from_indices(&top, vec![1, 2, 3]);
+        let sel1 = Selection::from_indices(&top, vec![0, 1, 2]).unwrap();
+        let sel2 = Selection::from_indices(&top, vec![1, 2, 3]).unwrap();
 
         let inter = sel1.intersection(&sel2);
         assert_eq!(inter.indices, vec![1, 2]);
@@ -451,8 +459,8 @@ mod tests {
     #[test]
     fn test_selection_difference() {
         let top = make_test_topology();
-        let sel1 = Selection::from_indices(&top, vec![0, 1, 2, 3]);
-        let sel2 = Selection::from_indices(&top, vec![2, 3]);
+        let sel1 = Selection::from_indices(&top, vec![0, 1, 2, 3]).unwrap();
+        let sel2 = Selection::from_indices(&top, vec![2, 3]).unwrap();
 
         let diff = sel1.difference(&sel2);
         assert_eq!(diff.indices, vec![0, 1]);
@@ -462,7 +470,7 @@ mod tests {
     #[test]
     fn test_empty_selection() {
         let top = make_test_topology();
-        let sel = Selection::from_indices(&top, vec![]);
+        let sel = Selection::from_indices(&top, vec![]).unwrap();
 
         assert_eq!(sel.n_atoms, 0);
         assert_eq!(sel.n_residues, 0);
@@ -476,7 +484,7 @@ mod tests {
     fn test_selection_preserves_order() {
         let top = make_test_topology();
         // Indices not in order
-        let sel = Selection::from_indices(&top, vec![3, 1, 4]);
+        let sel = Selection::from_indices(&top, vec![3, 1, 4]).unwrap();
 
         assert_eq!(sel.indices, vec![3, 1, 4]);
         assert_eq!(sel.atom_names, vec!["O", "CA", "H1"]);
@@ -485,7 +493,7 @@ mod tests {
     #[test]
     fn test_selection_without_positions() {
         let top = make_test_topology();
-        let sel = Selection::from_indices(&top, vec![0, 1, 2]);
+        let sel = Selection::from_indices(&top, vec![0, 1, 2]).unwrap();
 
         assert!(!sel.has_positions());
         assert!(sel.positions().is_none());
@@ -503,7 +511,7 @@ mod tests {
             [11.0, 0.0, 0.0],
         ];
 
-        let sel = Selection::from_indices_with_coordinates(&top, vec![0, 1, 2], &coords);
+        let sel = Selection::from_indices_with_coordinates(&top, vec![0, 1, 2], &coords).unwrap();
 
         assert!(sel.has_positions());
         let pos = sel.positions().unwrap();
@@ -516,7 +524,7 @@ mod tests {
     #[test]
     fn test_selection_set_positions() {
         let top = make_test_topology();
-        let mut sel = Selection::from_indices(&top, vec![0, 1, 2]);
+        let mut sel = Selection::from_indices(&top, vec![0, 1, 2]).unwrap();
         assert!(!sel.has_positions());
 
         let coords: Vec<[f64; 3]> = vec![
@@ -528,7 +536,7 @@ mod tests {
             [11.0, 0.0, 0.0],
         ];
 
-        sel.set_positions(&coords);
+        sel.set_positions(&coords).unwrap();
         assert!(sel.has_positions());
         let pos = sel.positions().unwrap();
         assert_eq!(pos[0], [0.0, 0.0, 0.0]);
@@ -551,8 +559,8 @@ mod tests {
             [11.0, 0.0, 0.0],
         ];
 
-        let sel1 = Selection::from_indices_with_coordinates(&top, vec![0, 1, 2], &coords);
-        let sel2 = Selection::from_indices(&top, vec![1, 2, 3]);
+        let sel1 = Selection::from_indices_with_coordinates(&top, vec![0, 1, 2], &coords).unwrap();
+        let sel2 = Selection::from_indices(&top, vec![1, 2, 3]).unwrap();
 
         // intersection: sel1 has positions, sel2 does not
         let inter = sel1.intersection(&sel2);
@@ -575,8 +583,8 @@ mod tests {
             [11.0, 0.0, 0.0],
         ];
 
-        let sel1 = Selection::from_indices_with_coordinates(&top, vec![0, 1], &coords);
-        let sel2 = Selection::from_indices_with_coordinates(&top, vec![2, 3], &coords);
+        let sel1 = Selection::from_indices_with_coordinates(&top, vec![0, 1], &coords).unwrap();
+        let sel2 = Selection::from_indices_with_coordinates(&top, vec![2, 3], &coords).unwrap();
 
         // union: both have positions
         let union = sel1.union(&sel2);
@@ -585,7 +593,7 @@ mod tests {
         assert_eq!(pos.len(), 4);
 
         // union: only one has positions - should drop positions
-        let sel3 = Selection::from_indices(&top, vec![4, 5]);
+        let sel3 = Selection::from_indices(&top, vec![4, 5]).unwrap();
         let union2 = sel1.union(&sel3);
         assert!(!union2.has_positions());
     }

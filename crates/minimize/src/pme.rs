@@ -462,8 +462,6 @@ pub struct PmeCalculator {
     alpha: f64,
     /// FFT grid dimensions `[nx, ny, nz]`.
     grid_dims: [usize; 3],
-    /// B-spline order (always 4 for this implementation).
-    order: usize,
     /// Real-valued charge grid, length `nx * ny * nz`.
     charge_grid: Vec<f64>,
     /// Complex grid for FFT, length `nx * ny * nz`.
@@ -527,7 +525,6 @@ impl PmeCalculator {
         PmeCalculator {
             alpha,
             grid_dims,
-            order: PME_ORDER,
             charge_grid: vec![0.0; total],
             fft_grid: vec![Complex64::new(0.0, 0.0); total],
             bc_grid,
@@ -544,15 +541,10 @@ impl PmeCalculator {
     }
 
     /// Get the FFT grid dimensions.
+    #[cfg(test)]
     #[inline]
     pub fn grid_dims(&self) -> [usize; 3] {
         self.grid_dims
-    }
-
-    /// Get the B-spline interpolation order (always 4 for this implementation).
-    #[inline]
-    pub fn order(&self) -> usize {
-        self.order
     }
 
     /// Recompute the influence function if the box dimensions have changed.
