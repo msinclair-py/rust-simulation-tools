@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rst_core::amber::inpcrd_writer::write_inpcrd;
+use rst_core::amber::inpcrd::write_inpcrd;
 use rst_core::amber::prmtop::parse_prmtop;
 use rst_core::amber::prmtop_writer::write_prmtop;
 use rst_tleap::{System, SystemBuilder};
@@ -122,7 +122,7 @@ fn assert_system_matches_reference(name: &str, builder: &SystemBuilder, system: 
     write_prmtop(&topology, &dir.join("ours.prmtop")).unwrap();
     write_inpcrd(
         &builder.generate_inpcrd(system, name),
-        &dir.join("ours.inpcrd"),
+        dir.join("ours.inpcrd"),
     )
     .unwrap();
 

@@ -24,7 +24,7 @@
 
 use std::path::Path;
 
-use rst_core::amber::inpcrd_writer::{write_inpcrd, InpcrdData};
+use rst_core::amber::inpcrd::{write_inpcrd, Inpcrd};
 use rst_core::amber::prmtop_writer::write_prmtop;
 use rst_core::element;
 use rst_core::forcefield::atom_types::element_from_type;
@@ -389,7 +389,7 @@ impl SystemBuilder {
     }
 
     /// Generate inpcrd data without writing to disk.
-    pub fn generate_inpcrd(&self, system: &System, title: &str) -> InpcrdData {
+    pub fn generate_inpcrd(&self, system: &System, title: &str) -> Inpcrd {
         generate_inpcrd_data(system, title)
     }
 
