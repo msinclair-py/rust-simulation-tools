@@ -949,6 +949,14 @@ impl PyGbModel {
             PyGbModel::ObcII => GbModel::ObcII,
         }
     }
+
+    fn from_rust(model: GbModel) -> Self {
+        match model {
+            GbModel::Hct => PyGbModel::Hct,
+            GbModel::ObcI => PyGbModel::ObcI,
+            GbModel::ObcII => PyGbModel::ObcII,
+        }
+    }
 }
 
 /// Generalized Born solvation parameters (lengths `offset`, `rgbmax`, `cutoff` in Å;
@@ -1002,6 +1010,10 @@ impl PyGbParams {
     }
 
     #[getter]
+    fn model(&self) -> PyGbModel {
+        PyGbModel::from_rust(self.inner.model)
+    }
+    #[getter]
     fn solute_dielectric(&self) -> f64 {
         self.inner.solute_dielectric
     }
@@ -1016,6 +1028,14 @@ impl PyGbParams {
     #[getter]
     fn temperature(&self) -> f64 {
         self.inner.temperature
+    }
+    #[getter]
+    fn offset(&self) -> f64 {
+        self.inner.offset
+    }
+    #[getter]
+    fn rgbmax(&self) -> f64 {
+        self.inner.rgbmax
     }
     #[getter]
     fn cutoff(&self) -> f64 {
@@ -1094,6 +1114,10 @@ impl PyPbParams {
         self.inner.grid_spacing
     }
     #[getter]
+    fn grid_buffer(&self) -> f64 {
+        self.inner.grid_buffer
+    }
+    #[getter]
     fn solute_dielectric(&self) -> f64 {
         self.inner.solute_dielectric
     }
@@ -1108,6 +1132,30 @@ impl PyPbParams {
     #[getter]
     fn temperature(&self) -> f64 {
         self.inner.temperature
+    }
+    #[getter]
+    fn probe_radius(&self) -> f64 {
+        self.inner.probe_radius
+    }
+    #[getter]
+    fn ion_radius(&self) -> f64 {
+        self.inner.ion_radius
+    }
+    #[getter]
+    fn tolerance(&self) -> f64 {
+        self.inner.tolerance
+    }
+    #[getter]
+    fn max_iterations(&self) -> usize {
+        self.inner.max_iterations
+    }
+    #[getter]
+    fn fillratio(&self) -> f64 {
+        self.inner.fillratio
+    }
+    #[getter]
+    fn fscale(&self) -> usize {
+        self.inner.fscale
     }
 }
 
@@ -1730,7 +1778,7 @@ fn compute_binding_energy_py(
             stride,
         },
     };
-    let inner = binding::compute_binding_energy_with_spec(
+    let inner = binding::compute_binding_energy(
         &topo,
         std::path::Path::new(trajectory_path),
         &spec,
@@ -1765,9 +1813,8 @@ fn compute_binding_energy_single_frame_py(
         solvation_method: build_solvation_method(gb_params, pb_params),
         sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
     };
-    let inner =
-        binding::compute_binding_energy_single_frame_spec(&topology.inner, &coords_vec, &spec)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let inner = binding::compute_binding_energy_single_frame(&topology.inner, &coords_vec, &spec)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     emit_py_warnings(py, &inner.warnings)?;
     Ok(PyFrameEnergy { inner })
 }

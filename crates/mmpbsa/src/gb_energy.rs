@@ -67,80 +67,6 @@ pub struct GbEnergy {
     pub born_radii: Vec<f64>,
 }
 
-/// Cache for Born radii reuse across frames with similar coordinates.
-///
-/// When the RMSD between the current and cached coordinates is below
-/// `rmsd_threshold`, the cached Born radii are reused without recomputation.
-pub struct GbCache {
-    coords: Vec<[f64; 3]>,
-    born_radii: Vec<f64>,
-    rmsd_threshold: f64,
-}
-
-impl GbCache {
-    /// Create a new empty cache with the given RMSD threshold (Angstroms).
-    /// A threshold of 0.5 Angstroms is typical.
-    pub fn new(rmsd_threshold: f64) -> Self {
-        Self {
-            coords: Vec::new(),
-            born_radii: Vec::new(),
-            rmsd_threshold,
-        }
-    }
-
-    /// Check if cached radii can be reused for the given coordinates.
-    fn try_reuse(&self, coords: &[[f64; 3]]) -> Option<&[f64]> {
-        if self.coords.len() != coords.len() || self.coords.is_empty() {
-            return None;
-        }
-        let n = coords.len() as f64;
-        let sum_sq: f64 = self
-            .coords
-            .iter()
-            .zip(coords.iter())
-            .map(|(a, b)| {
-                let dx = a[0] - b[0];
-                let dy = a[1] - b[1];
-                let dz = a[2] - b[2];
-                dx * dx + dy * dy + dz * dz
-            })
-            .sum();
-        let rmsd = (sum_sq / n).sqrt();
-        if rmsd < self.rmsd_threshold {
-            Some(&self.born_radii)
-        } else {
-            None
-        }
-    }
-
-    /// Update the cache with new coordinates and Born radii.
-    fn update(&mut self, coords: &[[f64; 3]], born_radii: &[f64]) {
-        self.coords.clear();
-        self.coords.extend_from_slice(coords);
-        self.born_radii.clear();
-        self.born_radii.extend_from_slice(born_radii);
-    }
-}
-
-/// Compute the Debye-Hückel screening parameter κ in Å⁻¹.
-///
-/// Uses the relation κ = sqrt(8π·l_B·N_A·c·10⁻²⁷) where l_B is the
-/// Bjerrum length in Å at the given temperature.
-pub(crate) fn compute_kappa(salt_conc: f64, solvent_dielectric: f64, temperature: f64) -> f64 {
-    if salt_conc <= 0.0 {
-        return 0.0;
-    }
-    // kB*T in kcal/mol
-    // Bjerrum length l_B = 332.0522 / (ε_r * kB*T) Å
-    // κ² = 8π * l_B * N_A * c * 1e-27
-    //    = 8π * 332.0522 * 6.022e-4 * c / (ε_r * 0.00198688 * T)
-    let t = temperature;
-    let kb = 0.00198688; // kcal/(mol·K)
-    let na_factor = 6.022e-4; // N_A * 1e-27
-    let factor = 8.0 * std::f64::consts::PI * 332.0522 * na_factor;
-    (factor * salt_conc / (solvent_dielectric * kb * t)).sqrt()
-}
-
 /// Compute effective Born radii using HCT pairwise descreening with optional OBC corrections.
 ///
 /// Coordinates must be in Angstroms. Returns Born radii in Angstroms.
@@ -286,7 +212,7 @@ fn compute_gb_energy_from_radii(
 ) -> f64 {
     let n = topology.n_atoms();
     let q = topology.charges();
-    let kappa = compute_kappa(
+    let kappa = crate::debye_huckel_kappa(
         params.salt_concentration,
         params.solvent_dielectric,
         params.temperature,
@@ -366,35 +292,12 @@ pub fn compute_gb_energy_subset(
     coords: &[[f64; 3]],
     params: &GbParams,
     selection: Option<&SubsetSelection>,
-) -> Result<(GbEnergy, Vec<crate::subsystem::CovalentCutWarning>), crate::subsystem::SubsystemError>
-{
+) -> Result<(GbEnergy, Vec<crate::CovalentCutWarning>), crate::SubsystemError> {
     let sub = extract_single_subsystem(topology, coords, selection)?;
     Ok((
         compute_gb_energy(&sub.topology, &sub.coords, params),
         sub.warnings,
     ))
-}
-
-/// Compute GB energy with optional Born radii caching.
-///
-/// If `cache` contains radii from a previous frame with similar coordinates
-/// (RMSD < threshold), those radii are reused. Otherwise, radii are
-/// recomputed and the cache is updated.
-pub fn compute_gb_energy_cached(
-    topology: &Topology,
-    coords: &[[f64; 3]],
-    params: &GbParams,
-    cache: &mut GbCache,
-) -> GbEnergy {
-    if let Some(cached_radii) = cache.try_reuse(coords) {
-        let born_radii = cached_radii.to_vec();
-        let total = compute_gb_energy_from_radii(topology, coords, params, &born_radii);
-        return GbEnergy { total, born_radii };
-    }
-
-    let result = compute_gb_energy(topology, coords, params);
-    cache.update(coords, &result.born_radii);
-    result
 }
 
 #[cfg(test)]
@@ -403,7 +306,7 @@ mod tests {
 
     #[test]
     fn test_compute_kappa() {
-        let kappa = compute_kappa(0.15, 78.3, 300.0);
+        let kappa = crate::debye_huckel_kappa(0.15, 78.3, 300.0);
         // Reference: AMBER reports kappa=0.127315 for 0.15M salt, ε=78.3
         assert!(
             (kappa - 0.127315).abs() < 0.001,
@@ -414,8 +317,8 @@ mod tests {
 
     #[test]
     fn test_kappa_zero_salt() {
-        assert_eq!(compute_kappa(0.0, 78.3, 300.0), 0.0);
-        assert_eq!(compute_kappa(-1.0, 78.3, 300.0), 0.0);
+        assert_eq!(crate::debye_huckel_kappa(0.0, 78.3, 300.0), 0.0);
+        assert_eq!(crate::debye_huckel_kappa(-1.0, 78.3, 300.0), 0.0);
     }
 
     #[test]

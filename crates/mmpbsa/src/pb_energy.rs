@@ -5,10 +5,7 @@
 
 use rayon;
 
-use crate::pb_grid::{
-    assign_dielectrics, assign_kappa, auto_grid, map_charges, topology_charges, topology_radii,
-    PbGrid,
-};
+use crate::pb_grid::{assign_dielectrics, assign_kappa, auto_grid, map_charges, PbGrid};
 use crate::pb_solver::{
     compute_elec_energy, interpolated_boundary, solve_lpbe_multigrid, BoundaryCondition,
     PbSolveResult,
@@ -73,19 +70,6 @@ pub struct PbEnergy {
     pub total: f64,
 }
 
-/// Compute the Debye-Hückel screening parameter κ in Å⁻¹.
-///
-/// Reuses the same formula as `gb_energy::compute_kappa`.
-pub(crate) fn compute_kappa(salt_conc: f64, solvent_dielectric: f64, temperature: f64) -> f64 {
-    if salt_conc <= 0.0 {
-        return 0.0;
-    }
-    let kb = 0.00198688; // kcal/(mol·K)
-    let na_factor = 6.022e-4; // N_A * 1e-27
-    let factor = 8.0 * std::f64::consts::PI * 332.0522 * na_factor;
-    (factor * salt_conc / (solvent_dielectric * kb * temperature)).sqrt()
-}
-
 /// Build a coarse grid for focusing.
 ///
 /// The coarse grid covers `fillratio` × the molecule extent, with spacing
@@ -145,19 +129,15 @@ fn pb_solve_with_focusing(
     kappa: f64,
     use_ionic: bool,
 ) -> (PbSolveResult, f64) {
-    // Determine DH BC parameters for the initial (or only) solve
     let bc_kappa = if use_ionic { kappa } else { 0.0 };
 
-    match coarse_grid {
-        Some(cgrid) => {
-            // === Two-level focusing ===
-            // 1. Solve on coarse grid with DH/Coulomb BCs
-            let coarse_charges = map_charges(cgrid, coords, charges);
-            let coarse_diel =
-                assign_dielectrics(cgrid, coords, radii, params.probe_radius, eps_in, eps_out);
-            let coarse_kappa = if use_ionic {
+    let solve_on_grid =
+        |grid: &PbGrid, charge_map: &[f64], bc: BoundaryCondition, tol: f64| -> PbSolveResult {
+            let diel =
+                assign_dielectrics(grid, coords, radii, params.probe_radius, eps_in, eps_out);
+            let kappa_map = if use_ionic {
                 assign_kappa(
-                    cgrid,
+                    grid,
                     coords,
                     radii,
                     params.ion_radius,
@@ -165,27 +145,35 @@ fn pb_solve_with_focusing(
                     params.solvent_dielectric,
                 )
             } else {
-                vec![0.0; cgrid.len()]
+                vec![0.0; grid.len()]
             };
 
-            let coarse_result = solve_lpbe_multigrid(
-                cgrid,
-                &coarse_charges,
-                &coarse_diel,
-                &coarse_kappa,
-                BoundaryCondition::DebyeHuckel,
+            solve_lpbe_multigrid(
+                grid,
+                charge_map,
+                &diel,
+                &kappa_map,
+                bc,
                 coords,
                 charges,
                 bc_kappa,
                 eps_out,
-                params.tolerance * 10.0, // coarser tolerance for speed
+                tol,
                 params.max_iterations,
+            )
+        };
+
+    let fine_bc = match coarse_grid {
+        Some(cgrid) => {
+            let coarse_charges = map_charges(cgrid, coords, charges);
+            let coarse_result = solve_on_grid(
+                cgrid,
+                &coarse_charges,
+                BoundaryCondition::DebyeHuckel,
+                params.tolerance * 10.0,
             );
 
             // Validate coarse solve before using for focusing BCs.
-            // If the coarse solve didn't converge, its potential may be garbage
-            // and would corrupt the fine-grid solve via interpolated BCs.
-            // Also check that the potential values are finite and reasonable.
             let coarse_ok = coarse_result.converged && {
                 let max_pot = coarse_result
                     .potential
@@ -194,132 +182,27 @@ fn pb_solve_with_focusing(
                 max_pot.is_finite() && max_pot < 1e10
             };
 
-            if !coarse_ok {
+            if coarse_ok {
+                BoundaryCondition::Interpolated(interpolated_boundary(
+                    fine_grid,
+                    cgrid,
+                    &coarse_result.potential,
+                ))
+            } else {
                 log::warn!(
                     "Coarse focusing solve failed (converged={}, residual={:.2e}), falling back to non-focusing",
                     coarse_result.converged,
                     coarse_result.final_residual,
                 );
-                // Fall back to single-level solve with DH BCs on the fine grid
-                let fine_diel = assign_dielectrics(
-                    fine_grid,
-                    coords,
-                    radii,
-                    params.probe_radius,
-                    eps_in,
-                    eps_out,
-                );
-                let fine_kappa = if use_ionic {
-                    assign_kappa(
-                        fine_grid,
-                        coords,
-                        radii,
-                        params.ion_radius,
-                        kappa,
-                        params.solvent_dielectric,
-                    )
-                } else {
-                    vec![0.0; fine_grid.len()]
-                };
-
-                let result = solve_lpbe_multigrid(
-                    fine_grid,
-                    fine_charge_map,
-                    &fine_diel,
-                    &fine_kappa,
-                    BoundaryCondition::DebyeHuckel,
-                    coords,
-                    charges,
-                    bc_kappa,
-                    eps_out,
-                    params.tolerance,
-                    params.max_iterations,
-                );
-                let energy = compute_elec_energy(fine_grid, &result.potential, coords, charges);
-                return (result, energy);
+                BoundaryCondition::DebyeHuckel
             }
-
-            // 2. Interpolate coarse solution as BCs for fine grid
-            let fine_bc = interpolated_boundary(fine_grid, cgrid, &coarse_result.potential);
-
-            // 3. Solve on fine grid with interpolated BCs
-            let fine_diel = assign_dielectrics(
-                fine_grid,
-                coords,
-                radii,
-                params.probe_radius,
-                eps_in,
-                eps_out,
-            );
-            let fine_kappa = if use_ionic {
-                assign_kappa(
-                    fine_grid,
-                    coords,
-                    radii,
-                    params.ion_radius,
-                    kappa,
-                    params.solvent_dielectric,
-                )
-            } else {
-                vec![0.0; fine_grid.len()]
-            };
-
-            let result = solve_lpbe_multigrid(
-                fine_grid,
-                fine_charge_map,
-                &fine_diel,
-                &fine_kappa,
-                BoundaryCondition::Interpolated(fine_bc),
-                coords,
-                charges,
-                bc_kappa,
-                eps_out,
-                params.tolerance,
-                params.max_iterations,
-            );
-            let energy = compute_elec_energy(fine_grid, &result.potential, coords, charges);
-            (result, energy)
         }
-        None => {
-            // === Single-level solve ===
-            let diel = assign_dielectrics(
-                fine_grid,
-                coords,
-                radii,
-                params.probe_radius,
-                eps_in,
-                eps_out,
-            );
-            let kappa_map = if use_ionic {
-                assign_kappa(
-                    fine_grid,
-                    coords,
-                    radii,
-                    params.ion_radius,
-                    kappa,
-                    params.solvent_dielectric,
-                )
-            } else {
-                vec![0.0; fine_grid.len()]
-            };
+        None => BoundaryCondition::DebyeHuckel,
+    };
 
-            let result = solve_lpbe_multigrid(
-                fine_grid,
-                fine_charge_map,
-                &diel,
-                &kappa_map,
-                BoundaryCondition::DebyeHuckel,
-                coords,
-                charges,
-                bc_kappa,
-                eps_out,
-                params.tolerance,
-                params.max_iterations,
-            );
-            let energy = compute_elec_energy(fine_grid, &result.potential, coords, charges);
-            (result, energy)
-        }
-    }
+    let result = solve_on_grid(fine_grid, fine_charge_map, fine_bc, params.tolerance);
+    let energy = compute_elec_energy(fine_grid, &result.potential, coords, charges);
+    (result, energy)
 }
 
 /// Compute PB polar solvation energy for a molecular system.
@@ -331,10 +214,10 @@ fn pb_solve_with_focusing(
 /// Performs paired solves (solvated + reference) and returns
 /// ΔG_PB = E_solvated - E_reference (reaction field energy).
 pub fn compute_pb_energy(topology: &Topology, coords: &[[f64; 3]], params: &PbParams) -> PbEnergy {
-    let charges = topology_charges(topology);
-    let radii = topology_radii(topology);
+    let charges = topology.charges();
+    let radii = topology.radii();
 
-    let kappa = compute_kappa(
+    let kappa = crate::debye_huckel_kappa(
         params.salt_concentration,
         params.solvent_dielectric,
         params.temperature,
@@ -366,7 +249,7 @@ pub fn compute_pb_energy(topology: &Topology, coords: &[[f64; 3]], params: &PbPa
     };
 
     // Compute fine-grid charge map once and share between both solves
-    let fine_charge_map = map_charges(&fine_grid, coords, &charges);
+    let fine_charge_map = map_charges(&fine_grid, coords, charges);
 
     // Run solvated and reference solves in parallel
     let ((result_solv, e_solv), (result_ref, e_ref)) = rayon::join(
@@ -376,8 +259,8 @@ pub fn compute_pb_energy(topology: &Topology, coords: &[[f64; 3]], params: &PbPa
                 &fine_charge_map,
                 coarse_grid.as_ref(),
                 coords,
-                &charges,
-                &radii,
+                charges,
+                radii,
                 params,
                 params.solute_dielectric,
                 params.solvent_dielectric,
@@ -391,8 +274,8 @@ pub fn compute_pb_energy(topology: &Topology, coords: &[[f64; 3]], params: &PbPa
                 &fine_charge_map,
                 coarse_grid.as_ref(),
                 coords,
-                &charges,
-                &radii,
+                charges,
+                radii,
                 params,
                 params.solute_dielectric,
                 params.solute_dielectric, // uniform ε_in for reference
@@ -441,8 +324,7 @@ pub fn compute_pb_energy_subset(
     coords: &[[f64; 3]],
     params: &PbParams,
     selection: Option<&SubsetSelection>,
-) -> Result<(PbEnergy, Vec<crate::subsystem::CovalentCutWarning>), crate::subsystem::SubsystemError>
-{
+) -> Result<(PbEnergy, Vec<crate::CovalentCutWarning>), crate::SubsystemError> {
     let sub = extract_single_subsystem(topology, coords, selection)?;
     Ok((
         compute_pb_energy(&sub.topology, &sub.coords, params),
@@ -460,7 +342,7 @@ pub fn compute_pb_energy_solvated(
     coords: &[[f64; 3]],
     params: &PbParams,
     solute_residues: Option<&[usize]>,
-) -> Result<PbEnergy, crate::subsystem::SubsystemError> {
+) -> Result<PbEnergy, crate::SubsystemError> {
     let target = solute_residues.map(|r| SubsetSelection::Residues(r.to_vec()));
     Ok(compute_pb_energy_subset(topology, coords, params, target.as_ref())?.0)
 }
@@ -481,7 +363,8 @@ mod tests {
         let eps_in = 1.0;
         let eps_out = 80.0;
 
-        let analytical = -0.5 * (1.0 / eps_in - 1.0 / eps_out) * q * q / r * 332.0522;
+        let analytical = -0.5 * (1.0 / eps_in - 1.0 / eps_out) * q * q / r
+            * rst_core::units::COULOMB_KCAL_ANGSTROM;
 
         let top = single_ion_topology(q, r);
         let coords = vec![[0.0, 0.0, 0.0]];

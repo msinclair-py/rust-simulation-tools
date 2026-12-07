@@ -57,12 +57,6 @@ pub fn extract_coords(coords: &[[f64; 3]], atom_indices: &[usize]) -> Vec<[f64; 
     atom_indices.iter().map(|&i| coords[i]).collect()
 }
 
-/// Extract coordinates into an existing buffer, avoiding allocation.
-pub fn extract_coords_into(coords: &[[f64; 3]], atom_indices: &[usize], buf: &mut Vec<[f64; 3]>) {
-    buf.clear();
-    buf.extend(atom_indices.iter().map(|&i| coords[i]));
-}
-
 /// Extracted single-state [`Topology`], coordinates, and boundary covalent-cut warnings.
 pub struct SingleSubsystem<'a> {
     pub topology: Cow<'a, Topology>,
@@ -148,7 +142,7 @@ pub(crate) struct PartnerSubsystem {
 /// after stripping explicit water and mobile ions.
 pub(crate) struct ComplexSubsystem {
     pub topology: Topology,
-    source_n_atoms: usize,
+    pub source_n_atoms: usize,
     /// `None` when the stripped complex covers all atoms in the input topology.
     pub complex_atom_indices: Option<Vec<usize>>,
     pub receptor: PartnerSubsystem,

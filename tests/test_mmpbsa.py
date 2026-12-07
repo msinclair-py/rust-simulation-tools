@@ -8,6 +8,7 @@ from rust_simulation_tools import (
     read_prmtop,
     GbModel,
     GbParams,
+    PbParams,
     SaParams,
     DcdReader,
     compute_mm_energy,
@@ -693,6 +694,112 @@ class TestSubsetSelectionsAndCovalentCuts:
             )
         assert [r.residue_index for r in excised_decomp.receptor_residues] == [1]
         assert [r.residue_index for r in excised_decomp.ligand_residues] == [5]
+
+
+class TestParamGetters:
+    """Every GbParams and PbParams constructor parameter exposes a read-only getter."""
+
+    def test_gb_params_defaults_custom_and_read_only(self):
+        default = GbParams()
+        assert default.model == GbModel.ObcI
+        assert default.solute_dielectric == pytest.approx(1.0)
+        assert default.solvent_dielectric == pytest.approx(78.3)
+        assert default.salt_concentration == pytest.approx(0.15)
+        assert default.temperature == pytest.approx(300.0)
+        assert default.offset == pytest.approx(0.09)
+        assert default.rgbmax == pytest.approx(25.0)
+        assert default.cutoff == pytest.approx(9999.0)
+
+        custom = GbParams(
+            model=GbModel.ObcII,
+            solute_dielectric=2.0,
+            solvent_dielectric=80.0,
+            salt_concentration=0.1,
+            temperature=310.0,
+            offset=0.13,
+            rgbmax=30.0,
+            cutoff=16.0,
+        )
+        assert custom.model == GbModel.ObcII
+        assert custom.solute_dielectric == pytest.approx(2.0)
+        assert custom.solvent_dielectric == pytest.approx(80.0)
+        assert custom.salt_concentration == pytest.approx(0.1)
+        assert custom.temperature == pytest.approx(310.0)
+        assert custom.offset == pytest.approx(0.13)
+        assert custom.rgbmax == pytest.approx(30.0)
+        assert custom.cutoff == pytest.approx(16.0)
+
+        for attr, val in [
+            ("model", GbModel.Hct),
+            ("solute_dielectric", 4.0),
+            ("solvent_dielectric", 78.5),
+            ("salt_concentration", 0.2),
+            ("temperature", 298.15),
+            ("offset", 0.1),
+            ("rgbmax", 20.0),
+            ("cutoff", 12.0),
+        ]:
+            with pytest.raises(AttributeError):
+                setattr(custom, attr, val)
+
+    def test_pb_params_defaults_custom_and_read_only(self):
+        default = PbParams()
+        assert default.grid_spacing == pytest.approx(0.5)
+        assert default.grid_buffer == pytest.approx(10.0)
+        assert default.solute_dielectric == pytest.approx(1.0)
+        assert default.solvent_dielectric == pytest.approx(80.0)
+        assert default.salt_concentration == pytest.approx(0.15)
+        assert default.temperature == pytest.approx(300.0)
+        assert default.probe_radius == pytest.approx(1.4)
+        assert default.ion_radius == pytest.approx(2.0)
+        assert default.tolerance == pytest.approx(1e-6)
+        assert default.max_iterations == 10000
+        assert default.fillratio == pytest.approx(4.0)
+        assert default.fscale == 8
+
+        custom = PbParams(
+            grid_spacing=0.75,
+            grid_buffer=12.0,
+            solute_dielectric=2.0,
+            solvent_dielectric=78.5,
+            salt_concentration=0.1,
+            temperature=310.0,
+            probe_radius=1.5,
+            ion_radius=2.5,
+            tolerance=1e-5,
+            max_iterations=5000,
+            fillratio=3.0,
+            fscale=4,
+        )
+        assert custom.grid_spacing == pytest.approx(0.75)
+        assert custom.grid_buffer == pytest.approx(12.0)
+        assert custom.solute_dielectric == pytest.approx(2.0)
+        assert custom.solvent_dielectric == pytest.approx(78.5)
+        assert custom.salt_concentration == pytest.approx(0.1)
+        assert custom.temperature == pytest.approx(310.0)
+        assert custom.probe_radius == pytest.approx(1.5)
+        assert custom.ion_radius == pytest.approx(2.5)
+        assert custom.tolerance == pytest.approx(1e-5)
+        assert custom.max_iterations == 5000
+        assert custom.fillratio == pytest.approx(3.0)
+        assert custom.fscale == 4
+
+        for attr, val in [
+            ("grid_spacing", 1.0),
+            ("grid_buffer", 8.0),
+            ("solute_dielectric", 1.0),
+            ("solvent_dielectric", 80.0),
+            ("salt_concentration", 0.0),
+            ("temperature", 298.15),
+            ("probe_radius", 1.4),
+            ("ion_radius", 2.0),
+            ("tolerance", 1e-4),
+            ("max_iterations", 1000),
+            ("fillratio", 2.0),
+            ("fscale", 2),
+        ]:
+            with pytest.raises(AttributeError):
+                setattr(custom, attr, val)
 
 
 if __name__ == "__main__":

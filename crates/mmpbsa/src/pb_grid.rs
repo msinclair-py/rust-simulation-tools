@@ -5,7 +5,6 @@
 //! ionic strength (kappa²) map assignment.
 
 use rayon::prelude::*;
-use rst_core::topology::Topology;
 use std::collections::VecDeque;
 
 /// A regular 3D grid for finite-difference PB calculations.
@@ -18,6 +17,7 @@ pub struct PbGrid {
     /// Origin (minimum corner) in Angstroms.
     pub origin: [f64; 3],
     /// Flat storage: data[ix + nx*(iy + ny*iz)].
+    #[allow(dead_code)]
     pub data: Vec<f64>,
 }
 
@@ -44,17 +44,6 @@ impl PbGrid {
             spacing,
             origin,
             data: Vec::new(),
-        }
-    }
-
-    /// Create a grid filled with a constant value.
-    pub fn filled(dims: [usize; 3], spacing: [f64; 3], origin: [f64; 3], value: f64) -> Self {
-        let n = dims[0] * dims[1] * dims[2];
-        Self {
-            dims,
-            spacing,
-            origin,
-            data: vec![value; n],
         }
     }
 
@@ -91,47 +80,9 @@ impl PbGrid {
     }
 
     /// Trilinear interpolation of grid data at a Cartesian point.
+    #[cfg(test)]
     pub fn interpolate(&self, point: &[f64; 3]) -> f64 {
-        let fc = self.frac_coords(point);
-        let ix = fc[0].floor() as isize;
-        let iy = fc[1].floor() as isize;
-        let iz = fc[2].floor() as isize;
-
-        // Clamp to valid range
-        let nx = self.dims[0] as isize;
-        let ny = self.dims[1] as isize;
-        let nz = self.dims[2] as isize;
-
-        if ix < 0 || ix >= nx - 1 || iy < 0 || iy >= ny - 1 || iz < 0 || iz >= nz - 1 {
-            return 0.0;
-        }
-
-        let ix = ix as usize;
-        let iy = iy as usize;
-        let iz = iz as usize;
-
-        let dx = fc[0] - ix as f64;
-        let dy = fc[1] - iy as f64;
-        let dz = fc[2] - iz as f64;
-
-        let c000 = self.data[self.index(ix, iy, iz)];
-        let c100 = self.data[self.index(ix + 1, iy, iz)];
-        let c010 = self.data[self.index(ix, iy + 1, iz)];
-        let c110 = self.data[self.index(ix + 1, iy + 1, iz)];
-        let c001 = self.data[self.index(ix, iy, iz + 1)];
-        let c101 = self.data[self.index(ix + 1, iy, iz + 1)];
-        let c011 = self.data[self.index(ix, iy + 1, iz + 1)];
-        let c111 = self.data[self.index(ix + 1, iy + 1, iz + 1)];
-
-        let c00 = c000 * (1.0 - dx) + c100 * dx;
-        let c10 = c010 * (1.0 - dx) + c110 * dx;
-        let c01 = c001 * (1.0 - dx) + c101 * dx;
-        let c11 = c011 * (1.0 - dx) + c111 * dx;
-
-        let c0 = c00 * (1.0 - dy) + c10 * dy;
-        let c1 = c01 * (1.0 - dy) + c11 * dy;
-
-        c0 * (1.0 - dz) + c1 * dz
+        self.interpolate_with_data(point, &self.data)
     }
 
     /// Trilinear interpolation using an external data array instead of `self.data`.
@@ -301,15 +252,8 @@ pub struct DielectricMaps {
     /// ε at z-faces.
     pub eps_z: Vec<f64>,
     /// Grid dimensions (same as PbGrid).
+    #[allow(dead_code)]
     pub dims: [usize; 3],
-}
-
-impl DielectricMaps {
-    /// Flat index from 3D indices.
-    #[inline]
-    pub fn index(&self, ix: usize, iy: usize, iz: usize) -> usize {
-        ix + self.dims[0] * (iy + self.dims[1] * iz)
-    }
 }
 
 /// Cell-based spatial hash for fast proximity queries against atom spheres.
@@ -1005,18 +949,6 @@ pub fn assign_kappa(
             }
         })
         .collect()
-}
-
-/// Extract charges (in elementary charge units) from an AMBER topology.
-///
-/// AMBER stores charges as q * 18.2223; we divide to get elementary charges.
-pub fn topology_charges(topology: &Topology) -> Vec<f64> {
-    topology.charges().to_vec()
-}
-
-/// Extract atomic radii from an AMBER topology.
-pub fn topology_radii(topology: &Topology) -> Vec<f64> {
-    topology.radii().to_vec()
 }
 
 #[cfg(test)]
