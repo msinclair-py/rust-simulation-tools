@@ -17,7 +17,10 @@ pub fn detect_aromaticity(
     rings: &[Ring],
     coords: &[[f64; 3]],
 ) -> Result<(), String> {
-    for ring in rings {
+    // First pass: classify each ring independently.
+    let mut ring_types: Vec<AromaticType> = vec![AromaticType::None; rings.len()];
+
+    for (ri, ring) in rings.iter().enumerate() {
         if ring.size() < 3 || ring.size() > 8 {
             continue;
         }
@@ -34,22 +37,20 @@ pub fn detect_aromaticity(
         // Apply Huckel's rule: 4n+2
         let is_huckel = pi_electrons > 0 && (pi_electrons - 2) % 4 == 0;
 
-        // Classify aromatic type
+        // Classify aromatic type (AmberTools convention: AR1 = pure 6-ring aromatic,
+        // AR2 = 5-ring aromatic heterocycle with lone-pair donor, AR3 = planar conjugated).
         let ar_type = if is_huckel {
-            // Check if all atoms are sp2
             let all_sp2 = ring.atoms.iter().all(|&idx| {
                 let a = &mol.atoms[idx];
-                a.atomic_number == 6 && a.degree <= 3 // Simple sp2 check for carbon
+                a.atomic_number == 6 && a.degree <= 3
                     || (a.atomic_number == 7 && a.degree <= 3)
                     || (a.atomic_number == 8 && a.degree == 2)
                     || (a.atomic_number == 16 && a.degree == 2)
             });
 
             if all_sp2 {
-                // Check if any atom donates a lone pair
                 let has_lone_pair_donor = ring.atoms.iter().any(|&idx| {
                     let a = &mol.atoms[idx];
-                    // N with 3 bonds (pyrrole-like), O or S with 2 bonds (furan-like)
                     (a.atomic_number == 7
                         && a.degree == 3
                         && pi_count_for_atom(mol, idx, ring) == 2)
@@ -58,7 +59,7 @@ pub fn detect_aromaticity(
                 });
 
                 if has_lone_pair_donor {
-                    AromaticType::Ar3
+                    AromaticType::Ar2
                 } else {
                     AromaticType::Ar1
                 }
@@ -66,36 +67,57 @@ pub fn detect_aromaticity(
                 AromaticType::Ar1
             }
         } else if planar && has_conjugation(mol, ring) {
-            AromaticType::Ar4
+            AromaticType::Ar3
         } else {
             AromaticType::None
         };
 
-        if ar_type != AromaticType::None {
-            // Set aromatic type on atoms and bonds
-            for &idx in &ring.atoms {
-                if mol.atoms[idx].aromatic_type == AromaticType::None
-                    || ar_type == AromaticType::Ar1
-                {
-                    mol.atoms[idx].aromatic_type = ar_type;
-                }
-            }
+        ring_types[ri] = ar_type;
+    }
 
-            // Set ring bonds to aromatic
-            if ar_type == AromaticType::Ar1 || ar_type == AromaticType::Ar3 {
-                for i in 0..ring.atoms.len() {
-                    let a1 = ring.atoms[i];
-                    let a2 = ring.atoms[(i + 1) % ring.atoms.len()];
-                    if let Some(bi) = mol.get_bond_idx(a1, a2) {
-                        mol.bonds[bi].order = BondOrder::Aromatic;
-                    }
+    // In fused 6+5 systems (e.g. indole, benzofuran, benzothiophene, benzimidazole),
+    // AmberTools treats the 5-membered ring fused to an AR1 6-ring as AR3 (keeping
+    // Kekule single/double bond orders on the 4 non-shared bonds of the 5-ring).
+    for ri in 0..rings.len() {
+        if ring_types[ri] == AromaticType::Ar2 && rings[ri].size() == 5 {
+            let fused_to_ar1 = (0..rings.len()).any(|rj| {
+                rj != ri
+                    && ring_types[rj] == AromaticType::Ar1
+                    && rings[ri].shared_atoms(&rings[rj]).len() >= 2
+            });
+            if fused_to_ar1 {
+                ring_types[ri] = AromaticType::Ar3;
+            }
+        }
+    }
+
+    // Apply atom aromaticity and bond orders (AR1 takes precedence over AR2/AR3 on shared atoms).
+    for (ring, &ar_type) in rings.iter().zip(ring_types.iter()) {
+        if ar_type == AromaticType::None {
+            continue;
+        }
+        for &idx in &ring.atoms {
+            if mol.atoms[idx].aromatic_type == AromaticType::None
+                || ar_type == AromaticType::Ar1
+                || (ar_type == AromaticType::Ar2
+                    && mol.atoms[idx].aromatic_type == AromaticType::Ar3)
+            {
+                mol.atoms[idx].aromatic_type = ar_type;
+            }
+        }
+
+        if ar_type == AromaticType::Ar1 || ar_type == AromaticType::Ar2 {
+            for i in 0..ring.atoms.len() {
+                let a1 = ring.atoms[i];
+                let a2 = ring.atoms[(i + 1) % ring.atoms.len()];
+                if let Some(bi) = mol.get_bond_idx(a1, a2) {
+                    mol.bonds[bi].order = BondOrder::Aromatic;
                 }
             }
         }
     }
 
-    // Handle fused ring systems: if two AR1 rings share an edge, both should be AR1
-    // and the shared atoms in fused systems might need AR2 classification
+    // Handle fused ring systems
     classify_fused_rings(mol, rings);
 
     Ok(())
