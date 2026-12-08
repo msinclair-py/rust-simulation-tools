@@ -104,5 +104,6 @@ print(f"Pocket atoms: {pocket.n_atoms} | Ligand SASA in complex: {sasa['total']:
 
 ## Where to Go Next
 
+- **[Python API Reference](api/index.md)** — Domain-grouped reference for all 24 classes and 31 functions with NumPy array shapes, types, and unit conventions.
 - **[Validation & Benchmarks](validation/README.md)** — Differential parity against AmberTools 26.0 (`tleap`, `antechamber`, `sqm`, `sander`, `MMPBSA.py`, `cpptraj`) and kernel/pipeline benchmarks.
 - **[Concepts & Glossary](glossary.md)** — Canonical domain terminology (`Topology`, `Prmtop`, `Inpcrd`, `Parameter set`, `Frcmod`, `CMAP`, `Fragment`, `Subset selection`).
