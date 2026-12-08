@@ -80,7 +80,8 @@ impl Encoded {
 /// outer atoms i and l, as tleap does, but only when its phase is 0 or π:
 /// the swap negates φ, and cos(nφ - phase) is even in φ only then.
 fn sign_encodable(d: &Dihedral, phase: f64) -> Result<[usize; 4], String> {
-    let needs_sign = |k: usize, l: usize| (!d.calc_14 && k == 0) || (d.improper && l == 0);
+    let needs_sign =
+        |k: usize, l: usize| (!d.improper && !d.calc_14 && k == 0) || (d.improper && l == 0);
     let forward = [d.i, d.j, d.k, d.l];
     if !needs_sign(forward[2], forward[3]) {
         return Ok(forward);
