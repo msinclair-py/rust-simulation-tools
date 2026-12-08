@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use rst_antechamber::{parameterize_file, read_ligand, AntechamberConfig, BondOrder, ChargeMethod};
 
@@ -381,6 +382,9 @@ struct LigandReport {
     rst_bcc: Vec<f64>,
     amber_bcc_sp: Vec<f64>,
     amber_bcc_opt: Vec<f64>,
+    rst_ms: f64,
+    amber_sp_ms: f64,
+    amber_opt_ms: f64,
     fatal_error: Option<String>,
 }
 
@@ -417,6 +421,9 @@ fn evaluate_ligand(entry: &LigandEntry, antechamber: &Path, sqm: &Path) -> Ligan
         rst_bcc: Vec::new(),
         amber_bcc_sp: Vec::new(),
         amber_bcc_opt: Vec::new(),
+        rst_ms: f64::NAN,
+        amber_sp_ms: f64::NAN,
+        amber_opt_ms: f64::NAN,
         fatal_error: None,
     };
 
@@ -448,8 +455,12 @@ fn evaluate_ligand(entry: &LigandEntry, antechamber: &Path, sqm: &Path) -> Ligan
         net_charge: entry.net_charge,
         charge_method: ChargeMethod::Am1Bcc,
     };
+    let t_rst = Instant::now();
     let rst_res = match parameterize_file(&sdf_path, &cfg) {
-        Ok(r) => r,
+        Ok(r) => {
+            report.rst_ms = t_rst.elapsed().as_secs_f64() * 1000.0;
+            r
+        }
         Err(e) => {
             report.fatal_error = Some(format!("rst_antechamber failed: {e}"));
             return report;
@@ -485,9 +496,13 @@ fn evaluate_ligand(entry: &LigandEntry, antechamber: &Path, sqm: &Path) -> Ligan
 
     // 4. AmberTools antechamber single-point (maxcyc=0)
     let dir_sp = scratch_dir(&format!("ac_sp_{}", entry.name));
+    let t_sp = Instant::now();
     let amber_sp =
         match run_antechamber_oracle(antechamber, &dir_sp, &sdf_path, entry.net_charge, true) {
-            Ok(a) => a,
+            Ok(a) => {
+                report.amber_sp_ms = t_sp.elapsed().as_secs_f64() * 1000.0;
+                a
+            }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir_sp);
                 report.fatal_error = Some(format!("antechamber(maxcyc=0) failed: {e}"));
@@ -574,8 +589,10 @@ fn evaluate_ligand(entry: &LigandEntry, antechamber: &Path, sqm: &Path) -> Ligan
 
     // 5. AmberTools default antechamber (SQM geometry optimization enabled)
     let dir_opt = scratch_dir(&format!("ac_opt_{}", entry.name));
+    let t_opt = Instant::now();
     match run_antechamber_oracle(antechamber, &dir_opt, &sdf_path, entry.net_charge, false) {
         Ok(amber_opt) => {
+            report.amber_opt_ms = t_opt.elapsed().as_secs_f64() * 1000.0;
             let (opt_max, opt_rmsd) = charge_stats(&rst_bcc_charges, &amber_opt.charges);
             report.bcc_opt_drift_max = opt_max;
             report.bcc_opt_drift_rmsd = opt_rmsd;
@@ -678,6 +695,61 @@ fn export_am1bcc_json(filename: &str, reports: &[LigandReport]) {
     }
     out.push_str("\n  ]\n}\n");
     std::fs::write(dir.join(filename), out).expect("write am1bcc validation JSON");
+}
+
+fn export_am1bcc_timing_json(filename: &str, reports: &[LigandReport]) {
+    let Some(dir) = std::env::var_os("RST_VALIDATION_OUT") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create RST_VALIDATION_OUT directory");
+
+    let total_rst_ms: f64 = reports
+        .iter()
+        .filter(|r| r.rst_ms.is_finite())
+        .map(|r| r.rst_ms)
+        .sum();
+    let total_amber_sp_ms: f64 = reports
+        .iter()
+        .filter(|r| r.amber_sp_ms.is_finite())
+        .map(|r| r.amber_sp_ms)
+        .sum();
+    let total_amber_opt_ms: f64 = reports
+        .iter()
+        .filter(|r| r.amber_opt_ms.is_finite())
+        .map(|r| r.amber_opt_ms)
+        .sum();
+
+    let mut out = String::from("{\n");
+    let _ = writeln!(
+        out,
+        "  \"label\": \"AM1-BCC Parameterization ({} ligands)\",",
+        reports.len()
+    );
+    let _ = writeln!(out, "  \"rst_ms\": {total_rst_ms:.3},");
+    let _ = writeln!(out, "  \"amber_sp_ms\": {total_amber_sp_ms:.3},");
+    let _ = writeln!(out, "  \"amber_opt_ms\": {total_amber_opt_ms:.3},");
+    out.push_str("  \"ligands\": [\n");
+    for (i, r) in reports.iter().enumerate() {
+        if i > 0 {
+            out.push_str(",\n");
+        }
+        out.push_str("    {");
+        let _ = write!(
+            out,
+            "\"name\": {}, \"n_atoms\": {}, \"rst_ms\": ",
+            json_escape(&r.name),
+            r.n_atoms
+        );
+        write_json_f64(&mut out, r.rst_ms);
+        out.push_str(", \"amber_sp_ms\": ");
+        write_json_f64(&mut out, r.amber_sp_ms);
+        out.push_str(", \"amber_opt_ms\": ");
+        write_json_f64(&mut out, r.amber_opt_ms);
+        out.push('}');
+    }
+    out.push_str("\n  ]\n}\n");
+    std::fs::write(dir.join(filename), out).expect("write am1bcc timing JSON");
 }
 
 fn run_corpus_against_ambertools(
@@ -793,6 +865,7 @@ fn run_corpus_against_ambertools(
 
     if let Some(filename) = export_filename {
         export_am1bcc_json(filename, &reports);
+        export_am1bcc_timing_json("timing_am1bcc.json", &reports);
     }
 
     assert!(

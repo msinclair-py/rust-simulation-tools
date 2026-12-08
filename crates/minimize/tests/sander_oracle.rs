@@ -21,6 +21,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use rst_core::amber::inpcrd::{parse_inpcrd, write_inpcrd, Inpcrd};
 use rst_core::amber::prmtop::parse_prmtop;
@@ -386,6 +387,19 @@ fn export_forces_json(filename: &str, label: &str, rst: &[[f64; 3]], sander: &[[
     write_flat_forces_array(&mut out, sander);
     out.push_str("\n}\n");
     std::fs::write(dir.join(filename), out).expect("write forces validation JSON");
+}
+
+fn export_timing_json(filename: &str, label: &str, n_atoms: usize, rst_ms: f64, amber_ms: f64) {
+    let Some(dir) = std::env::var_os("RST_VALIDATION_OUT") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create RST_VALIDATION_OUT directory");
+
+    let json = format!(
+        "{{\n  \"label\": {label:?},\n  \"n_atoms\": {n_atoms},\n  \"rst_ms\": {rst_ms:.3},\n  \"amber_ms\": {amber_ms:.3}\n}}\n"
+    );
+    std::fs::write(dir.join(filename), json).expect("write timing JSON");
 }
 
 fn assert_forces_match(
@@ -937,15 +951,26 @@ fn sander_minimization_parity_clashing_gaff2_ligand() {
         cutoff: 999.0,
         ..MinimizeConfig::default()
     };
+    let t_rst = Instant::now();
     let rst_res = minimize(&top, &start_exact, None, &cfg).expect("rst-minimize");
+    let rst_ms = t_rst.elapsed().as_secs_f64() * 1000.0;
 
     // Minimize with sander.
+    let t_amber = Instant::now();
     let sander_min = run_sander_minimize(
         &sander_bin,
         scratch.path(),
         &prmtop_path,
         &inpcrd_path,
         "imin=1, ntmin=1, maxcyc=1000, ncyc=200, drms=0.01, ntb=0, cut=999.0, igb=0, ntpr=10, ntxo=1",
+    );
+    let amber_ms = t_amber.elapsed().as_secs_f64() * 1000.0;
+    export_timing_json(
+        "timing_min_ligand.json",
+        "Minimization: GAFF2 Ligand (21 atoms)",
+        top.n_atoms(),
+        rst_ms,
+        amber_ms,
     );
     let mut f_sander = vec![[0.0; 3]; sander_min.n_atoms()];
     let e_sander = ctx0
@@ -1051,15 +1076,26 @@ fn sander_minimization_parity_clashing_ff19sb_peptide() {
         cutoff: 999.0,
         ..MinimizeConfig::default()
     };
+    let t_rst = Instant::now();
     let rst_res = minimize(&top, &start_exact, None, &cfg).expect("rst-minimize");
+    let rst_ms = t_rst.elapsed().as_secs_f64() * 1000.0;
 
     // Minimize with sander.
+    let t_amber = Instant::now();
     let sander_min = run_sander_minimize(
         &sander_bin,
         scratch.path(),
         &prmtop_path,
         &inpcrd_path,
         "imin=1, ntmin=1, maxcyc=1000, ncyc=250, drms=0.05, ntb=0, cut=999.0, igb=0, ntpr=10, ntxo=1",
+    );
+    let amber_ms = t_amber.elapsed().as_secs_f64() * 1000.0;
+    export_timing_json(
+        "timing_min_peptide.json",
+        "Minimization: ff19SB Peptide (106 atoms)",
+        top.n_atoms(),
+        rst_ms,
+        amber_ms,
     );
     let mut f_sander = vec![[0.0; 3]; sander_min.n_atoms()];
     let e_sander = ctx

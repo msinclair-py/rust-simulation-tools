@@ -1,6 +1,6 @@
 # AmberTools Validation Report
 
-Automated differential validation of `rust-simulation-tools` against pinned **AmberTools 26.0** (`tleap`, `antechamber`, `sqm`, `sander`, `MMPBSA.py`).
+Automated differential validation of `rust-simulation-tools` against pinned **AmberTools 26.0** (`tleap`, `antechamber`, `sqm`, `sander`, `MMPBSA.py`, `cpptraj`).
 
 ## Summary Metrics
 
@@ -34,15 +34,37 @@ Automated differential validation of `rust-simulation-tools` against pinned **Am
 
 ![MD Stability](./md_stability.svg)
 
+## Computational Efficiency
+
+End-to-end wall-clock times (`--release` in-memory Rust vs AmberTools 26.0 CLI executables):
+
+| Workflow | `rust-simulation-tools` (ms) | AmberTools 26.0 (ms) | Speedup |
+| :--- | ---: | ---: | ---: |
+| AM1-BCC Parameterization (66 ligands, maxcyc=0) | `246.42` | `14,162.16` | **57.5×** |
+| AM1-BCC Parameterization (66 ligands, default) | `246.42` | `40,297.16` | **164×** |
+| Minimization: GAFF2 Ligand (21 atoms) | `2.71` | `116.00` | **42.8×** |
+| Minimization: ff19SB Peptide (106 atoms) | `49.54` | `236.54` | **4.8×** |
+| GB + Born Radii (5,757 atoms, 4 runs) | `153.22` | `3,511.59` | **22.9×** |
+| MM-GBSA (3 complexes × 4 configs) | `20.50` | `12,115.32` | **591×** |
+| MM-PBSA (3 complexes × 2 configs) | `3,554.74` | `9,032.51` | **2.5×** |
+| Per-Residue Decomp (3 complexes × 2 modes) | `7.07` | `7,151.03` | **1,012×** |
+| Kabsch Alignment (5 frames × 2 masks) | `0.26` | `506.45` | **1,955×** |
+| PBC Unwrapping (12 frames × 4 cases) | `0.04` | `951.07` | **25,705×** |
+
+### 6. Computational Efficiency Comparison
+
+![Computational Efficiency Comparison](./performance_comparison.svg)
+
 ## Regenerating These Figures
 
-With AmberTools (`antechamber`, `sqm`, `sander`, `MMPBSA.py`) and `matplotlib` on `PATH`:
+With AmberTools (`antechamber`, `sqm`, `sander`, `MMPBSA.py`, `cpptraj`) and `matplotlib` on `PATH`:
 
 ```bash
 export RST_REQUIRE_AMBERTOOLS=1
 export RST_VALIDATION_OUT=/tmp/rst-validation-metrics
 rm -rf "$RST_VALIDATION_OUT"
 
+cargo test --release -p rst-core --test cpptraj_parity -- --nocapture
 cargo test --release -p rst-mm --test mm_reference -- --nocapture
 cargo test --release -p rst-minimize --test sander_oracle -- --nocapture
 cargo test --release -p rst-antechamber --test ambertools_oracle -- --ignored --nocapture

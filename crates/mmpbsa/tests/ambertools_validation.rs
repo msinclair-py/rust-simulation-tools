@@ -52,6 +52,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use rst_core::amber::inpcrd::parse_inpcrd;
 use rst_core::amber::prmtop::parse_prmtop;
@@ -351,6 +352,13 @@ fn write_validation_json(filename: &str, json: &str) {
     std::fs::write(dir.join(filename), json).expect("write mmpbsa validation JSON");
 }
 
+fn write_timing_json(filename: &str, label: &str, rst_ms: f64, amber_ms: f64) {
+    let json = format!(
+        "{{\n  \"label\": {label:?},\n  \"rst_ms\": {rst_ms:.3},\n  \"amber_ms\": {amber_ms:.3}\n}}\n"
+    );
+    write_validation_json(filename, &json);
+}
+
 fn write_json_f64_array(out: &mut String, vals: &[f64]) {
     out.push('[');
     for (i, &v) in vals.iter().enumerate() {
@@ -377,6 +385,8 @@ fn effective_born_radii_audit_against_sander() {
 
     let export_enabled = std::env::var_os("RST_VALIDATION_OUT").is_some();
     let mut born_json_cases: Vec<String> = Vec::new();
+    let mut rst_ms = 0.0_f64;
+    let mut amber_ms = 0.0_f64;
 
     for (igb, model) in [(2, GbModel::ObcI), (5, GbModel::ObcII)] {
         for saltcon in [0.0, 0.15] {
@@ -394,6 +404,7 @@ fn effective_born_radii_audit_against_sander() {
             );
             std::fs::write(dir.join("gb.in"), mdin).unwrap();
 
+            let t_amber = Instant::now();
             let status = Command::new(&sander)
                 .current_dir(&dir)
                 .args([
@@ -409,6 +420,7 @@ fn effective_born_radii_audit_against_sander() {
                 ])
                 .status()
                 .expect("run sander");
+            amber_ms += t_amber.elapsed().as_secs_f64() * 1000.0;
             let out = std::fs::read_to_string(dir.join("gb.out")).unwrap_or_default();
             assert!(
                 status.success(),
@@ -429,8 +441,10 @@ fn effective_born_radii_audit_against_sander() {
                 rgbmax: 25.0,
                 cutoff: 9999.0,
             };
+            let t_rst = Instant::now();
             let rust_radii = compute_born_radii(&top, &crd.positions, &params);
             let rust_gb = compute_gb_energy(&top, &crd.positions, &params);
+            rst_ms += t_rst.elapsed().as_secs_f64() * 1000.0;
 
             assert_eq!(sander_radii.len(), rust_radii.len());
 
@@ -495,6 +509,12 @@ fn effective_born_radii_audit_against_sander() {
             born_json_cases.join(",\n")
         );
         write_validation_json("mmpbsa_born_radii.json", &json);
+        write_timing_json(
+            "timing_mmpbsa_born.json",
+            "GB + Born Radii (5,757 atoms, 4 runs)",
+            rst_ms,
+            amber_ms,
+        );
     }
 }
 
@@ -506,6 +526,8 @@ fn multi_complex_mmgbsa_validation_against_mmpbsa_py() {
 
     let export_enabled = std::env::var_os("RST_VALIDATION_OUT").is_some();
     let mut gb_json_cases: Vec<String> = Vec::new();
+    let mut rst_ms = 0.0_f64;
+    let mut amber_ms = 0.0_f64;
 
     for fix in COMPLEXES {
         let fdir = complexes_dir().join(fix.name);
@@ -526,7 +548,9 @@ fn multi_complex_mmgbsa_validation_against_mmpbsa_py() {
                      /\n"
                 );
                 let tag = format!("gb_{}_igb{igb}_salt{}", fix.name, (saltcon * 100.0) as u32);
+                let t_amber = Instant::now();
                 let (out, _) = run_mmpbsa(&mmpbsa_py, &fdir, &tag, &mmpbsa_in, false);
+                amber_ms += t_amber.elapsed().as_secs_f64() * 1000.0;
                 let amber = parse_mmpbsa_section(&out, "GENERALIZED BORN:");
 
                 // MMPBSA.py uses extdiel=80.0 by default for GB (unlike sander's 78.3 default).
@@ -549,8 +573,10 @@ fn multi_complex_mmgbsa_validation_against_mmpbsa_py() {
                     solvation_method: SolvationMethod::GB(gb_params),
                     sa_params,
                 };
+                let t_rst = Instant::now();
                 let bm = BindingModel::new(&top, &spec, Some(&crd.positions)).unwrap();
                 let frame = bm.evaluate_frame(&crd.positions).unwrap();
+                rst_ms += t_rst.elapsed().as_secs_f64() * 1000.0;
 
                 // Account for MMPBSA.py 14.0 omitting CMAP from printed subsystem G gas.
                 let cmap_com = MmModel::new(bm.complex_topology())
@@ -650,6 +676,12 @@ fn multi_complex_mmgbsa_validation_against_mmpbsa_py() {
             gb_json_cases.join(",\n")
         );
         write_validation_json("mmpbsa_gb_energies.json", &json);
+        write_timing_json(
+            "timing_mmpbsa_gb.json",
+            "MM-GBSA (3 complexes × 4 configs)",
+            rst_ms,
+            amber_ms,
+        );
     }
 }
 
@@ -661,6 +693,8 @@ fn multi_complex_mmpbsa_validation_against_mmpbsa_py() {
 
     let export_enabled = std::env::var_os("RST_VALIDATION_OUT").is_some();
     let mut pb_json_cases: Vec<String> = Vec::new();
+    let mut rst_ms = 0.0_f64;
+    let mut amber_ms = 0.0_f64;
 
     for fix in COMPLEXES {
         let fdir = complexes_dir().join(fix.name);
@@ -681,7 +715,9 @@ fn multi_complex_mmpbsa_validation_against_mmpbsa_py() {
                  /\n"
             );
             let tag = format!("pb_{}_salt{}", fix.name, (saltcon * 100.0) as u32);
+            let t_amber = Instant::now();
             let (out, _) = run_mmpbsa(&mmpbsa_py, &fdir, &tag, &mmpbsa_in, false);
+            amber_ms += t_amber.elapsed().as_secs_f64() * 1000.0;
             let amber = parse_mmpbsa_section(&out, "POISSON BOLTZMANN:");
 
             let pb_params = PbParams {
@@ -705,8 +741,10 @@ fn multi_complex_mmpbsa_validation_against_mmpbsa_py() {
                 solvation_method: SolvationMethod::PB(pb_params),
                 sa_params: SaParams::default(),
             };
+            let t_rst = Instant::now();
             let bm = BindingModel::new(&top, &spec, Some(&crd.positions)).unwrap();
             let frame = bm.evaluate_frame(&crd.positions).unwrap();
+            rst_ms += t_rst.elapsed().as_secs_f64() * 1000.0;
 
             let com_rel = (frame.complex.polar - amber.complex["EPB"]).abs()
                 / amber.complex["EPB"].abs().max(1.0);
@@ -833,6 +871,12 @@ fn multi_complex_mmpbsa_validation_against_mmpbsa_py() {
             pb_json_cases.join(",\n")
         );
         write_validation_json("mmpbsa_pb_energies.json", &json);
+        write_timing_json(
+            "timing_mmpbsa_pb.json",
+            "MM-PBSA (3 complexes × 2 configs)",
+            rst_ms,
+            amber_ms,
+        );
     }
 }
 
@@ -961,6 +1005,8 @@ fn per_residue_decomposition_validation_against_mmpbsa_py() {
 
     let export_enabled = std::env::var_os("RST_VALIDATION_OUT").is_some();
     let mut decomp_json_cases: Vec<String> = Vec::new();
+    let mut rst_ms = 0.0_f64;
+    let mut amber_ms = 0.0_f64;
 
     for fix in COMPLEXES {
         let fdir = complexes_dir().join(fix.name);
@@ -987,8 +1033,10 @@ fn per_residue_decomposition_validation_against_mmpbsa_py() {
             solvation_method: SolvationMethod::GB(gb_params),
             sa_params: SaParams::default(),
         };
+        let t_rst = Instant::now();
         let bm = BindingModel::new(&top, &spec, Some(&crd.positions)).unwrap();
         let rust_decomp = bm.decompose_frame(&crd.positions).unwrap();
+        rst_ms += t_rst.elapsed().as_secs_f64() * 1000.0;
 
         let mut rust_by_res: BTreeMap<usize, (f64, f64, f64, f64, f64)> = BTreeMap::new();
         for r in rust_decomp
@@ -1012,7 +1060,9 @@ fn per_residue_decomposition_validation_against_mmpbsa_py() {
                  /\n"
             );
             let tag = format!("decomp_{}_idecomp{idecomp}", fix.name);
+            let t_amber = Instant::now();
             let (_, decomp_txt) = run_mmpbsa(&mmpbsa_py, &fdir, &tag, &mmpbsa_in, true);
+            amber_ms += t_amber.elapsed().as_secs_f64() * 1000.0;
             let amber_rows = parse_mmpbsa_gb_decomp(&decomp_txt.unwrap());
             assert_eq!(amber_rows.len(), n_res);
 
@@ -1118,5 +1168,11 @@ fn per_residue_decomposition_validation_against_mmpbsa_py() {
             decomp_json_cases.join(",\n")
         );
         write_validation_json("mmpbsa_decomp.json", &json);
+        write_timing_json(
+            "timing_mmpbsa_decomp.json",
+            "Per-Residue Decomp (3 complexes × 2 modes)",
+            rst_ms,
+            amber_ms,
+        );
     }
 }

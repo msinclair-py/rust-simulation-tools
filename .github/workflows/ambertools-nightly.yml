@@ -64,6 +64,9 @@ jobs:
       - name: Multi-complex MMPBSA.py, decomposition, and Born radii validation
         run: cargo test --release -p rst-mmpbsa --test ambertools_validation -- --nocapture
 
+      - name: Trajectory alignment and PBC unwrapping parity (cpptraj)
+        run: cargo test --release -p rst-core --test cpptraj_parity -- --nocapture
+
       - name: Generate validation plots and summary report
         run: python3 scripts/generate_validation_plots.py --input "$RST_VALIDATION_OUT" --output docs/validation
 

@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use rst_core::amber::inpcrd::{parse_inpcrd, write_inpcrd, Inpcrd};
 use rst_core::amber::prmtop_writer::write_prmtop;
@@ -47,6 +48,19 @@ fn run_cpptraj(cpptraj: &Path, dir: &Path, script: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn export_timing_json(filename: &str, label: &str, rst_ms: f64, amber_ms: f64) {
+    let Some(dir) = std::env::var_os("RST_VALIDATION_OUT") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create RST_VALIDATION_OUT directory");
+
+    let json = format!(
+        "{{\n  \"label\": {label:?},\n  \"rst_ms\": {rst_ms:.3},\n  \"amber_ms\": {amber_ms:.3}\n}}\n"
+    );
+    std::fs::write(dir.join(filename), json).expect("write cpptraj timing JSON");
 }
 
 /// Build a small multi-molecule topology (branched 6-atom polymer, 3-atom ligand, 1-atom ion).
@@ -263,6 +277,9 @@ fn kabsch_align_matches_cpptraj_rms_and_align_within_1e_5() {
         .map(|f| format!("trajin {f}\n"))
         .collect();
 
+    let mut rst_ms = 0.0_f64;
+    let mut amber_ms = 0.0_f64;
+
     // Case 1: Full-atom alignment (@*) via `cpptraj` `rms`.
     let script_full = format!(
         "parm sys.prmtop\n\
@@ -274,10 +291,14 @@ fn kabsch_align_matches_cpptraj_rms_and_align_within_1e_5() {
          precision fit 14 8\n\
          writedata rmsd_full.dat fit\n"
     );
+    let t_amber = Instant::now();
     run_cpptraj(&cpptraj_bin, dir.path(), &script_full);
+    amber_ms += t_amber.elapsed().as_secs_f64() * 1000.0;
 
     let all_indices: Vec<usize> = (0..reference.len()).collect();
+    let t_rst = Instant::now();
     let rust_full = kabsch_align(&trajectory, &reference, &all_indices);
+    rst_ms += t_rst.elapsed().as_secs_f64() * 1000.0;
     let cpptraj_rmsd_full = parse_cpptraj_rmsd(&dir.path().join("rmsd_full.dat"));
     assert_eq!(cpptraj_rmsd_full.len(), trajectory.len());
 
@@ -315,7 +336,9 @@ fn kabsch_align_matches_cpptraj_rms_and_align_within_1e_5() {
          precision fit 14 8\n\
          writedata rmsd_subset.dat fit\n"
     );
+    let t_amber = Instant::now();
     run_cpptraj(&cpptraj_bin, dir.path(), &script_subset);
+    amber_ms += t_amber.elapsed().as_secs_f64() * 1000.0;
 
     let script_align = format!(
         "parm sys.prmtop\n\
@@ -328,7 +351,15 @@ fn kabsch_align_matches_cpptraj_rms_and_align_within_1e_5() {
     run_cpptraj(&cpptraj_bin, dir.path(), &script_align);
 
     let subset_indices: Vec<usize> = (0..6).collect();
+    let t_rst = Instant::now();
     let rust_subset = kabsch_align(&trajectory, &reference, &subset_indices);
+    rst_ms += t_rst.elapsed().as_secs_f64() * 1000.0;
+    export_timing_json(
+        "timing_cpptraj_kabsch.json",
+        "Kabsch Alignment (5 frames × 2 masks)",
+        rst_ms,
+        amber_ms,
+    );
     let cpptraj_rmsd_subset = parse_cpptraj_rmsd(&dir.path().join("rmsd_subset.dat"));
     assert_eq!(cpptraj_rmsd_subset.len(), trajectory.len());
 
@@ -565,6 +596,9 @@ fn unwrap_system_matches_cpptraj_unwrap_and_autoimage_orthorhombic() {
         ("npt_atom_wrapped", true, true),
     ];
 
+    let mut rst_ms = 0.0_f64;
+    let mut amber_ms = 0.0_f64;
+
     for (label, npt, wrap_by_atom) in cases {
         let dir = tempfile::tempdir().expect("tempdir");
         let (wrapped_frames, boxes) = synthetic_periodic_trajectory(12, npt, wrap_by_atom);
@@ -597,10 +631,14 @@ fn unwrap_system_matches_cpptraj_unwrap_and_autoimage_orthorhombic() {
              trajout unwrapped.rst7 restart multi\n\
              run\n"
         );
+        let t_amber = Instant::now();
         run_cpptraj(&cpptraj_bin, dir.path(), &script_unwrap);
+        amber_ms += t_amber.elapsed().as_secs_f64() * 1000.0;
 
+        let t_rst = Instant::now();
         let rust_unwrapped =
             unwrap_system(&wrapped_frames, &boxes, None, Some(&topo)).expect("unwrap_system");
+        rst_ms += t_rst.elapsed().as_secs_f64() * 1000.0;
         let cpp_autoimage =
             load_cpptraj_multi_rst7(dir.path(), "autoimage.rst7", wrapped_frames.len());
         let cpp_unwrap =
@@ -615,6 +653,13 @@ fn unwrap_system_matches_cpptraj_unwrap_and_autoimage_orthorhombic() {
             1e-5,
         );
     }
+
+    export_timing_json(
+        "timing_cpptraj_unwrap.json",
+        "PBC Unwrapping (12 frames × 4 cases)",
+        rst_ms,
+        amber_ms,
+    );
 }
 
 #[test]

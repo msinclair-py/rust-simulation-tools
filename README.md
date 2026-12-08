@@ -216,7 +216,8 @@ Every physics kernel and topology writer is differentially validated in CI again
   <img src="docs/validation/mmpbsa_parity.svg" alt="MM-PBSA and MM-GBSA Parity" width="49%" />
 </p>
 <p align="center">
-  <img src="docs/validation/md_stability.svg" alt="sander NVE and NPT MD Stability" width="60%" />
+  <img src="docs/validation/md_stability.svg" alt="sander NVE and NPT MD Stability" width="49%" />
+  <img src="docs/validation/performance_comparison.svg" alt="Computational Efficiency Comparison" width="49%" />
 </p>
 
 Domain terminology and design decisions are documented in [`GLOSSARY.md`](https://github.com/msinclair-py/rust-simulation-tools/blob/main/GLOSSARY.md) and [`docs/adr/`](https://github.com/msinclair-py/rust-simulation-tools/tree/main/docs/adr).
