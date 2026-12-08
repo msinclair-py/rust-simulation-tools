@@ -27,7 +27,7 @@ pub use error::SelectionError;
 pub use eval::SelectionContext;
 pub use selection::Selection;
 
-use crate::topology::Topology;
+use crate::topology::{AtomSelection, Topology};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
@@ -112,7 +112,7 @@ impl SubsetSelection {
         let n_atoms = topology.n_atoms();
         let raw: Vec<usize> = match self {
             Self::Atoms(atoms) => {
-                if let Some(&bad) = atoms.iter().find(|&&a| a >= n_atoms) {
+                if let Some(bad) = topology.first_atom_out_of_range(atoms) {
                     return Err(SubsetSelectionError::AtomOutOfRange {
                         index: bad,
                         n_atoms,
@@ -124,7 +124,7 @@ impl SubsetSelection {
                 .get_atom_indices_for_residues(residues)
                 .map_err(SubsetSelectionError::Residue)?,
             Self::Selection(sel) => {
-                if let Some(&bad) = sel.indices.iter().find(|&&a| a >= n_atoms) {
+                if let Some(bad) = topology.first_atom_out_of_range(&sel.indices) {
                     return Err(SubsetSelectionError::AtomOutOfRange {
                         index: bad,
                         n_atoms,
@@ -169,6 +169,31 @@ impl SubsetSelection {
         let sorted: BTreeSet<usize> = atoms.into_iter().collect();
         Ok(sorted.into_iter().collect())
     }
+
+    /// Resolve this target into a validated, contiguous residue-grouped [`AtomSelection`].
+    pub fn resolve_residue_grouped(
+        &self,
+        topology: &Topology,
+        coordinates: Option<&[[f64; 3]]>,
+    ) -> Result<AtomSelection, SubsetSelectionError> {
+        match self {
+            Self::Residues(residues) => {
+                let mut seen = HashSet::with_capacity(residues.len());
+                let unique: Vec<usize> = residues
+                    .iter()
+                    .copied()
+                    .filter(|&r| seen.insert(r))
+                    .collect();
+                topology
+                    .build_selection(&unique)
+                    .map_err(SubsetSelectionError::Residue)
+            }
+            Self::Atoms(_) | Self::Selection(_) | Self::Expr(_) => {
+                let canonical = self.resolve_canonical(topology, coordinates)?;
+                Ok(topology.group_canonical_atoms(canonical))
+            }
+        }
+    }
 }
 
 /// Select atoms using a VMD-style selection expression (topology only).
@@ -202,7 +227,7 @@ pub fn select_with_coordinates(
 /// A `Selection` containing the selected atoms with their properties
 pub fn select_full(topology: &Topology, expression: &str) -> Result<Selection, SelectionError> {
     let indices = select(topology, expression)?;
-    Ok(Selection::from_indices(topology, indices))
+    Selection::from_indices(topology, indices)
 }
 
 /// Select atoms with coordinates and return a Selection object.
@@ -224,11 +249,7 @@ pub fn select_full_with_coordinates(
     coordinates: &[[f64; 3]],
 ) -> Result<Selection, SelectionError> {
     let indices = select_with_coordinates(topology, expression, coordinates)?;
-    Ok(Selection::from_indices_with_coordinates(
-        topology,
-        indices,
-        coordinates,
-    ))
+    Selection::from_indices_with_coordinates(topology, indices, coordinates)
 }
 
 /// Mini topology for selection tests: 6 atoms, 2 residues (ALA with 3

@@ -218,13 +218,15 @@ pub struct BoxInfo {
     pub num_extra_points: usize,
 }
 
-/// Atom indices grouped by residue, for fingerprint calculations.
-#[derive(Debug, Clone)]
+/// Atom indices grouped contiguously by residue.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtomSelection {
-    /// Flat list of atom indices.
+    /// Flat list of atom indices grouped contiguously by residue.
     pub atom_indices: Vec<usize>,
     /// Start offset of each residue in `atom_indices`, plus a final end.
     pub residue_offsets: Vec<usize>,
+    /// 0-based residue index in the [`Topology`] for each grouped residue.
+    pub residue_indices: Vec<usize>,
     pub residue_labels: Vec<String>,
 }
 
@@ -448,6 +450,21 @@ impl Topology {
         Ok(())
     }
 
+    pub(crate) fn first_atom_out_of_range(&self, atom_indices: &[usize]) -> Option<usize> {
+        let n_atoms = self.n_atoms();
+        atom_indices.iter().copied().find(|&a| a >= n_atoms)
+    }
+
+    pub(crate) fn check_atoms(&self, atom_indices: &[usize]) -> Result<(), String> {
+        if let Some(bad) = self.first_atom_out_of_range(atom_indices) {
+            return Err(format!(
+                "Atom index {bad} out of range (0-{})",
+                self.n_atoms().saturating_sub(1)
+            ));
+        }
+        Ok(())
+    }
+
     /// `(atom indices, residue offsets)` covering every residue, with a
     /// final end offset.
     pub fn build_resmap(&self) -> (Vec<i64>, Vec<i64>) {
@@ -472,28 +489,41 @@ impl Topology {
         Ok(AtomSelection {
             atom_indices,
             residue_offsets,
+            residue_indices: residue_indices.to_vec(),
             residue_labels,
         })
     }
 
-    /// Group atom indices (already ordered so each residue's atoms are contiguous) into an [`AtomSelection`].
-    pub fn atom_selection_from_atoms(&self, atom_indices: Vec<usize>) -> AtomSelection {
+    /// Validate, deduplicate, and canonicalize atom indices into a contiguous residue-grouped [`AtomSelection`].
+    pub fn atom_selection_from_atoms(
+        &self,
+        atom_indices: Vec<usize>,
+    ) -> Result<AtomSelection, String> {
+        self.check_atoms(&atom_indices)?;
+        let sorted: std::collections::BTreeSet<usize> = atom_indices.into_iter().collect();
+        Ok(self.group_canonical_atoms(sorted.into_iter().collect()))
+    }
+
+    pub(crate) fn group_canonical_atoms(&self, canonical_atoms: Vec<usize>) -> AtomSelection {
         let atom_res = self.atom_residue_indices();
         let mut residue_offsets = Vec::new();
+        let mut residue_indices = Vec::new();
         let mut residue_labels = Vec::new();
         let mut last_res = None;
-        for (pos, &a) in atom_indices.iter().enumerate() {
+        for (pos, &a) in canonical_atoms.iter().enumerate() {
             let r = atom_res[a];
             if last_res != Some(r) {
                 residue_offsets.push(pos);
+                residue_indices.push(r);
                 residue_labels.push(self.residue_labels[r].clone());
                 last_res = Some(r);
             }
         }
-        residue_offsets.push(atom_indices.len());
+        residue_offsets.push(canonical_atoms.len());
         AtomSelection {
-            atom_indices,
+            atom_indices: canonical_atoms,
             residue_offsets,
+            residue_indices,
             residue_labels,
         }
     }

@@ -1,7 +1,7 @@
 //! Evaluator for selection expressions against an Topology.
 
 use crate::selection::ast::*;
-use crate::selection::error::SelectionError;
+use crate::selection::error::{check_coordinate_count, SelectionError};
 use crate::selection::keywords;
 use crate::topology::Topology;
 
@@ -34,6 +34,9 @@ impl<'a> SelectionContext<'a> {
 
     /// Evaluate an AST expression, returning sorted atom indices.
     pub fn eval(&self, expr: &Expr) -> Result<Vec<usize>, SelectionError> {
+        if let Some(coords) = self.coordinates {
+            check_coordinate_count(coords, self.topology.n_atoms())?;
+        }
         let mask = self.eval_mask(expr)?;
         Ok(mask_to_indices(&mask))
     }
@@ -64,7 +67,7 @@ impl<'a> SelectionContext<'a> {
                         StringField::Resname => {
                             self.topology.residue_labels()[residue_indices[i]].trim()
                         }
-                        StringField::Type => self.topology.atom_names()[i].trim(), // no separate type field
+                        StringField::Type => self.topology.amber_types()[i].trim(),
                     };
                     mask[i] = pattern.matches(value);
                 }
@@ -101,13 +104,6 @@ impl<'a> SelectionContext<'a> {
                 let coords = self.coordinates.ok_or_else(|| {
                     SelectionError::new("'within' selection requires coordinates")
                 })?;
-                if coords.len() != n {
-                    return Err(SelectionError::new(format!(
-                        "Coordinate count ({}) doesn't match atom count ({})",
-                        coords.len(),
-                        n
-                    )));
-                }
                 let inner_mask = self.eval_mask(inner)?;
                 let inner_indices: Vec<usize> = mask_to_indices(&inner_mask);
                 let cutoff_sq = distance * distance;
@@ -128,7 +124,7 @@ impl<'a> SelectionContext<'a> {
                 let mut mask = vec![false; n];
                 for i in 0..n {
                     let resname = &self.topology.residue_labels()[residue_indices[i]];
-                    mask[i] = keywords::is_protein_residue(resname);
+                    mask[i] = keywords::is_protein_selection_residue(resname);
                 }
                 Ok(mask)
             }
@@ -145,7 +141,7 @@ impl<'a> SelectionContext<'a> {
                 for i in 0..n {
                     let resname = &self.topology.residue_labels()[residue_indices[i]];
                     let atomname = &self.topology.atom_names()[i];
-                    mask[i] = keywords::is_protein_residue(resname)
+                    mask[i] = keywords::is_protein_selection_residue(resname)
                         && keywords::is_backbone_atom(atomname);
                 }
                 Ok(mask)

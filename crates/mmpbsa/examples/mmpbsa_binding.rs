@@ -17,12 +17,10 @@
 
 use rst_core::amber::prmtop::parse_prmtop;
 use rst_mmpbsa::binding::{
-    compute_binding_energy, BindingConfig, BindingResult, SolvationMethod, TrajectoryFormat,
+    BindingModel, BindingResult, BindingSpec, SolvationMethod, TrajectoryFormat, TrajectoryOptions,
 };
-use rst_mmpbsa::decomposition::decompose_binding_energy;
 use rst_mmpbsa::entropy::interaction_entropy;
 use rst_mmpbsa::gb_energy::{GbModel, GbParams};
-use rst_mmpbsa::sa_energy::SaParams;
 use std::path::Path;
 
 fn main() {
@@ -63,9 +61,7 @@ fn main() {
     // -------------------------------------------------------------------------
     // 3. Configure the MM-GBSA calculation
     // -------------------------------------------------------------------------
-    let config = BindingConfig {
-        receptor_residues: receptor_residues.clone(),
-        ligand_residues: ligand_residues.clone(),
+    let spec = BindingSpec {
         // OBC-II (igb=5) is generally the most accurate GB model
         solvation_method: SolvationMethod::GB(GbParams {
             model: GbModel::ObcII,
@@ -74,19 +70,20 @@ fn main() {
             salt_concentration: 0.15, // 150 mM NaCl
             ..GbParams::default()
         }),
-        sa_params: SaParams::default(),
-        trajectory_format: TrajectoryFormat::Mdcrd { has_box: false },
-        stride: 1,
-        start_frame: 0,
-        end_frame: usize::MAX,
-        ..BindingConfig::default()
+        ..BindingSpec::from_residues(receptor_residues, ligand_residues)
+    };
+    let traj_opts = TrajectoryOptions {
+        format: TrajectoryFormat::Mdcrd { has_box: false },
+        ..TrajectoryOptions::default()
     };
 
     // -------------------------------------------------------------------------
-    // 4. Run the binding free energy calculation over the trajectory
+    // 4. Prepare the BindingModel and run over the trajectory
     // -------------------------------------------------------------------------
     println!("\nRunning MM-GBSA calculation...");
-    let result: BindingResult = compute_binding_energy(&topology, Path::new(&mdcrd_path), &config)
+    let model = BindingModel::new(&topology, &spec, None).expect("Failed to prepare BindingModel");
+    let result: BindingResult = model
+        .evaluate_trajectory(Path::new(&mdcrd_path), &traj_opts)
         .expect("Binding energy calculation failed");
 
     // -------------------------------------------------------------------------
@@ -149,21 +146,9 @@ fn main() {
     println!("Per-Residue Decomposition (last frame)");
     println!("{}", "=".repeat(60));
 
-    let last_frame_coords = &result.last_frame_coords;
-
-    let gb_params_for_decomp = match &config.solvation_method {
-        SolvationMethod::GB(p) => p.clone(),
-        SolvationMethod::PB(_) => GbParams::default(),
-    };
-    let decomp = decompose_binding_energy(
-        &topology,
-        &last_frame_coords,
-        &receptor_residues,
-        &ligand_residues,
-        &gb_params_for_decomp,
-        &config.sa_params,
-    )
-    .expect("Decomposition failed");
+    let decomp = model
+        .decompose_frame(&result.last_frame_coords)
+        .expect("Decomposition failed");
 
     // Print top contributing receptor residues (sorted by |total|)
     let mut receptor_contribs = decomp.receptor_residues.clone();

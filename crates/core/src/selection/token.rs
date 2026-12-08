@@ -42,6 +42,7 @@ pub enum Token {
     None_,
     // Literals
     Ident(String),
+    QuotedIdent(String),
     Integer(i64),
     Float(f64),
     // Punctuation / operators
@@ -159,9 +160,16 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     Token::Dash
                 }
+                b'\'' | b'"' => self.lex_quoted(ch)?,
                 b'0'..=b'9' => self.lex_number()?,
-                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'*' | b'?' => self.lex_word()?,
-                _ => return Err(self.err(format!("Unexpected character '{}'", ch as char), start)),
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'*' | b'?' | b'\\' => {
+                    self.finish_word(start)?
+                }
+                _ => {
+                    let bad = self.input[self.pos..].chars().next().unwrap();
+                    self.pos += bad.len_utf8();
+                    return Err(self.err(format!("Unexpected character '{bad}'"), start));
+                }
             };
             tokens.push(SpannedToken {
                 token,
@@ -171,10 +179,41 @@ impl<'a> Lexer<'a> {
         Ok(tokens)
     }
 
+    fn lex_quoted(&mut self, quote: u8) -> Result<Token, SelectionError> {
+        let start = self.pos;
+        self.pos += 1; // consume opening quote
+        let mut out = String::new();
+        while self.pos < self.bytes.len() && self.bytes[self.pos] != quote {
+            if self.bytes[self.pos] == b'\\' {
+                self.pos += 1;
+                if self.pos >= self.bytes.len() {
+                    return Err(self.err(
+                        format!("Unterminated quoted string ({})", quote as char),
+                        start,
+                    ));
+                }
+            }
+            let ch = self.input[self.pos..].chars().next().unwrap();
+            out.push(ch);
+            self.pos += ch.len_utf8();
+        }
+        if self.pos >= self.bytes.len() {
+            return Err(self.err(
+                format!("Unterminated quoted string ({})", quote as char),
+                start,
+            ));
+        }
+        self.pos += 1; // consume closing quote
+        Ok(Token::QuotedIdent(out))
+    }
+
     fn lex_number(&mut self) -> Result<Token, SelectionError> {
         let start = self.pos;
         while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
             self.pos += 1;
+        }
+        if self.pos < self.bytes.len() && Self::is_word_start_after_digits(self.bytes[self.pos]) {
+            return self.finish_word(start);
         }
         if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
             self.pos += 1;
@@ -195,11 +234,30 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn lex_word(&mut self) -> Result<Token, SelectionError> {
-        let start = self.pos;
+    fn is_word_start_after_digits(b: u8) -> bool {
+        b.is_ascii_alphabetic() || b == b'_' || b == b'*' || b == b'?' || b == b'\'' || b == b'\\'
+    }
+
+    fn is_word_cont(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+            || b == b'_'
+            || b == b'*'
+            || b == b'?'
+            || b == b'\''
+            || b == b'+'
+            || b == b'-'
+    }
+
+    fn finish_word(&mut self, start: usize) -> Result<Token, SelectionError> {
         while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'*' || b == b'?' || b == b'\'' {
+            if self.bytes[self.pos] == b'\\' {
+                self.pos += 1;
+                if self.pos >= self.bytes.len() {
+                    return Err(self.err("Trailing backslash escape", start));
+                }
+                let ch = self.input[self.pos..].chars().next().unwrap();
+                self.pos += ch.len_utf8();
+            } else if Self::is_word_cont(self.bytes[self.pos]) {
                 self.pos += 1;
             } else {
                 break;

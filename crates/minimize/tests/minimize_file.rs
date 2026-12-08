@@ -34,11 +34,9 @@ fn written_coordinates_are_the_minimized_ones() {
     assert_eq!(written.len(), top.n_atoms());
     assert_ne!(written, start, "coordinates should move");
 
-    let mut ctx = ForceContext::new(&top, &written, None, few_cycles().cutoff, None);
+    let mut ctx = ForceContext::new(&top, &written, None, few_cycles().cutoff);
     let mut forces = vec![[0.0; 3]; written.len()];
-    let energy = ctx
-        .compute_forces(&top, &written, &None, &mut forces)
-        .total();
+    let energy = ctx.compute_forces(&top, &written, &mut forces).total();
     assert!(
         (energy - result.final_energy).abs() < 1e-3 * result.final_energy.abs(),
         "energy of written coords {energy} vs reported {}",

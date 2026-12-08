@@ -57,12 +57,6 @@ pub fn extract_coords(coords: &[[f64; 3]], atom_indices: &[usize]) -> Vec<[f64; 
     atom_indices.iter().map(|&i| coords[i]).collect()
 }
 
-/// Extract coordinates into an existing buffer, avoiding allocation.
-pub fn extract_coords_into(coords: &[[f64; 3]], atom_indices: &[usize], buf: &mut Vec<[f64; 3]>) {
-    buf.clear();
-    buf.extend(atom_indices.iter().map(|&i| coords[i]));
-}
-
 /// Extracted single-state [`Topology`], coordinates, and boundary covalent-cut warnings.
 pub struct SingleSubsystem<'a> {
     pub topology: Cow<'a, Topology>,
@@ -144,11 +138,50 @@ pub(crate) struct PartnerSubsystem {
     pub residues: Vec<MappedResidue>,
 }
 
+/// Remapped receptor/ligand selections and coordinate-slicing metadata for a
+/// prepared complex subsystem (without owning the [`Topology`]).
+pub(crate) struct ComplexLayout {
+    pub source_n_atoms: usize,
+    pub complex_n_atoms: usize,
+    /// `None` when the stripped complex covers all atoms in the input topology.
+    pub complex_atom_indices: Option<Vec<usize>>,
+    pub receptor: PartnerSubsystem,
+    pub ligand: PartnerSubsystem,
+    pub warnings: Vec<CovalentCutWarning>,
+}
+
+impl ComplexLayout {
+    /// Extract complex coordinates from `coords`.
+    ///
+    /// Accepts either full-topology coordinates (`coords.len() == source_n_atoms`)
+    /// or pre-sliced complex coordinates (`coords.len() == complex_n_atoms`,
+    /// such as [`crate::binding::BindingResult::last_frame_coords`]).
+    pub fn extract_frame_coords(
+        &self,
+        coords: &[[f64; 3]],
+    ) -> Result<Vec<[f64; 3]>, SubsystemError> {
+        if coords.len() == self.source_n_atoms {
+            Ok(match &self.complex_atom_indices {
+                Some(indices) => extract_coords(coords, indices),
+                None => coords.to_vec(),
+            })
+        } else if coords.len() == self.complex_n_atoms {
+            Ok(coords.to_vec())
+        } else {
+            Err(SubsystemError::ComplexCoordinateCountMismatch {
+                got: coords.len(),
+                source_atoms: self.source_n_atoms,
+                complex_atoms: self.complex_n_atoms,
+            })
+        }
+    }
+}
+
 /// Extracted complex sub-topology and remapped receptor/ligand selections
 /// after stripping explicit water and mobile ions.
 pub(crate) struct ComplexSubsystem {
     pub topology: Topology,
-    source_n_atoms: usize,
+    pub source_n_atoms: usize,
     /// `None` when the stripped complex covers all atoms in the input topology.
     pub complex_atom_indices: Option<Vec<usize>>,
     pub receptor: PartnerSubsystem,
@@ -170,29 +203,21 @@ impl ComplexSubsystem {
         Ok((receptor_top, ligand_top))
     }
 
-    /// Extract complex coordinates from `coords`.
-    ///
-    /// Accepts either full-topology coordinates (`coords.len() == source_n_atoms`)
-    /// or pre-sliced complex coordinates (`coords.len() == self.topology.n_atoms()`,
-    /// such as [`crate::binding::BindingResult::last_frame_coords`]).
-    pub fn extract_frame_coords(
-        &self,
-        coords: &[[f64; 3]],
-    ) -> Result<Vec<[f64; 3]>, SubsystemError> {
-        if coords.len() == self.source_n_atoms {
-            Ok(match &self.complex_atom_indices {
-                Some(indices) => extract_coords(coords, indices),
-                None => coords.to_vec(),
-            })
-        } else if coords.len() == self.topology.n_atoms() {
-            Ok(coords.to_vec())
-        } else {
-            Err(SubsystemError::ComplexCoordinateCountMismatch {
-                got: coords.len(),
-                source_atoms: self.source_n_atoms,
-                complex_atoms: self.topology.n_atoms(),
-            })
-        }
+    /// Consume this subsystem into `(complex_top, receptor_top, ligand_top, layout)`.
+    pub fn into_parts(
+        self,
+    ) -> Result<(Topology, Topology, Topology, ComplexLayout), SubsystemError> {
+        let (receptor_top, ligand_top) = self.partner_topologies()?;
+        let complex_n_atoms = self.topology.n_atoms();
+        let layout = ComplexLayout {
+            source_n_atoms: self.source_n_atoms,
+            complex_n_atoms,
+            complex_atom_indices: self.complex_atom_indices,
+            receptor: self.receptor,
+            ligand: self.ligand,
+            warnings: self.warnings,
+        };
+        Ok((self.topology, receptor_top, ligand_top, layout))
     }
 }
 
@@ -242,7 +267,7 @@ fn build_partner_from_atoms(
     ordered_orig_residues: &[usize],
     orig_to_complex_atom: Option<&HashMap<usize, usize>>,
     orig_to_complex_res: Option<&HashMap<usize, usize>>,
-) -> PartnerSubsystem {
+) -> Result<PartnerSubsystem, SubsystemError> {
     let complex_atoms: Vec<usize> = kept_orig_atoms
         .iter()
         .map(|&a| orig_to_complex_atom.map_or(a, |m| m[&a]))
@@ -254,8 +279,10 @@ fn build_partner_from_atoms(
             complex: orig_to_complex_res.map_or(original, |m| m[&original]),
         })
         .collect();
-    let sel = complex_top.atom_selection_from_atoms(complex_atoms);
-    PartnerSubsystem { sel, residues }
+    let sel = complex_top
+        .atom_selection_from_atoms(complex_atoms)
+        .map_err(SubsystemError::TopologySubset)?;
+    Ok(PartnerSubsystem { sel, residues })
 }
 
 pub(crate) fn build_complex_subsystem_targets(
@@ -333,8 +360,8 @@ pub(crate) fn build_complex_subsystem_targets(
     };
 
     if complex_atoms.len() == source_n_atoms {
-        let receptor = build_partner_from_atoms(topology, &rec_atoms, &rec_residues, None, None);
-        let ligand = build_partner_from_atoms(topology, &lig_atoms, &lig_residues, None, None);
+        let receptor = build_partner_from_atoms(topology, &rec_atoms, &rec_residues, None, None)?;
+        let ligand = build_partner_from_atoms(topology, &lig_atoms, &lig_residues, None, None)?;
         return Ok(ComplexSubsystem {
             topology: topology.clone(),
             source_n_atoms,
@@ -378,14 +405,14 @@ pub(crate) fn build_complex_subsystem_targets(
         &rec_residues,
         Some(&orig_to_complex_atom),
         Some(&orig_to_complex_res),
-    );
+    )?;
     let ligand = build_partner_from_atoms(
         &complex_top,
         &lig_atoms,
         &lig_residues,
         Some(&orig_to_complex_atom),
         Some(&orig_to_complex_res),
-    );
+    )?;
 
     Ok(ComplexSubsystem {
         topology: complex_top,

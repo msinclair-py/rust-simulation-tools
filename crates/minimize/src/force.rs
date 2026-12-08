@@ -130,21 +130,23 @@ pub struct ForceContext {
     /// Exclusions, 1-4 scaling and Coulomb-scaled charges.
     pub mm: MmModel,
     /// Neighbour list and PME for periodic systems; `None` in vacuum.
-    pub periodic: Option<Periodic>,
+    periodic: Option<Periodic>,
     /// Optional positional restraints.
-    pub restraints: Option<PositionalRestraints>,
+    restraints: Option<PositionalRestraints>,
 }
 
 /// The long-range machinery of a periodic system.
-pub struct Periodic {
+struct Periodic {
+    /// Orthorhombic periodic box dimensions in Angstroms.
+    box_dims: [f64; 3],
     /// Cell-list neighbour list for the direct-space sum.
-    pub neighbor_list: NeighborList,
+    neighbor_list: NeighborList,
     /// Reciprocal-space electrostatics.
-    pub pme: PmeCalculator,
+    pme: PmeCalculator,
 }
 
 impl ForceContext {
-    /// Create a new force evaluation context.
+    /// Create a new force evaluation context without positional restraints.
     ///
     /// # Arguments
     ///
@@ -153,8 +155,16 @@ impl ForceContext {
     /// * `box_dims` - Orthorhombic box dimensions.  Pass `None` for vacuum
     ///   (no PBC, no PME, all-pairs Coulomb with no cutoff).
     /// * `cutoff` - Direct-space cutoff in Angstroms (periodic only).
-    /// * `restraints` - Optional positional restraints.
     pub fn new(
+        topology: &Topology,
+        positions: &[[f64; 3]],
+        box_dims: Option<[f64; 3]>,
+        cutoff: f64,
+    ) -> Self {
+        Self::with_restraints(topology, positions, box_dims, cutoff, None)
+    }
+
+    pub(crate) fn with_restraints(
         topology: &Topology,
         positions: &[[f64; 3]],
         box_dims: Option<[f64; 3]>,
@@ -166,7 +176,11 @@ impl ForceContext {
             let mut neighbor_list = NeighborList::new(cutoff, NEIGHBOR_LIST_SKIN);
             neighbor_list.build(positions, &dims);
             let pme = PmeCalculator::new(dims, cutoff, topology.n_atoms(), topology.charges());
-            Periodic { neighbor_list, pme }
+            Periodic {
+                box_dims: dims,
+                neighbor_list,
+                pme,
+            }
         });
         Self {
             mm,
@@ -183,27 +197,25 @@ impl ForceContext {
     /// * Vacuum: the full MM energy from [`MmModel::energy_forces`].
     /// * Periodic: bonded terms and 1-4 pairs from [`rst_mm`], then the
     ///   direct-space LJ + Ewald sum over the neighbour list (updated if
-    ///   atoms moved past the skin) and PME reciprocal space.
+    ///   atoms moved past the skin) and PME reciprocal space, using the
+    ///   periodic box dimensions owned by this context.
     /// * Positional restraints, if configured.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the context is periodic and `box_dims` is `None`.
     pub fn compute_forces(
         &mut self,
         topology: &Topology,
         positions: &[[f64; 3]],
-        box_dims: &Option<[f64; 3]>,
         forces: &mut [[f64; 3]],
     ) -> EnergyComponents {
         forces.fill([0.0; 3]);
 
         let mut components = match &mut self.periodic {
             None => self.mm.energy_forces(topology, positions, forces).into(),
-            Some(Periodic { neighbor_list, pme }) => {
-                let dims = box_dims
-                    .as_ref()
-                    .expect("periodic system needs box dimensions");
+            Some(Periodic {
+                box_dims,
+                neighbor_list,
+                pme,
+            }) => {
+                let dims = box_dims;
                 let bonded = bonded_energy(topology, &self.mm, positions, Some(forces));
                 let (vdw_14, elec_14) =
                     pairs_14(topology, &self.mm, positions, Some(dims), Some(forces));
@@ -333,9 +345,9 @@ mod tests {
         let (top, coords, dims) = periodic_system();
         assert!(top.excluded_pairs().count() > 0);
         let box_dims = Some(dims);
-        let mut ctx = ForceContext::new(&top, &coords, box_dims, 9.0, None);
+        let mut ctx = ForceContext::new(&top, &coords, box_dims, 9.0);
         let mut forces = vec![[0.0; 3]; coords.len()];
-        let e = ctx.compute_forces(&top, &coords, &box_dims, &mut forces);
+        let e = ctx.compute_forces(&top, &coords, &mut forces);
         assert!(e.cmap != 0.0 && e.elec_recip != 0.0 && e.elec_14 != 0.0 && e.vdw != 0.0);
 
         let h = 1e-5;
@@ -345,8 +357,7 @@ mod tests {
                 let mut energy = |shift: f64| {
                     let mut x = coords.clone();
                     x[atom][dim] += shift;
-                    ctx.compute_forces(&top, &x, &box_dims, &mut scratch)
-                        .total()
+                    ctx.compute_forces(&top, &x, &mut scratch).total()
                 };
                 let numeric = -(energy(h) - energy(-h)) / (2.0 * h);
                 // PME interpolation and erfc_approx make the forces
@@ -387,9 +398,9 @@ mod tests {
         let dims = [40.0; 3];
         let box_dims = Some(dims);
         let coords = vec![[20.0, 20.0, 20.0], [21.5, 20.0, 20.0]];
-        let mut ctx = ForceContext::new(&top, &coords, box_dims, 9.0, None);
+        let mut ctx = ForceContext::new(&top, &coords, box_dims, 9.0);
         let mut forces = vec![[0.0; 3]; 2];
-        let e = ctx.compute_forces(&top, &coords, &box_dims, &mut forces);
+        let e = ctx.compute_forces(&top, &coords, &mut forces);
 
         let total_elec = e.elec_direct + e.elec_recip;
         assert!(

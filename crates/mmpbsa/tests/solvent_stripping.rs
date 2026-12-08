@@ -1,7 +1,7 @@
 use rst_core::topology::{Atom, Bond, BondType, LjTable, Topology, TopologyBuilder};
 use rst_mmpbsa::binding::{
-    compute_binding_energy, compute_binding_energy_single_frame, BindingConfig, SolvationMethod,
-    TrajectoryFormat,
+    compute_binding_energy, compute_binding_energy_single_frame, BindingSpec, SolvationMethod,
+    TrajectoryFormat, TrajectoryOptions,
 };
 use rst_mmpbsa::decomposition::decompose_binding_energy;
 use rst_mmpbsa::gb_energy::GbParams;
@@ -127,22 +127,14 @@ fn binding_energy_strips_water_and_mobile_ions_across_gb_pb_and_trajectory() {
             ..PbParams::default()
         }),
     ] {
-        let solute_only = BindingConfig {
-            receptor_residues: vec![0, 1],
-            ligand_residues: vec![2],
+        let solute_only = BindingSpec {
             solvation_method: method.clone(),
-            sa_params: SaParams::default(),
-            trajectory_format: TrajectoryFormat::Mdcrd { has_box: false },
-            stride: 1,
-            start_frame: 0,
-            end_frame: usize::MAX,
-            ..BindingConfig::default()
+            ..BindingSpec::from_residues(vec![0, 1], vec![2])
         };
         // Union [0..=6] covers all 14 atoms in `top` (previously hit unsolvated fast path).
-        let spanning_solvent = BindingConfig {
-            receptor_residues: vec![0, 1, 3, 5],
-            ligand_residues: vec![2, 4, 6],
-            ..solute_only.clone()
+        let spanning_solvent = BindingSpec {
+            solvation_method: method,
+            ..BindingSpec::from_residues(vec![0, 1, 3, 5], vec![2, 4, 6])
         };
 
         let expected = compute_binding_energy_single_frame(&top, &coords, &solute_only).unwrap();
@@ -161,25 +153,16 @@ fn binding_energy_strips_water_and_mobile_ions_across_gb_pb_and_trajectory() {
     ));
     write_mdcrd(&mdcrd_path, &coords);
 
-    let solute_cfg = BindingConfig {
-        receptor_residues: vec![0, 1],
-        ligand_residues: vec![2],
-        solvation_method: SolvationMethod::GB(GbParams::default()),
-        sa_params: SaParams::default(),
-        trajectory_format: TrajectoryFormat::Mdcrd { has_box: false },
-        stride: 1,
-        start_frame: 0,
-        end_frame: usize::MAX,
-        ..BindingConfig::default()
-    };
-    let solvated_cfg = BindingConfig {
-        receptor_residues: vec![0, 1, 3, 5],
-        ligand_residues: vec![2, 4, 6],
-        ..solute_cfg.clone()
+    let solute_spec = BindingSpec::from_residues(vec![0, 1], vec![2]);
+    let solvated_spec = BindingSpec::from_residues(vec![0, 1, 3, 5], vec![2, 4, 6]);
+    let traj_opts = TrajectoryOptions {
+        format: TrajectoryFormat::Mdcrd { has_box: false },
+        ..TrajectoryOptions::default()
     };
 
-    let expected_traj = compute_binding_energy(&top, &mdcrd_path, &solute_cfg).unwrap();
-    let got_traj = compute_binding_energy(&top, &mdcrd_path, &solvated_cfg).unwrap();
+    let expected_traj =
+        compute_binding_energy(&top, &mdcrd_path, &solute_spec, &traj_opts).unwrap();
+    let got_traj = compute_binding_energy(&top, &mdcrd_path, &solvated_spec, &traj_opts).unwrap();
     let _ = std::fs::remove_file(&mdcrd_path);
 
     assert_eq!(got_traj.last_frame_coords.len(), 5);
@@ -194,23 +177,9 @@ fn binding_energy_strips_water_and_mobile_ions_across_gb_pb_and_trajectory() {
 #[test]
 fn binding_energy_errors_when_receptor_or_ligand_empty_after_stripping() {
     let (top, coords) = solvated_complex_fixture();
-    let base = BindingConfig {
-        receptor_residues: vec![0, 1],
-        ligand_residues: vec![2],
-        solvation_method: SolvationMethod::GB(GbParams::default()),
-        sa_params: SaParams::default(),
-        trajectory_format: TrajectoryFormat::Mdcrd { has_box: false },
-        stride: 1,
-        start_frame: 0,
-        end_frame: usize::MAX,
-        ..BindingConfig::default()
-    };
 
     // Receptor contains only Na+ and WAT.
-    let empty_receptor = BindingConfig {
-        receptor_residues: vec![3, 5],
-        ..base.clone()
-    };
+    let empty_receptor = BindingSpec::from_residues(vec![3, 5], vec![2]);
     let err_rec = compute_binding_energy_single_frame(&top, &coords, &empty_receptor)
         .expect_err("receptor with only water/ions should fail");
     assert!(
@@ -219,11 +188,7 @@ fn binding_energy_errors_when_receptor_or_ligand_empty_after_stripping() {
     );
 
     // Ligand contains only mobile ions + water (mimics naive 0..mid, mid..n_res on solvated prmtop).
-    let empty_ligand = BindingConfig {
-        receptor_residues: vec![0, 1, 2],
-        ligand_residues: vec![3, 4, 5, 6],
-        ..base.clone()
-    };
+    let empty_ligand = BindingSpec::from_residues(vec![0, 1, 2], vec![3, 4, 5, 6]);
     let err_lig = compute_binding_energy_single_frame(&top, &coords, &empty_ligand)
         .expect_err("ligand with only water/ions should fail");
     assert!(
@@ -232,10 +197,7 @@ fn binding_energy_errors_when_receptor_or_ligand_empty_after_stripping() {
     );
 
     // Initially empty selection should also error clearly.
-    let empty_input = BindingConfig {
-        receptor_residues: vec![],
-        ..base
-    };
+    let empty_input = BindingSpec::from_residues(vec![], vec![2]);
     let err_empty = compute_binding_energy_single_frame(&top, &coords, &empty_input)
         .expect_err("empty receptor_residues should fail");
     assert!(
@@ -315,26 +277,22 @@ fn last_frame_coords_from_trajectory_works_directly_in_decomposition() {
 
     // Omit residue 1 (ZN, atom 2) and strip residues 3..=6 so complex_atom_indices
     // is [0, 1, 3, 4] (non-contiguous!) while last_frame_coords has length 4.
-    let cfg = BindingConfig {
-        receptor_residues: vec![3, 0, 5],
-        ligand_residues: vec![4, 2, 6],
-        solvation_method: SolvationMethod::GB(GbParams::default()),
-        sa_params: SaParams::default(),
-        trajectory_format: TrajectoryFormat::Mdcrd { has_box: false },
-        stride: 1,
-        start_frame: 0,
-        end_frame: usize::MAX,
-        ..BindingConfig::default()
+    let rec_residues = vec![3, 0, 5];
+    let lig_residues = vec![4, 2, 6];
+    let spec = BindingSpec::from_residues(rec_residues.clone(), lig_residues.clone());
+    let traj_opts = TrajectoryOptions {
+        format: TrajectoryFormat::Mdcrd { has_box: false },
+        ..TrajectoryOptions::default()
     };
-    let traj = compute_binding_energy(&top, &mdcrd_path, &cfg).unwrap();
+    let traj = compute_binding_energy(&top, &mdcrd_path, &spec, &traj_opts).unwrap();
     let _ = std::fs::remove_file(&mdcrd_path);
     assert_eq!(traj.last_frame_coords.len(), 4);
 
     let from_full = decompose_binding_energy(
         &top,
         &coords,
-        &cfg.receptor_residues,
-        &cfg.ligand_residues,
+        &rec_residues,
+        &lig_residues,
         &GbParams::default(),
         &SaParams::default(),
     )
@@ -342,8 +300,8 @@ fn last_frame_coords_from_trajectory_works_directly_in_decomposition() {
     let from_last_frame = decompose_binding_energy(
         &top,
         &traj.last_frame_coords,
-        &cfg.receptor_residues,
-        &cfg.ligand_residues,
+        &rec_residues,
+        &lig_residues,
         &GbParams::default(),
         &SaParams::default(),
     )
@@ -359,8 +317,8 @@ fn last_frame_coords_from_trajectory_works_directly_in_decomposition() {
     let bad_err = decompose_binding_energy(
         &top,
         &coords[..2],
-        &cfg.receptor_residues,
-        &cfg.ligand_residues,
+        &rec_residues,
+        &lig_residues,
         &GbParams::default(),
         &SaParams::default(),
     )

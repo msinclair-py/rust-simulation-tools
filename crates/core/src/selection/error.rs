@@ -47,3 +47,17 @@ impl fmt::Display for SelectionError {
 }
 
 impl std::error::Error for SelectionError {}
+
+pub(crate) fn check_coordinate_count(
+    coordinates: &[[f64; 3]],
+    expected_atoms: usize,
+) -> Result<(), SelectionError> {
+    if coordinates.len() != expected_atoms {
+        return Err(SelectionError::new(format!(
+            "Coordinate count ({}) doesn't match atom count ({})",
+            coordinates.len(),
+            expected_atoms
+        )));
+    }
+    Ok(())
+}

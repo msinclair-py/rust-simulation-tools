@@ -5,8 +5,7 @@
 
 use std::path::Path;
 
-use rst_core::amber::inpcrd::parse_inpcrd;
-use rst_core::amber::inpcrd_writer::{write_inpcrd, InpcrdData};
+use rst_core::amber::inpcrd::{parse_inpcrd, write_inpcrd, Inpcrd};
 use rst_core::amber::prmtop::parse_prmtop;
 use rst_core::amber::prmtop_writer::write_prmtop;
 use rst_core::selection::SubsetSelection;
@@ -43,7 +42,7 @@ fn regenerate_solute_fixture() {
         Path::new(&format!("{FIXTURE}solute.prmtop")),
     )
     .unwrap();
-    let crd = InpcrdData {
+    let crd = Inpcrd {
         title: "data/mmpbsa.inpcrd, protein only".into(),
         positions: keep.iter().map(|&i| crd.positions[i]).collect(),
         box_dimensions: None,

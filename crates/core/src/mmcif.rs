@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::fs::read_to_string;
 use std::path::Path;
 
+use crate::pdb::UnitCell;
+
 // ============================================================================
 // Data Structures
 // ============================================================================
@@ -32,6 +34,8 @@ pub struct CifAtom {
     pub chain_id: String,
     /// Author chain ID (`auth_asym_id`).
     pub auth_chain_id: String,
+    /// Label residue sequence number (`label_seq_id`, `None` when `'.'`, `'?'`, or absent).
+    pub label_seq_id: Option<i32>,
     /// Residue sequence number (`auth_seq_id`).
     pub res_seq: i32,
     /// Insertion code (`pdbx_PDB_ins_code`, `'?'` means none).
@@ -81,6 +85,8 @@ pub struct CifStructure {
     pub atoms: Vec<CifAtom>,
     /// Whether biological assembly operations were applied.
     pub assembly_applied: bool,
+    /// Crystallographic unit cell from `_cell.*`, if present and valid.
+    pub unit_cell: Option<UnitCell>,
 }
 
 // ============================================================================
@@ -380,9 +386,29 @@ fn parse_atom_site(block: &LoopBlock) -> Result<Vec<CifAtom>, String> {
         let chain_id = cif_value(block.get(row, "_atom_site.label_asym_id"));
         let auth_chain_id = cif_value(block.get(row, "_atom_site.auth_asym_id"));
 
+        let label_seq_id = {
+            let v = block.get(row, "_atom_site.label_seq_id");
+            if v.is_empty() || v == "." || v == "?" {
+                None
+            } else {
+                Some(v.parse::<i32>().map_err(|e| {
+                    format!(
+                        "_atom_site row {}: bad label_seq_id '{}': {}",
+                        row_idx + 1,
+                        v,
+                        e
+                    )
+                })?)
+            }
+        };
+
         let res_seq_str = block.get(row, "_atom_site.auth_seq_id");
-        let res_seq = cif_int(res_seq_str)
-            .map_err(|e| format!("_atom_site row {}: bad auth_seq_id: {}", row_idx + 1, e))?;
+        let res_seq = if res_seq_str.is_empty() {
+            label_seq_id.unwrap_or(0)
+        } else {
+            cif_int(res_seq_str)
+                .map_err(|e| format!("_atom_site row {}: bad auth_seq_id: {}", row_idx + 1, e))?
+        };
 
         let ins_code = {
             let v = block.get(row, "_atom_site.pdbx_pdb_ins_code");
@@ -400,10 +426,18 @@ fn parse_atom_site(block: &LoopBlock) -> Result<Vec<CifAtom>, String> {
         let z = cif_float(block.get(row, "_atom_site.cartn_z"))
             .map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?;
 
-        let occupancy = cif_float(block.get(row, "_atom_site.occupancy"))
-            .map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?;
-        let b_factor = cif_float(block.get(row, "_atom_site.b_iso_or_equiv"))
-            .map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?;
+        let occ_str = block.get(row, "_atom_site.occupancy");
+        let occupancy = if occ_str.is_empty() {
+            1.0
+        } else {
+            cif_float(occ_str).map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?
+        };
+        let b_str = block.get(row, "_atom_site.b_iso_or_equiv");
+        let b_factor = if b_str.is_empty() {
+            0.0
+        } else {
+            cif_float(b_str).map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?
+        };
 
         let element = cif_value(block.get(row, "_atom_site.type_symbol"));
         let group = cif_value(block.get(row, "_atom_site.group_pdb"));
@@ -415,6 +449,7 @@ fn parse_atom_site(block: &LoopBlock) -> Result<Vec<CifAtom>, String> {
             residue_name,
             chain_id,
             auth_chain_id,
+            label_seq_id,
             res_seq,
             ins_code,
             position: [x, y, z],
@@ -884,6 +919,7 @@ fn build_assembly(
                     residue_name: atom.residue_name.clone(),
                     chain_id: new_chain_id,
                     auth_chain_id: new_auth_chain_id,
+                    label_seq_id: atom.label_seq_id,
                     res_seq: atom.res_seq,
                     ins_code: atom.ins_code.clone(),
                     position: new_position,
@@ -909,6 +945,76 @@ fn renumber_atoms(atoms: &mut [CifAtom]) {
     for (i, atom) in atoms.iter_mut().enumerate() {
         atom.id = i + 1;
     }
+}
+
+/// Parse crystallographic unit cell dimensions and angles from `_cell.*`
+/// key-value tags or a `_cell` loop block.
+fn parse_unit_cell(lines: &[&str], blocks: &HashMap<String, LoopBlock>) -> Option<UnitCell> {
+    let mut a: Option<f64> = None;
+    let mut b: Option<f64> = None;
+    let mut c: Option<f64> = None;
+    let mut alpha: Option<f64> = None;
+    let mut beta: Option<f64> = None;
+    let mut gamma: Option<f64> = None;
+
+    let parse_positive_f64 = |s: &str| -> Option<f64> {
+        if s.is_empty() || s == "." || s == "?" {
+            return None;
+        }
+        // Strip optional crystallographic esd uncertainty suffix like "50.840(12)".
+        let core = s.split('(').next().unwrap_or(s);
+        let v = core.parse::<f64>().ok()?;
+        if v.is_finite() && v > 0.0 {
+            Some(v)
+        } else {
+            None
+        }
+    };
+
+    if let Some(cell_block) = blocks.get("_cell") {
+        if let Some(row) = cell_block.rows.first() {
+            a = parse_positive_f64(cell_block.get(row, "_cell.length_a"));
+            b = parse_positive_f64(cell_block.get(row, "_cell.length_b"));
+            c = parse_positive_f64(cell_block.get(row, "_cell.length_c"));
+            alpha = parse_positive_f64(cell_block.get(row, "_cell.angle_alpha"));
+            beta = parse_positive_f64(cell_block.get(row, "_cell.angle_beta"));
+            gamma = parse_positive_f64(cell_block.get(row, "_cell.angle_gamma"));
+        }
+    }
+
+    for &line in lines {
+        let trimmed = line.trim();
+        if trimmed.len() < 6
+            || !trimmed.is_char_boundary(6)
+            || !trimmed[..6].eq_ignore_ascii_case("_cell.")
+        {
+            continue;
+        }
+        let tokens = tokenize_cif_line(trimmed);
+        if tokens.len() < 2 {
+            continue;
+        }
+        let key = tokens[0].to_ascii_lowercase();
+        let val = parse_positive_f64(&tokens[1]);
+        match key.as_str() {
+            "_cell.length_a" => a = val,
+            "_cell.length_b" => b = val,
+            "_cell.length_c" => c = val,
+            "_cell.angle_alpha" => alpha = val,
+            "_cell.angle_beta" => beta = val,
+            "_cell.angle_gamma" => gamma = val,
+            _ => {}
+        }
+    }
+
+    Some(UnitCell {
+        a: a?,
+        b: b?,
+        c: c?,
+        alpha: alpha?,
+        beta: beta?,
+        gamma: gamma?,
+    })
 }
 
 // ============================================================================
@@ -1021,9 +1127,12 @@ pub fn parse_mmcif_assembly(
         atoms
     };
 
+    let unit_cell = parse_unit_cell(&lines, &blocks);
+
     Ok(CifStructure {
         atoms: final_atoms,
         assembly_applied,
+        unit_cell,
     })
 }
 

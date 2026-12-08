@@ -10,37 +10,35 @@ use ndarray::{Array2, Array3};
 use numpy::{
     PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, ToPyArray,
 };
-use pyo3::exceptions::{PyIOError, PyRuntimeWarning, PyValueError};
+use pyo3::exceptions::{PyIOError, PyRuntimeWarning, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use rst_core::amber::inpcrd::parse_inpcrd;
 use rst_core::amber::prmtop::parse_prmtop;
 use rst_core::fingerprint::{
-    compute_fingerprints_from_residues, FingerprintMode, PartnerData, ResidueData,
-    Session as FingerprintSession, SessionError,
+    compute_fingerprints, FingerprintMode, FrameFingerprint, Session as FingerprintSession,
+    SessionError,
 };
 use rst_core::kabsch::kabsch_align;
 use rst_core::selection::{Selection, SubsetSelection};
 use rst_core::topology::Topology;
-use rst_core::trajectory::dcd::{read_dcd_header, DcdReader};
+use rst_core::trajectory::dcd::{read_dcd_header, DcdReader, ReadAllError};
+use rst_core::trajectory::{FrameRange, MdcrdReader, TrajectoryFormat};
 
-use rst_ipsae::{ChainType, ScoringParams};
+use rst_ipsae::ScoringParams;
 
 use rst_tleap::IonCount;
 
 use rst_minimize::config::MinimizeConfig;
 use rst_minimize::force::EnergyComponents;
 use rst_minimize::minimizer;
-use rst_minimize::{minimize_file, MinimizeFileError};
+use rst_minimize::{minimize_with_options, CoordinatesInput, MinimizeFileError, TopologyInput};
 
-use rst_mmpbsa::binding::{
-    self, BindingSpec, SolvationMethod, TrajectoryFormat, TrajectoryOptions,
-};
+use rst_mmpbsa::binding::{self, BindingSpec, SolvationMethod, TrajectoryOptions};
 use rst_mmpbsa::decomposition;
 use rst_mmpbsa::entropy;
 use rst_mmpbsa::gb_energy::{self, GbModel, GbParams};
-use rst_mmpbsa::mdcrd::MdcrdReader;
 use rst_mmpbsa::mm_energy::compute_mm_energy_subset;
 use rst_mmpbsa::pb_energy::{self, PbParams};
 use rst_mmpbsa::sa_energy::{self, SaParams};
@@ -83,6 +81,20 @@ pub(crate) fn array2_to_coords(arr: &ndarray::ArrayView2<f64>) -> Vec<[f64; 3]> 
     (0..n)
         .map(|i| [arr[[i, 0]], arr[[i, 1]], arr[[i, 2]]])
         .collect()
+}
+
+pub(crate) fn try_array2_to_coords(
+    arr: &ndarray::ArrayView2<f64>,
+    name: &str,
+) -> PyResult<Vec<[f64; 3]>> {
+    if arr.shape()[1] != 3 {
+        return Err(PyValueError::new_err(format!(
+            "{name} must have shape (n_atoms, 3), got ({}, {})",
+            arr.shape()[0],
+            arr.shape()[1]
+        )));
+    }
+    Ok(array2_to_coords(arr))
 }
 
 pub(crate) fn coords_to_array2(coords: &[[f64; 3]]) -> Array2<f64> {
@@ -179,6 +191,17 @@ fn kabsch_align_py<'py>(
 // FINGERPRINTS
 // ============================================================================
 
+fn i64_slice_to_usize_vec(slice: &[i64], name: &str) -> PyResult<Vec<usize>> {
+    slice
+        .iter()
+        .map(|&x| {
+            usize::try_from(x).map_err(|_| {
+                PyValueError::new_err(format!("{name} must contain non-negative indices, got {x}"))
+            })
+        })
+        .collect()
+}
+
 /// Compute per-residue `(vdw, elec)` interaction fingerprints in kcal/mol.
 ///
 /// `positions` `(n_atoms, 3)` and `sigmas` `(n_atoms,)` are in Å; `epsilons` `(n_atoms,)`
@@ -195,7 +218,7 @@ fn compute_fingerprints_py<'py>(
     resmap_offsets: PyReadonlyArray1<'py, i64>,
     binder_indices: PyReadonlyArray1<'py, i64>,
 ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
-    let positions_vec = array2_to_coords(&positions.as_array());
+    let positions_vec = try_array2_to_coords(&positions.as_array(), "positions")?;
     let charges_arr = charges.as_array();
     let sigmas_arr = sigmas.as_array();
     let epsilons_arr = epsilons.as_array();
@@ -222,36 +245,20 @@ fn compute_fingerprints_py<'py>(
         .as_slice()
         .ok_or_else(|| PyValueError::new_err("Binder indices array must be contiguous"))?;
 
-    // Build ResidueData for each residue
-    let n_residues = offsets_slice.len() - 1;
-    let mut residues = Vec::with_capacity(n_residues);
+    let resmap_indices_usize = i64_slice_to_usize_vec(indices_slice, "resmap_indices")?;
+    let resmap_offsets_usize = i64_slice_to_usize_vec(offsets_slice, "resmap_offsets")?;
+    let binder_indices_usize = i64_slice_to_usize_vec(binder_slice, "binder_indices")?;
 
-    for r in 0..n_residues {
-        let start = offsets_slice[r] as usize;
-        let end = offsets_slice[r + 1] as usize;
-        let atom_indices: Vec<usize> = (start..end).map(|k| indices_slice[k] as usize).collect();
-
-        let residue = ResidueData::from_global_indices(
-            &positions_vec,
-            charges_slice,
-            sigmas_slice,
-            epsilons_slice,
-            &atom_indices,
-        );
-        residues.push(residue);
-    }
-
-    // Build PartnerData
-    let binder_indices_usize: Vec<usize> = binder_slice.iter().map(|&i| i as usize).collect();
-    let partner = PartnerData::new(
+    let (vdw, elec) = compute_fingerprints(
         &positions_vec,
         charges_slice,
         sigmas_slice,
         epsilons_slice,
+        &resmap_indices_usize,
+        &resmap_offsets_usize,
         &binder_indices_usize,
-    );
-
-    let (elec, vdw) = compute_fingerprints_from_residues(&residues, &partner);
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     Ok((PyArray1::from_vec(py, vdw), PyArray1::from_vec(py, elec)))
 }
@@ -334,6 +341,14 @@ impl PySelection {
     #[getter]
     fn has_positions(&self) -> bool {
         self.inner.has_positions()
+    }
+
+    /// Set or update the positions (in Å) for this selection from full-topology `(n_atoms, 3)` coordinates.
+    fn set_positions(&mut self, coordinates: PyReadonlyArray2<'_, f64>) -> PyResult<()> {
+        let coords_vec = try_array2_to_coords(&coordinates.as_array(), "coordinates")?;
+        self.inner
+            .set_positions(&coords_vec)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     /// Unique residue names in the selection (deduplicated, sorted by residue index).
@@ -537,7 +552,7 @@ impl PyTopology {
     ) -> PyResult<Vec<usize>> {
         match coordinates {
             Some(coords) => {
-                let coords_vec = array2_to_coords(&coords.as_array());
+                let coords_vec = try_array2_to_coords(&coords.as_array(), "coordinates")?;
                 rst_core::selection::select_with_coordinates(&self.inner, expression, &coords_vec)
                     .map_err(|e| PyValueError::new_err(e.to_string()))
             }
@@ -573,7 +588,7 @@ impl PyTopology {
     ) -> PyResult<PySelection> {
         let selection = match coordinates {
             Some(coords) => {
-                let coords_vec = array2_to_coords(&coords.as_array());
+                let coords_vec = try_array2_to_coords(&coords.as_array(), "coordinates")?;
                 rst_core::selection::select_full_with_coordinates(
                     &self.inner,
                     expression,
@@ -702,34 +717,15 @@ impl PyDcdReader {
         &mut self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyArray3<f64>>, Option<Bound<'py, PyArray2<f64>>>)> {
-        let (all_positions, all_boxes) =
-            self.reader.read_all_frames().map_err(PyIOError::new_err)?;
-
-        if all_positions.is_empty() {
-            return Err(PyValueError::new_err("No frames to read"));
-        }
-
-        let n_frames = all_positions.len();
-        let traj_array = trajectory_to_array3(&all_positions);
-        let mut has_box = false;
-        let mut box_array = Array2::<f64>::zeros((n_frames, 6));
-
-        for (frame_idx, maybe_box) in all_boxes.iter().enumerate() {
-            if let Some(box_dims) = maybe_box {
-                has_box = true;
-                for (i, &val) in box_dims.iter().enumerate() {
-                    box_array[[frame_idx, i]] = val;
-                }
-            }
-        }
-
-        let box_result = if has_box {
-            Some(box_array.to_pyarray(py))
-        } else {
-            None
-        };
-
-        Ok((traj_array.to_pyarray(py), box_result))
+        let traj = self.reader.read_all().map_err(|e| match e {
+            ReadAllError::Empty => PyValueError::new_err(e.to_string()),
+            ReadAllError::Io(m) => PyIOError::new_err(m),
+        })?;
+        let positions = trajectory_to_array3(&traj.positions).to_pyarray(py);
+        let unit_cells = traj
+            .unit_cells
+            .map(|cells| Array2::from(cells).to_pyarray(py));
+        Ok((positions, unit_cells))
     }
 }
 
@@ -792,36 +788,92 @@ fn session_err(e: SessionError) -> PyErr {
     }
 }
 
+fn frame_fingerprint_to_py<'py>(
+    py: Python<'py>,
+    fp: FrameFingerprint,
+) -> PyResult<Bound<'py, PyAny>> {
+    let vdw = PyArray1::from_vec(py, fp.vdw);
+    let elec = PyArray1::from_vec(py, fp.elec);
+    match fp.residue_labels {
+        Some(labels) => {
+            let names = PyList::new(py, labels)?;
+            Ok((vdw, elec, names).into_pyobject(py)?.into_any())
+        }
+        None => Ok((vdw, elec).into_pyobject(py)?.into_any()),
+    }
+}
+
 /// Stateful interaction-fingerprint calculator streaming per-residue `(vdw, elec)`
-/// energies in kcal/mol over a DCD trajectory.
+/// energies in kcal/mol over a DCD trajectory or single-frame coordinate arrays.
 #[pyclass(name = "FingerprintSession")]
 struct PyFingerprintSession {
     inner: FingerprintSession,
-    return_residue_names: bool,
+}
+
+fn extract_selection_and_coords(
+    selection: &Bound<'_, PyAny>,
+    coordinates: Option<PyReadonlyArray2<'_, f64>>,
+) -> PyResult<(SubsetSelection, Option<Vec<[f64; 3]>>)> {
+    let target = extract_atom_target(selection, "selection")?;
+    let coords = coordinates
+        .map(|c| try_array2_to_coords(&c.as_array(), "coordinates"))
+        .transpose()?;
+    Ok((target, coords))
 }
 
 #[pymethods]
 impl PyFingerprintSession {
     #[new]
-    #[pyo3(signature = (topology_path, dcd_path=None))]
-    fn new(topology_path: &str, dcd_path: Option<&str>) -> PyResult<Self> {
-        let inner = FingerprintSession::open(topology_path, dcd_path.map(std::path::Path::new))
-            .map_err(session_err)?;
-        Ok(PyFingerprintSession {
-            inner,
-            return_residue_names: false,
-        })
+    #[pyo3(signature = (topology, dcd_path=None))]
+    fn new(topology: &Bound<'_, PyAny>, dcd_path: Option<&str>) -> PyResult<Self> {
+        let dcd = dcd_path.map(std::path::Path::new);
+        let inner = if let Ok(t) = topology.extract::<PyRef<PyTopology>>() {
+            FingerprintSession::from_topology(t.inner.clone(), dcd).map_err(session_err)?
+        } else if let Ok(path) = topology.extract::<std::path::PathBuf>() {
+            FingerprintSession::open(path, dcd).map_err(session_err)?
+        } else {
+            return Err(PyValueError::new_err(
+                "topology must be an AmberTopology object or a path string",
+            ));
+        };
+        Ok(PyFingerprintSession { inner })
     }
 
-    fn set_target_residues(&mut self, residue_indices: Vec<usize>) -> PyResult<()> {
+    fn set_target_residues(&mut self, residue_indices: &Bound<'_, PyAny>) -> PyResult<()> {
+        let residues = extract_usize_vec(residue_indices, "residue_indices")?;
         self.inner
-            .set_target_residues(residue_indices)
+            .set_target_residues(residues)
             .map_err(session_err)
     }
 
-    fn set_binder_residues(&mut self, residue_indices: Vec<usize>) -> PyResult<()> {
+    fn set_binder_residues(&mut self, residue_indices: &Bound<'_, PyAny>) -> PyResult<()> {
+        let residues = extract_usize_vec(residue_indices, "residue_indices")?;
         self.inner
-            .set_binder_residues(residue_indices)
+            .set_binder_residues(residues)
+            .map_err(session_err)
+    }
+
+    #[pyo3(signature = (selection, coordinates=None))]
+    fn set_target_selection(
+        &mut self,
+        selection: &Bound<'_, PyAny>,
+        coordinates: Option<PyReadonlyArray2<'_, f64>>,
+    ) -> PyResult<()> {
+        let (target, coords) = extract_selection_and_coords(selection, coordinates)?;
+        self.inner
+            .set_target_selection(&target, coords.as_deref())
+            .map_err(session_err)
+    }
+
+    #[pyo3(signature = (selection, coordinates=None))]
+    fn set_binder_selection(
+        &mut self,
+        selection: &Bound<'_, PyAny>,
+        coordinates: Option<PyReadonlyArray2<'_, f64>>,
+    ) -> PyResult<()> {
+        let (binder, coords) = extract_selection_and_coords(selection, coordinates)?;
+        self.inner
+            .set_binder_selection(&binder, coords.as_deref())
             .map_err(session_err)
     }
 
@@ -832,26 +884,29 @@ impl PyFingerprintSession {
 
     #[getter]
     fn return_residue_names(&self) -> bool {
-        self.return_residue_names
+        self.inner.return_residue_names()
     }
 
     #[setter]
     fn set_return_residue_names(&mut self, value: bool) {
-        self.return_residue_names = value;
+        self.inner.set_return_residue_names(value);
+    }
+
+    fn compute_frame<'py>(
+        &self,
+        py: Python<'py>,
+        positions: PyReadonlyArray2<'py, f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let coords = try_array2_to_coords(&positions.as_array(), "positions")?;
+        let fp = self.inner.compute_frame(&coords).map_err(session_err)?;
+        frame_fingerprint_to_py(py, fp)
     }
 
     fn compute_next_frame<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         let Some(fp) = self.inner.next_frame().map_err(session_err)? else {
             return Ok(None);
         };
-        let vdw = PyArray1::from_vec(py, fp.vdw);
-        let elec = PyArray1::from_vec(py, fp.elec);
-        if self.return_residue_names {
-            let names = PyList::new(py, self.inner.fingerprint_residue_labels())?;
-            Ok(Some((vdw, elec, names).into_pyobject(py)?.into_any()))
-        } else {
-            Ok(Some((vdw, elec).into_pyobject(py)?.into_any()))
-        }
+        Ok(Some(frame_fingerprint_to_py(py, fp)?))
     }
 
     fn __iter__(slf: PyRef<Self>) -> PyRef<Self> {
@@ -948,6 +1003,14 @@ impl PyGbModel {
             PyGbModel::ObcII => GbModel::ObcII,
         }
     }
+
+    fn from_rust(model: GbModel) -> Self {
+        match model {
+            GbModel::Hct => PyGbModel::Hct,
+            GbModel::ObcI => PyGbModel::ObcI,
+            GbModel::ObcII => PyGbModel::ObcII,
+        }
+    }
 }
 
 /// Generalized Born solvation parameters (lengths `offset`, `rgbmax`, `cutoff` in Å;
@@ -1001,6 +1064,10 @@ impl PyGbParams {
     }
 
     #[getter]
+    fn model(&self) -> PyGbModel {
+        PyGbModel::from_rust(self.inner.model)
+    }
+    #[getter]
     fn solute_dielectric(&self) -> f64 {
         self.inner.solute_dielectric
     }
@@ -1015,6 +1082,14 @@ impl PyGbParams {
     #[getter]
     fn temperature(&self) -> f64 {
         self.inner.temperature
+    }
+    #[getter]
+    fn offset(&self) -> f64 {
+        self.inner.offset
+    }
+    #[getter]
+    fn rgbmax(&self) -> f64 {
+        self.inner.rgbmax
     }
     #[getter]
     fn cutoff(&self) -> f64 {
@@ -1093,6 +1168,10 @@ impl PyPbParams {
         self.inner.grid_spacing
     }
     #[getter]
+    fn grid_buffer(&self) -> f64 {
+        self.inner.grid_buffer
+    }
+    #[getter]
     fn solute_dielectric(&self) -> f64 {
         self.inner.solute_dielectric
     }
@@ -1107,6 +1186,30 @@ impl PyPbParams {
     #[getter]
     fn temperature(&self) -> f64 {
         self.inner.temperature
+    }
+    #[getter]
+    fn probe_radius(&self) -> f64 {
+        self.inner.probe_radius
+    }
+    #[getter]
+    fn ion_radius(&self) -> f64 {
+        self.inner.ion_radius
+    }
+    #[getter]
+    fn tolerance(&self) -> f64 {
+        self.inner.tolerance
+    }
+    #[getter]
+    fn max_iterations(&self) -> usize {
+        self.inner.max_iterations
+    }
+    #[getter]
+    fn fillratio(&self) -> f64 {
+        self.inner.fillratio
+    }
+    #[getter]
+    fn fscale(&self) -> usize {
+        self.inner.fscale
     }
 }
 
@@ -1531,6 +1634,24 @@ impl PyMdcrdReader {
         }
     }
 
+    /// Read the next frame as `(positions, box_lengths)` in Å, or `None` at EOF.
+    ///
+    /// `positions` has shape `(n_atoms, 3)` and `box_lengths` is `[a, b, c]` when `has_box=True`
+    /// or `None` otherwise.
+    fn read_frame_with_box<'py>(
+        &mut self,
+        py: Python<'py>,
+    ) -> PyResult<Option<(Bound<'py, PyArray2<f64>>, Option<Vec<f64>>)>> {
+        match self.reader.read_frame() {
+            Ok(Some((coords, box_dims))) => {
+                let box_list = box_dims.map(|b| b.to_vec());
+                Ok(Some((coords_to_array2(&coords).to_pyarray(py), box_list)))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(PyIOError::new_err(e)),
+        }
+    }
+
     #[getter]
     fn current_frame(&self) -> usize {
         self.reader.current_frame()
@@ -1662,7 +1783,7 @@ fn build_solvation_method(
 
 /// Compute trajectory-averaged MM-PBSA/GBSA binding energy (kcal/mol) from a DCD or MDCRD file.
 #[pyfunction]
-#[pyo3(name = "compute_binding_energy", signature = (topology, trajectory_path, receptor_residues=None, ligand_residues=None, gb_params=None, pb_params=None, sa_params=None, trajectory_format=None, has_box=false, stride=1, start_frame=0, end_frame=usize::MAX, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false))]
+#[pyo3(name = "compute_binding_energy", signature = (topology, trajectory_path, receptor_residues=None, ligand_residues=None, gb_params=None, pb_params=None, sa_params=None, trajectory_format=None, has_box=false, stride=1, start_frame=0, end_frame=None, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false))]
 fn compute_binding_energy_py(
     py: Python<'_>,
     topology: &Bound<'_, PyAny>,
@@ -1676,7 +1797,7 @@ fn compute_binding_energy_py(
     has_box: bool,
     stride: usize,
     start_frame: usize,
-    end_frame: usize,
+    end_frame: Option<usize>,
     receptor_selection: Option<&Bound<'_, PyAny>>,
     ligand_selection: Option<&Bound<'_, PyAny>>,
     allow_covalent_cuts: bool,
@@ -1697,13 +1818,21 @@ fn compute_binding_energy_py(
         solvation_method: build_solvation_method(gb_params, pb_params),
         sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
     };
+    let format = TrajectoryFormat::resolve(
+        std::path::Path::new(trajectory_path),
+        trajectory_format,
+        has_box,
+    )
+    .map_err(PyValueError::new_err)?;
     let traj_opts = TrajectoryOptions {
-        format: TrajectoryFormat::from_name(trajectory_format, has_box),
-        stride,
-        start_frame,
-        end_frame,
+        format,
+        range: FrameRange {
+            start: start_frame,
+            end: end_frame,
+            stride,
+        },
     };
-    let inner = binding::compute_binding_energy_with_spec(
+    let inner = binding::compute_binding_energy(
         &topo,
         std::path::Path::new(trajectory_path),
         &spec,
@@ -1738,9 +1867,8 @@ fn compute_binding_energy_single_frame_py(
         solvation_method: build_solvation_method(gb_params, pb_params),
         sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
     };
-    let inner =
-        binding::compute_binding_energy_single_frame_spec(&topology.inner, &coords_vec, &spec)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let inner = binding::compute_binding_energy_single_frame(&topology.inner, &coords_vec, &spec)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     emit_py_warnings(py, &inner.warnings)?;
     Ok(PyFrameEnergy { inner })
 }
@@ -1944,42 +2072,18 @@ fn compute_ipsae_from_arrays_py<'py>(
     pae_cutoff: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let coords_arr = coords.as_array();
+    if coords_arr.shape()[1] != 3 {
+        return Err(PyValueError::new_err(format!(
+            "coords must have shape (N, 3), got ({}, {})",
+            coords_arr.shape()[0],
+            coords_arr.shape()[1]
+        )));
+    }
     let n = coords_arr.shape()[0];
     let mut coord_vec = Vec::with_capacity(n);
     for i in 0..n {
         coord_vec.push([coords_arr[[i, 0]], coords_arr[[i, 1]], coords_arr[[i, 2]]]);
     }
-
-    let rust_chain_types: std::collections::HashMap<String, ChainType> = chain_types
-        .into_iter()
-        .map(|(k, v)| {
-            let ct = if v == "nucleic_acid" {
-                ChainType::NucleicAcid
-            } else {
-                ChainType::Protein
-            };
-            (k, ct)
-        })
-        .collect();
-
-    // Derive residue_names from chain_types (default to protein-like names)
-    let residue_names: Vec<String> = chains
-        .iter()
-        .map(|c| {
-            if rust_chain_types.get(c) == Some(&ChainType::NucleicAcid) {
-                "DA".to_string()
-            } else {
-                "ALA".to_string()
-            }
-        })
-        .collect();
-
-    let structure = rst_ipsae::Structure {
-        coords: coord_vec,
-        chains,
-        residue_names,
-        chain_types: rust_chain_types,
-    };
 
     let params = ScoringParams {
         pdockq_cutoff,
@@ -1988,9 +2092,15 @@ fn compute_ipsae_from_arrays_py<'py>(
     let plddt_slice = plddt.as_slice().map_err(PyValueError::new_err)?;
     let pae_slice = pae.as_slice().map_err(PyValueError::new_err)?;
 
-    let result =
-        rst_ipsae::scoring::compute_ipsae_scores(&structure, plddt_slice, pae_slice, &params)
-            .map_err(PyValueError::new_err)?;
+    let result = rst_ipsae::compute_ipsae_from_arrays(
+        &coord_vec,
+        &chains,
+        &chain_types,
+        plddt_slice,
+        pae_slice,
+        &params,
+    )
+    .map_err(PyValueError::new_err)?;
 
     ipsae_result_to_dict(py, &result)
 }
@@ -2039,6 +2149,12 @@ impl PySystem {
     #[getter]
     fn box_angles(&self) -> Option<[f64; 3]> {
         self.inner.box_angles
+    }
+
+    /// Atomic Cartesian coordinates as an (N, 3) float64 numpy array in Angstroms.
+    #[getter]
+    fn positions<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        coords_to_array2(&self.inner.positions()).to_pyarray(py)
     }
 
     fn __repr__(&self) -> String {
@@ -2156,19 +2272,30 @@ impl PySystemBuilder {
         Ok(PySystem { inner: system })
     }
 
-    /// Load a ligand file (SDF or mol2) and parameterize it with GAFF2 + AM1-BCC.
+    /// Load a ligand file (SDF or mol2) and parameterize it with GAFF2.
     ///
     /// Runs the antechamber pipeline internally to assign GAFF2 atom types
-    /// and AM1-BCC charges, then returns a System ready for simulation.
+    /// and partial charges ("am1bcc" default or "gasteiger"), then returns
+    /// a System ready for simulation.
     ///
     /// # Arguments
     /// * `path` - Path to the input file (.sdf, .mol, or .mol2).
     /// * `net_charge` - Net molecular charge (default 0).
-    #[pyo3(signature = (path, net_charge=0))]
-    fn load_ligand(&self, path: &str, net_charge: i32) -> PyResult<PySystem> {
+    /// * `charge_method` - Charge method: "am1bcc" (default) or "gasteiger" (`None` uses default).
+    #[pyo3(signature = (path, net_charge=0, charge_method="am1bcc"))]
+    fn load_ligand(
+        &self,
+        path: &str,
+        net_charge: i32,
+        charge_method: Option<&str>,
+    ) -> PyResult<PySystem> {
+        let method: Option<rst_tleap::ChargeMethod> = charge_method
+            .map(str::parse)
+            .transpose()
+            .map_err(PyValueError::new_err)?;
         let system = self
             .inner
-            .load_ligand(std::path::Path::new(path), net_charge)
+            .load_ligand(std::path::Path::new(path), net_charge, method)
             .map_err(PyValueError::new_err)?;
         Ok(PySystem { inner: system })
     }
@@ -2224,25 +2351,24 @@ impl PySystemBuilder {
         let ion_count = match count {
             None => IonCount::Neutralize,
             Some(obj) => {
-                if let Ok(s) = obj.extract::<String>() {
-                    match s.to_lowercase().as_str() {
-                        "neutralize" => IonCount::Neutralize,
-                        _ => {
-                            return Err(PyValueError::new_err(format!(
-                                "Invalid count string '{}'. \
-                                 Use 'neutralize', an integer, or a float concentration in M.",
-                                s
-                            )));
-                        }
-                    }
-                } else if let Ok(n) = obj.extract::<usize>() {
-                    IonCount::Count(n)
-                } else if let Ok(c) = obj.extract::<f64>() {
-                    IonCount::Concentration(c)
+                if obj.is_instance_of::<PyBool>() {
+                    return Err(PyTypeError::new_err(
+                        "count must be 'neutralize', a non-negative integer, \
+                         or a positive float concentration in M, not bool",
+                    ));
+                } else if obj.is_instance_of::<PyString>() {
+                    let s: String = obj.extract()?;
+                    IonCount::parse_str(&s).map_err(PyValueError::new_err)?
+                } else if obj.is_instance_of::<PyInt>() {
+                    let n: i64 = obj.extract()?;
+                    IonCount::from_count(n).map_err(PyValueError::new_err)?
+                } else if obj.is_instance_of::<PyFloat>() {
+                    let c: f64 = obj.extract()?;
+                    IonCount::from_concentration(c).map_err(PyValueError::new_err)?
                 } else {
-                    return Err(PyValueError::new_err(
-                        "count must be 'neutralize', a positive integer, \
-                         or a float concentration in M (e.g. 0.150 for 150 mM)",
+                    return Err(PyTypeError::new_err(
+                        "count must be 'neutralize', a non-negative integer, \
+                         or a positive float concentration in M (e.g. 0.150 for 150 mM)",
                     ));
                 }
             }
@@ -2282,7 +2408,17 @@ impl PySystemBuilder {
             .map_err(PyValueError::new_err)
     }
 
-    // -- Output --
+    // -- Parameterization and output --
+
+    /// Parameterize the system and return an in-memory AmberTopology.
+    #[pyo3(signature = (system, title="system"))]
+    fn parameterize(&self, system: &PySystem, title: &str) -> PyResult<PyTopology> {
+        let topology = self
+            .inner
+            .parameterize(&system.inner, title)
+            .map_err(PyValueError::new_err)?;
+        Ok(PyTopology { inner: topology })
+    }
 
     /// Write the prmtop (topology) file.
     fn write_prmtop(&self, system: &PySystem, path: &str) -> PyResult<()> {
@@ -2313,12 +2449,12 @@ impl PySystemBuilder {
     /// * `inpcrd_path` - Path for the coordinate file.
     fn write_amber(&self, system: &PySystem, prmtop_path: &str, inpcrd_path: &str) -> PyResult<()> {
         self.inner
-            .write_prmtop(&system.inner, std::path::Path::new(prmtop_path))
-            .map_err(PyIOError::new_err)?;
-        self.inner
-            .write_inpcrd(&system.inner, std::path::Path::new(inpcrd_path))
-            .map_err(PyIOError::new_err)?;
-        Ok(())
+            .write_amber_files(
+                &system.inner,
+                std::path::Path::new(prmtop_path),
+                std::path::Path::new(inpcrd_path),
+            )
+            .map_err(PyIOError::new_err)
     }
 
     fn __repr__(&self) -> String {
@@ -2355,19 +2491,32 @@ impl PyMinimizeConfig {
         sd_cycles=None,
         convergence_rms=None,
         cutoff=None,
-        restraint_mask=None,
+        restraints=None,
         restraint_weight=None,
         initial_step_size=None,
+        restraint_mask=None,
     ))]
     fn new(
         max_cycles: Option<usize>,
         sd_cycles: Option<usize>,
         convergence_rms: Option<f64>,
         cutoff: Option<f64>,
-        restraint_mask: Option<String>,
+        restraints: Option<&Bound<'_, PyAny>>,
         restraint_weight: Option<f64>,
         initial_step_size: Option<f64>,
-    ) -> Self {
+        restraint_mask: Option<String>,
+    ) -> PyResult<Self> {
+        let restraints_sel = match (restraints, restraint_mask) {
+            (Some(_), Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "Pass either 'restraints' or 'restraint_mask', not both",
+                ));
+            }
+            (Some(obj), None) => Some(extract_atom_target(obj, "restraints")?),
+            (None, Some(legacy_expr)) => Some(SubsetSelection::Expr(legacy_expr)),
+            (None, None) => None,
+        };
+
         let mut config = MinimizeConfig::default();
         if let Some(v) = max_cycles {
             config.max_cycles = v;
@@ -2381,16 +2530,14 @@ impl PyMinimizeConfig {
         if let Some(v) = cutoff {
             config.cutoff = v;
         }
-        if restraint_mask.is_some() {
-            config.restraint_mask = restraint_mask;
-        }
+        config.restraints = restraints_sel;
         if let Some(v) = restraint_weight {
             config.restraint_weight = v;
         }
         if let Some(v) = initial_step_size {
             config.initial_step_size = v;
         }
-        PyMinimizeConfig { inner: config }
+        Ok(PyMinimizeConfig { inner: config })
     }
 
     #[getter]
@@ -2410,8 +2557,29 @@ impl PyMinimizeConfig {
         self.inner.cutoff
     }
     #[getter]
+    fn restraints<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.inner.restraints {
+            None => Ok(py.None().into_bound(py)),
+            Some(SubsetSelection::Expr(s)) => Ok(s.as_str().into_pyobject(py)?.into_any()),
+            Some(SubsetSelection::Atoms(v)) => Ok(PyList::new(py, v)?.into_any()),
+            Some(SubsetSelection::Residues(_)) => {
+                unreachable!("PyMinimizeConfig only constructs Expr, Atoms, or Selection")
+            }
+            Some(SubsetSelection::Selection(sel)) => Ok(Bound::new(
+                py,
+                PySelection {
+                    inner: (**sel).clone(),
+                },
+            )?
+            .into_any()),
+        }
+    }
+    #[getter]
     fn restraint_mask(&self) -> Option<String> {
-        self.inner.restraint_mask.clone()
+        match &self.inner.restraints {
+            Some(SubsetSelection::Expr(s)) => Some(s.clone()),
+            _ => None,
+        }
     }
     #[getter]
     fn restraint_weight(&self) -> f64 {
@@ -2514,6 +2682,11 @@ struct PyMinimizeResult {
 #[pymethods]
 impl PyMinimizeResult {
     #[getter]
+    fn positions<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        coords_to_array2(&self.inner.positions).to_pyarray(py)
+    }
+
+    #[getter]
     fn final_energy(&self) -> f64 {
         self.inner.final_energy
     }
@@ -2548,77 +2721,132 @@ impl PyMinimizeResult {
     }
 }
 
-/// Shared by `minimize` and `minimize_topology`: config default, error mapping.
-fn run_minimize_file(
-    topology: &Topology,
-    inpcrd_path: &str,
+fn extract_box_dimensions(obj: &Bound<'_, PyAny>) -> PyResult<[f64; 3]> {
+    if let Ok(arr) = obj.extract::<[f64; 3]>() {
+        return Ok(arr);
+    }
+    if let Ok(v) = obj.extract::<Vec<f64>>() {
+        if v.len() == 3 {
+            return Ok([v[0], v[1], v[2]]);
+        }
+        return Err(PyValueError::new_err(format!(
+            "box_dimensions must have length 3, got {}",
+            v.len()
+        )));
+    }
+    Err(PyValueError::new_err(
+        "box_dimensions must be a 3-element sequence (lx, ly, lz) in Angstroms",
+    ))
+}
+
+/// Shared translation layer for `minimize` and `minimize_topology`.
+fn run_minimize(
+    topology: &Bound<'_, PyAny>,
+    coordinates: &Bound<'_, PyAny>,
     config: Option<&PyMinimizeConfig>,
-    output: Option<&str>,
+    output: Option<&std::path::Path>,
+    box_dimensions: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyMinimizeResult> {
+    let topo_ref = topology.extract::<PyRef<PyTopology>>().ok();
+    let topo_path = if topo_ref.is_none() {
+        Some(topology.extract::<std::path::PathBuf>().map_err(|_| {
+            PyValueError::new_err("topology must be an AmberTopology object or a prmtop path")
+        })?)
+    } else {
+        None
+    };
+    let topo_input = match (&topo_ref, &topo_path) {
+        (Some(t), _) => TopologyInput::Topology(&t.inner),
+        (None, Some(p)) => TopologyInput::PrmtopPath(p.as_path()),
+        (None, None) => unreachable!(),
+    };
+
+    let coords_vec = if let Ok(arr) = coordinates.extract::<PyReadonlyArray2<f64>>() {
+        Some(try_array2_to_coords(&arr.as_array(), "coordinates")?)
+    } else {
+        None
+    };
+    let coords_path = if coords_vec.is_none() {
+        Some(coordinates.extract::<std::path::PathBuf>().map_err(|_| {
+            PyValueError::new_err(
+                "coordinates must be an (N, 3) float64 numpy array or an inpcrd path",
+            )
+        })?)
+    } else {
+        None
+    };
+    let coords_input = match (&coords_vec, &coords_path) {
+        (Some(v), _) => CoordinatesInput::Positions(v.as_slice()),
+        (None, Some(p)) => CoordinatesInput::InpcrdPath(p.as_path()),
+        (None, None) => unreachable!(),
+    };
+
+    let box_dims = box_dimensions.map(extract_box_dimensions).transpose()?;
     let cfg = config.map(|c| c.inner.clone()).unwrap_or_default();
-    minimize_file(
-        topology,
-        std::path::Path::new(inpcrd_path),
-        &cfg,
-        output.map(std::path::Path::new),
-    )
-    .map(|inner| PyMinimizeResult { inner })
-    .map_err(|e| match e {
-        MinimizeFileError::Io(m) => PyIOError::new_err(m),
-        MinimizeFileError::Minimize(m) => PyValueError::new_err(m),
-    })
+
+    minimize_with_options(topo_input, coords_input, &cfg, output, box_dims)
+        .map(|inner| PyMinimizeResult { inner })
+        .map_err(|e| match e {
+            MinimizeFileError::Io(m) => PyIOError::new_err(m),
+            MinimizeFileError::Minimize(m) => PyValueError::new_err(m),
+        })
 }
 
-/// Run energy minimization from file paths.
-///
-/// Reads the topology and coordinates, performs minimization, optionally
-/// writes the result to an output file, and returns the minimization result.
+/// Run energy minimization from an `AmberTopology` or prmtop path and either
+/// an `(N, 3)` numpy array in Å or an inpcrd path.
 ///
 /// # Arguments
-/// * `prmtop_path` - Path to an AMBER prmtop file.
-/// * `inpcrd_path` - Path to an AMBER inpcrd file.
-/// * `config` - Minimization configuration.
+/// * `topology` - An `AmberTopology` object or path to an AMBER prmtop file.
+/// * `coordinates` - An `(N, 3)` float64 numpy array in Å or path to an AMBER inpcrd/rst7 file.
+/// * `config` - Optional `MinimizeConfig`.
 /// * `output` - Optional path to write minimized coordinates (inpcrd format).
+/// * `box_dimensions` - Optional `(lx, ly, lz)` periodic box override in Å. When `None`,
+///   defaults from the inpcrd box (for file inputs) or topology box metadata (for array inputs).
 ///
 /// # Returns
-/// A `MinimizeResult` with final energy, RMS gradient, cycle count, and
-/// convergence status.
+/// A `MinimizeResult` exposing `positions` as an `(N, 3)` numpy array in Å, along with
+/// `final_energy`, `final_rms`, `cycles`, `converged`, and `energy_components`.
 #[pyfunction]
-#[pyo3(name = "minimize", signature = (prmtop_path, inpcrd_path, config=None, output=None))]
+#[pyo3(
+    name = "minimize",
+    signature = (topology, coordinates, config=None, output=None, box_dimensions=None)
+)]
 fn minimize_py(
-    prmtop_path: &str,
-    inpcrd_path: &str,
+    topology: &Bound<'_, PyAny>,
+    coordinates: &Bound<'_, PyAny>,
     config: Option<&PyMinimizeConfig>,
-    output: Option<&str>,
+    output: Option<std::path::PathBuf>,
+    box_dimensions: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyMinimizeResult> {
-    let topology = parse_prmtop(prmtop_path).map_err(PyIOError::new_err)?;
-
-    run_minimize_file(&topology, inpcrd_path, config, output)
+    run_minimize(
+        topology,
+        coordinates,
+        config,
+        output.as_deref(),
+        box_dimensions,
+    )
 }
 
-/// Run energy minimization using an existing AmberTopology object.
-///
-/// Similar to `minimize()` but accepts a pre-loaded topology instead of
-/// a file path, avoiding redundant file I/O.
-///
-/// # Arguments
-/// * `topology` - An AmberTopology object (from `read_prmtop`).
-/// * `inpcrd_path` - Path to an AMBER inpcrd file.
-/// * `config` - Minimization configuration.
-/// * `output` - Optional path to write minimized coordinates (inpcrd format).
-///
-/// # Returns
-/// A `MinimizeResult` with final energy, RMS gradient, cycle count, and
-/// convergence status.
+/// Thin alias for `minimize()`.
 #[pyfunction]
-#[pyo3(name = "minimize_topology", signature = (topology, inpcrd_path, config=None, output=None))]
+#[pyo3(
+    name = "minimize_topology",
+    signature = (topology, coordinates, config=None, output=None, box_dimensions=None)
+)]
 fn minimize_topology_py(
-    topology: &PyTopology,
-    inpcrd_path: &str,
+    topology: &Bound<'_, PyAny>,
+    coordinates: &Bound<'_, PyAny>,
     config: Option<&PyMinimizeConfig>,
-    output: Option<&str>,
+    output: Option<std::path::PathBuf>,
+    box_dimensions: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyMinimizeResult> {
-    run_minimize_file(&topology.inner, inpcrd_path, config, output)
+    run_minimize(
+        topology,
+        coordinates,
+        config,
+        output.as_deref(),
+        box_dimensions,
+    )
 }
 
 // ============================================================================

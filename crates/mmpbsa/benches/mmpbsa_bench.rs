@@ -21,9 +21,7 @@ use rst_core::topology::{
     TopologyBuilder,
 };
 use rst_mm::MmModel;
-use rst_mmpbsa::binding::{
-    BindingConfig, FrameEnergy, SolvationMethod, SubsystemEnergy, TrajectoryFormat,
-};
+use rst_mmpbsa::binding::{BindingSpec, FrameEnergy, SolvationMethod, SubsystemEnergy};
 use rst_mmpbsa::decomposition::decompose_binding_energy;
 use rst_mmpbsa::entropy::interaction_entropy;
 use rst_mmpbsa::gb_energy::{GbModel, GbParams};
@@ -414,27 +412,20 @@ fn bench_binding_single_frame(c: &mut Criterion) {
             n_ligand_res
         );
 
-        let config = BindingConfig {
-            receptor_residues: (0..n_receptor_res).collect(),
-            ligand_residues: (n_receptor_res..total_res).collect(),
-            solvation_method: SolvationMethod::GB(GbParams::default()),
-            sa_params: SaParams::default(),
-            trajectory_format: TrajectoryFormat::Mdcrd { has_box: false },
-            stride: 1,
-            start_frame: 0,
-            end_frame: usize::MAX,
-            ..BindingConfig::default()
-        };
+        let spec = BindingSpec::from_residues(
+            (0..n_receptor_res).collect::<Vec<_>>(),
+            (n_receptor_res..total_res).collect::<Vec<_>>(),
+        );
 
         group.bench_with_input(
             BenchmarkId::new("gb_pipeline", &label),
-            &(&top, &coords, &config),
-            |b, &(top, coords, config)| {
+            &(&top, &coords, &spec),
+            |b, &(top, coords, spec)| {
                 b.iter(|| {
                     rst_mmpbsa::binding::compute_binding_energy_single_frame(
                         black_box(top),
                         black_box(coords),
-                        config,
+                        spec,
                     )
                     .unwrap()
                 });
@@ -461,9 +452,7 @@ fn bench_binding_single_frame_pb(c: &mut Criterion) {
         n_ligand_res
     );
 
-    let config = BindingConfig {
-        receptor_residues: (0..n_receptor_res).collect(),
-        ligand_residues: (n_receptor_res..total_res).collect(),
+    let spec = BindingSpec {
         solvation_method: SolvationMethod::PB(PbParams {
             grid_spacing: 0.5,
             grid_buffer: 10.0,
@@ -471,23 +460,21 @@ fn bench_binding_single_frame_pb(c: &mut Criterion) {
             max_iterations: 10000,
             ..PbParams::default()
         }),
-        sa_params: SaParams::default(),
-        trajectory_format: TrajectoryFormat::Mdcrd { has_box: false },
-        stride: 1,
-        start_frame: 0,
-        end_frame: usize::MAX,
-        ..BindingConfig::default()
+        ..BindingSpec::from_residues(
+            (0..n_receptor_res).collect::<Vec<_>>(),
+            (n_receptor_res..total_res).collect::<Vec<_>>(),
+        )
     };
 
     group.bench_with_input(
         BenchmarkId::new("pb_pipeline", &label),
-        &(&top, &coords, &config),
-        |b, &(top, coords, config)| {
+        &(&top, &coords, &spec),
+        |b, &(top, coords, spec)| {
             b.iter(|| {
                 rst_mmpbsa::binding::compute_binding_energy_single_frame(
                     black_box(top),
                     black_box(coords),
-                    config,
+                    spec,
                 )
                 .unwrap()
             });

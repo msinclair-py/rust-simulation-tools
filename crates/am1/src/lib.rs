@@ -22,18 +22,18 @@
 //! let charges = compute_am1_charges(&atomic_numbers, &coords, 0).unwrap();
 //! ```
 
-pub mod charges;
-pub mod fock;
-pub mod hamiltonian;
-pub mod molecule;
-pub mod nuclear;
-pub mod overlap;
-pub mod params;
-pub mod scf;
-pub mod two_electron;
+pub(crate) mod charges;
+pub(crate) mod fock;
+pub(crate) mod hamiltonian;
+pub(crate) mod molecule;
+pub(crate) mod nuclear;
+pub(crate) mod overlap;
+pub(crate) mod params;
+pub(crate) mod scf;
+pub(crate) mod two_electron;
 
 use molecule::Am1Molecule;
-use scf::{Am1Result, ScfConfig};
+pub use scf::{Am1Result, ScfConfig};
 
 /// Compute AM1 Mulliken charges for a molecule.
 ///

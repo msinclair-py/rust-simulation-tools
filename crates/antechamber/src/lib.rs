@@ -5,16 +5,16 @@
 //! Provides a pure-Rust replacement for AmberTools antechamber.
 //! Supports GAFF2 atom typing, Gasteiger charges, and AM1-BCC charges.
 
-pub mod aromatic;
-pub mod atomtype;
-pub mod bcc;
-pub mod bondtype;
-pub mod data;
-pub mod equivalence;
-pub mod gasteiger;
-pub mod molecule;
+pub(crate) mod aromatic;
+pub(crate) mod atomtype;
+pub(crate) mod bcc;
+pub(crate) mod bondtype;
+pub(crate) mod data;
+pub(crate) mod equivalence;
+pub(crate) mod gasteiger;
+pub(crate) mod molecule;
 
-use molecule::AcMolecule;
+pub use molecule::{AcAtom, AcBond, AcMolecule, AromaticType, BondOrder};
 
 /// Charge calculation method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +160,17 @@ impl std::fmt::Display for LigandFileError {
 
 impl std::error::Error for LigandFileError {}
 
+fn parse_sdf_ligand(content: &str) -> Result<AcMolecule, LigandFileError> {
+    let mols = rst_core::sdf::parse_sdf(content).map_err(LigandFileError::Read)?;
+    let first = mols.first().ok_or(LigandFileError::Empty)?;
+    Ok(AcMolecule::from_sdf(first))
+}
+
+fn parse_mol2_ligand(content: &str) -> Result<AcMolecule, LigandFileError> {
+    let mol2 = rst_core::mol2::parse_mol2(content).map_err(LigandFileError::Read)?;
+    Ok(AcMolecule::from_mol2(&mol2))
+}
+
 /// Read the first molecule from an SDF (`.sdf`, `.mol`) or mol2 (`.mol2`) file.
 pub fn read_ligand(path: &std::path::Path) -> Result<AcMolecule, LigandFileError> {
     let ext = path
@@ -170,16 +181,35 @@ pub fn read_ligand(path: &std::path::Path) -> Result<AcMolecule, LigandFileError
 
     match ext.as_str() {
         "sdf" | "mol" => {
-            let mols = rst_core::sdf::parse_sdf_file(path).map_err(LigandFileError::Read)?;
-            let first = mols.first().ok_or(LigandFileError::Empty)?;
-            Ok(AcMolecule::from_sdf(first))
+            let content = std::fs::read_to_string(path)
+                .map_err(|e| LigandFileError::Read(format!("Failed to read SDF file: {e}")))?;
+            parse_sdf_ligand(&content)
         }
         "mol2" => {
-            let mol2 = rst_core::mol2::parse_mol2_file(path).map_err(LigandFileError::Read)?;
-            Ok(AcMolecule::from_mol2(&mol2))
+            let content = std::fs::read_to_string(path)
+                .map_err(|e| LigandFileError::Read(format!("Failed to read mol2 file: {e}")))?;
+            parse_mol2_ligand(&content)
         }
         _ => Err(LigandFileError::UnsupportedFormat(ext)),
     }
+}
+
+/// Parse an SDF string and run the full antechamber pipeline on the first molecule.
+pub fn parameterize_sdf(
+    content: &str,
+    config: &AntechamberConfig,
+) -> Result<AntechamberResult, LigandFileError> {
+    let mol = parse_sdf_ligand(content)?;
+    run_antechamber(mol, config).map_err(LigandFileError::Parameterize)
+}
+
+/// Parse a mol2 string and run the full antechamber pipeline on it.
+pub fn parameterize_mol2(
+    content: &str,
+    config: &AntechamberConfig,
+) -> Result<AntechamberResult, LigandFileError> {
+    let mol = parse_mol2_ligand(content)?;
+    run_antechamber(mol, config).map_err(LigandFileError::Parameterize)
 }
 
 /// Read a ligand file and run the full antechamber pipeline on it.

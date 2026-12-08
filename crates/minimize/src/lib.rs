@@ -9,10 +9,13 @@ pub mod config;
 pub mod force;
 pub mod io;
 pub mod minimizer;
-pub mod neighbor_list;
-pub mod nonbonded;
-pub mod pbc;
-pub mod pme;
-pub mod restraints;
+mod neighbor_list;
+mod nonbonded;
+mod pme;
+mod restraints;
 
-pub use io::{minimize_file, MinimizeFileError};
+pub use config::MinimizeConfig;
+pub use io::{
+    minimize_file, minimize_with_options, CoordinatesInput, MinimizeFileError, TopologyInput,
+};
+pub use minimizer::{minimize, MinimizeResult};

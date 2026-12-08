@@ -23,9 +23,9 @@ fn solute() -> (Topology, Vec<[f64; 3]>) {
 }
 
 fn vacuum_components(top: &Topology, coords: &[[f64; 3]]) -> EnergyComponents {
-    let mut ctx = ForceContext::new(top, coords, None, 10.0, None);
+    let mut ctx = ForceContext::new(top, coords, None, 10.0);
     let mut forces = vec![[0.0; 3]; coords.len()];
-    ctx.compute_forces(top, coords, &None, &mut forces)
+    ctx.compute_forces(top, coords, &mut forces)
 }
 
 #[test]

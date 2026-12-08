@@ -24,19 +24,23 @@
 
 use std::path::Path;
 
-use rst_core::amber::inpcrd_writer::{write_inpcrd, InpcrdData};
+use rst_core::amber::inpcrd::{write_inpcrd, Inpcrd};
 use rst_core::amber::prmtop_writer::write_prmtop;
 use rst_core::element;
-use rst_core::forcefield::atom_types::element_from_type;
-use rst_core::forcefield::loader::LoadedForceField;
-use rst_core::forcefield::residue_lib::ResidueTemplate;
+use rst_core::forcefield::atom_types::{element_from_type, element_from_type_or_name};
+use rst_core::forcefield::data;
+use rst_core::forcefield::frcmod::parse_frcmod;
+use rst_core::forcefield::parameters::ParameterSet;
+use rst_core::forcefield::parm_dat::parse_parm_dat;
+use rst_core::forcefield::residue_lib::{parse_lib, ResidueLibrary, ResidueTemplate};
 use rst_core::mmcif::{parse_mmcif_file, CifStructure};
 use rst_core::mol2::{parse_mol2_file, Mol2Molecule};
-use rst_core::pdb::{parse_pdb_file, PdbStructure};
+use rst_core::pdb::{parse_pdb_file, PdbStructure, UnitCell};
 use rst_core::pdb_writer::{write_pdb, PdbCryst1, PdbWriteAtom, PdbWriteData};
+use rst_core::residues;
 use rst_core::topology::Topology;
 
-use crate::ions::{add_ions, IonConfig, IonCount};
+use crate::ions::{add_ions, add_salt, IonConfig, IonCount};
 use crate::parameterize::{build_topology, generate_inpcrd_data};
 use crate::solvate::{solvate_box, SolvateConfig};
 use crate::system::{Atom, System};
@@ -45,21 +49,38 @@ use crate::system::{Atom, System};
 // SystemBuilder
 // ===========================================================================
 
+/// Terminal position along a polymer chain (N-terminal / 5' vs C-terminal / 3').
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalPosition {
+    Head,
+    Tail,
+}
+
+/// PDB residue name mapping for terminal residues: `(position, pdb_name, amber_name)`.
+type PdbResMap = Vec<(TerminalPosition, String, String)>;
+
 /// High-level builder for constructing molecular systems.
 ///
-/// Wraps a [`LoadedForceField`] and exposes a clean API for the full tleap
-/// workflow: load force fields, load structures, combine, solvate, add ions,
+/// Stages force-field parameters, residue templates, and terminal residue
+/// mappings directly, and exposes a clean API for the full tleap workflow:
+/// load force fields, load structures, combine, solvate, add ions,
 /// parameterize, and write output files.
 pub struct SystemBuilder {
-    /// Combined force field data (parameters + residue templates + PDB name map).
-    ff: LoadedForceField,
+    /// Merged force-field parameter set (parm.dat + frcmod overlays).
+    params: ParameterSet,
+    /// Loaded residue template library (.lib / .off files).
+    residue_lib: ResidueLibrary,
+    /// Terminal residue name mapping (0 = N-terminal, 1 = C-terminal).
+    pdb_res_map: PdbResMap,
 }
 
 impl SystemBuilder {
     /// Create a new builder with no force fields loaded.
     pub fn new() -> Self {
         Self {
-            ff: LoadedForceField::new(),
+            params: ParameterSet::new(),
+            residue_lib: ResidueLibrary::new(),
+            pdb_res_map: Vec::new(),
         }
     }
 
@@ -67,39 +88,150 @@ impl SystemBuilder {
     // Force field loading
     // -----------------------------------------------------------------------
 
-    /// Load the ff19SB protein force field.
+    /// Load the ff19SB protein force field (parm19.dat + frcmod.ff19SB + amino acid libraries).
     pub fn load_protein_ff19sb(&mut self) -> Result<&mut Self, String> {
-        self.ff.load_protein_ff19sb()?;
+        let base = parse_parm_dat(data::PARM19_DAT)?;
+        self.params.overlay(&base);
+
+        let frcmod = parse_frcmod(data::FRCMOD_FF19SB)?;
+        self.params.overlay(&frcmod);
+
+        let amino = parse_lib(data::AMINO19_LIB)?;
+        self.residue_lib.merge(&amino);
+
+        let aminoct = parse_lib(data::AMINOCT12_LIB)?;
+        self.residue_lib.merge(&aminoct);
+
+        let aminont = parse_lib(data::AMINONT12_LIB)?;
+        self.residue_lib.merge(&aminont);
+
+        self.pdb_res_map.extend([
+            (TerminalPosition::Head, "ALA".into(), "NALA".into()),
+            (TerminalPosition::Tail, "ALA".into(), "CALA".into()),
+            (TerminalPosition::Head, "ARG".into(), "NARG".into()),
+            (TerminalPosition::Tail, "ARG".into(), "CARG".into()),
+            (TerminalPosition::Head, "ASN".into(), "NASN".into()),
+            (TerminalPosition::Tail, "ASN".into(), "CASN".into()),
+            (TerminalPosition::Head, "ASP".into(), "NASP".into()),
+            (TerminalPosition::Tail, "ASP".into(), "CASP".into()),
+            (TerminalPosition::Head, "CYS".into(), "NCYS".into()),
+            (TerminalPosition::Tail, "CYS".into(), "CCYS".into()),
+            (TerminalPosition::Head, "CYX".into(), "NCYX".into()),
+            (TerminalPosition::Tail, "CYX".into(), "CCYX".into()),
+            (TerminalPosition::Head, "GLN".into(), "NGLN".into()),
+            (TerminalPosition::Tail, "GLN".into(), "CGLN".into()),
+            (TerminalPosition::Head, "GLU".into(), "NGLU".into()),
+            (TerminalPosition::Tail, "GLU".into(), "CGLU".into()),
+            (TerminalPosition::Head, "GLY".into(), "NGLY".into()),
+            (TerminalPosition::Tail, "GLY".into(), "CGLY".into()),
+            (TerminalPosition::Head, "HID".into(), "NHID".into()),
+            (TerminalPosition::Tail, "HID".into(), "CHID".into()),
+            (TerminalPosition::Head, "HIE".into(), "NHIE".into()),
+            (TerminalPosition::Tail, "HIE".into(), "CHIE".into()),
+            (TerminalPosition::Head, "HIP".into(), "NHIP".into()),
+            (TerminalPosition::Tail, "HIP".into(), "CHIP".into()),
+            (TerminalPosition::Head, "HYP".into(), "NHYP".into()),
+            (TerminalPosition::Tail, "HYP".into(), "CHYP".into()),
+            (TerminalPosition::Head, "ILE".into(), "NILE".into()),
+            (TerminalPosition::Tail, "ILE".into(), "CILE".into()),
+            (TerminalPosition::Head, "LEU".into(), "NLEU".into()),
+            (TerminalPosition::Tail, "LEU".into(), "CLEU".into()),
+            (TerminalPosition::Head, "LYS".into(), "NLYS".into()),
+            (TerminalPosition::Tail, "LYS".into(), "CLYS".into()),
+            (TerminalPosition::Head, "MET".into(), "NMET".into()),
+            (TerminalPosition::Tail, "MET".into(), "CMET".into()),
+            (TerminalPosition::Head, "PHE".into(), "NPHE".into()),
+            (TerminalPosition::Tail, "PHE".into(), "CPHE".into()),
+            (TerminalPosition::Head, "PRO".into(), "NPRO".into()),
+            (TerminalPosition::Tail, "PRO".into(), "CPRO".into()),
+            (TerminalPosition::Head, "SER".into(), "NSER".into()),
+            (TerminalPosition::Tail, "SER".into(), "CSER".into()),
+            (TerminalPosition::Head, "THR".into(), "NTHR".into()),
+            (TerminalPosition::Tail, "THR".into(), "CTHR".into()),
+            (TerminalPosition::Head, "TRP".into(), "NTRP".into()),
+            (TerminalPosition::Tail, "TRP".into(), "CTRP".into()),
+            (TerminalPosition::Head, "TYR".into(), "NTYR".into()),
+            (TerminalPosition::Tail, "TYR".into(), "CTYR".into()),
+            (TerminalPosition::Head, "VAL".into(), "NVAL".into()),
+            (TerminalPosition::Tail, "VAL".into(), "CVAL".into()),
+            (TerminalPosition::Head, "HIS".into(), "NHIE".into()),
+            (TerminalPosition::Tail, "HIS".into(), "CHIE".into()),
+        ]);
+
         Ok(self)
     }
 
-    /// Load the Lipid21 force field.
+    /// Load the Lipid21 force field (lipid21.dat + lipid21.lib).
     pub fn load_lipid21(&mut self) -> Result<&mut Self, String> {
-        self.ff.load_lipid21()?;
+        let lipid_params = parse_parm_dat(data::LIPID21_DAT)?;
+        self.params.overlay(&lipid_params);
+
+        let lipid_lib = parse_lib(data::LIPID21_LIB)?;
+        self.residue_lib.merge(&lipid_lib);
+
         Ok(self)
     }
 
-    /// Load the GAFF2 general force field.
+    /// Load the GAFF2 general force field (gaff2.dat).
     pub fn load_gaff2(&mut self) -> Result<&mut Self, String> {
-        self.ff.load_gaff2()?;
+        let gaff2 = parse_parm_dat(data::GAFF2_DAT)?;
+        self.params.overlay(&gaff2);
         Ok(self)
     }
 
     /// Load the OPC water model and associated ion parameters.
     pub fn load_water_opc(&mut self) -> Result<&mut Self, String> {
-        self.ff.load_water_opc()?;
+        let opc = parse_frcmod(data::FRCMOD_OPC)?;
+        self.params.overlay(&opc);
+
+        let ions = parse_frcmod(data::FRCMOD_IONS_OPC)?;
+        self.params.overlay(&ions);
+
+        let solvents = parse_lib(data::SOLVENTS_LIB)?;
+        self.residue_lib.merge(&solvents);
+        // As leaprc.water.opc does (`WAT = OPC`, `HOH = OPC`), so water read
+        // from a PDB gets the OPC template, including its virtual site.
+        let opc_tmpl = self
+            .residue_lib
+            .get("OPC")
+            .cloned()
+            .ok_or("solvents.lib has no OPC template")?;
+        for alias in ["WAT", "HOH"] {
+            self.residue_lib
+                .templates
+                .insert(alias.to_string(), opc_tmpl.clone());
+        }
+
+        let atomic_ions = parse_lib(data::ATOMIC_IONS_LIB)?;
+        self.residue_lib.merge(&atomic_ions);
+
         Ok(self)
     }
 
     /// Load a custom `.lib` or `.off` residue library file from disk.
     pub fn load_custom_lib(&mut self, path: &Path) -> Result<&mut Self, String> {
-        self.ff.load_custom_lib(path)?;
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        let lib = parse_lib(&content)?;
+        self.residue_lib.merge(&lib);
         Ok(self)
     }
 
     /// Load a custom `frcmod` parameter modification file from disk.
     pub fn load_custom_frcmod(&mut self, path: &Path) -> Result<&mut Self, String> {
-        self.ff.load_custom_frcmod(path)?;
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        let params = parse_frcmod(&content)?;
+        self.params.overlay(&params);
+        Ok(self)
+    }
+
+    /// Load a custom `parm.dat` parameter file from disk.
+    pub fn load_custom_parm_dat(&mut self, path: &Path) -> Result<&mut Self, String> {
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        let params = parse_parm_dat(&content)?;
+        self.params.overlay(&params);
         Ok(self)
     }
 
@@ -114,7 +246,8 @@ impl SystemBuilder {
     /// use N/C-terminal variants from the PDB residue name map.
     pub fn load_pdb(&self, path: &Path) -> Result<System, String> {
         let pdb = parse_pdb_file(path)?;
-        self.pdb_to_system(&pdb)
+        let input = input_from_pdb(&pdb);
+        self.structure_to_system(&input)
     }
 
     /// Load a mol2 file (pre-parameterized by antechamber) and convert to a [`System`].
@@ -129,19 +262,26 @@ impl SystemBuilder {
     /// Load a ligand file (SDF or mol2) and parameterize it automatically.
     ///
     /// Runs the antechamber pipeline internally to assign GAFF2 atom types
-    /// and AM1-BCC charges, then converts to a System ready for simulation.
+    /// and partial charges (`Am1Bcc` by default, or `Gasteiger`), then converts
+    /// directly to a [`System`] in memory without round-tripping through mol2.
     ///
     /// # Arguments
     /// * `path` - Path to the input file (.sdf, .mol, or .mol2).
     /// * `net_charge` - Net molecular charge.
-    pub fn load_ligand(&self, path: &Path, net_charge: i32) -> Result<System, String> {
+    /// * `charge_method` - Optional charge method (defaults to `ChargeMethod::Am1Bcc`).
+    pub fn load_ligand(
+        &self,
+        path: &Path,
+        net_charge: i32,
+        charge_method: Option<rst_antechamber::ChargeMethod>,
+    ) -> Result<System, String> {
         let config = rst_antechamber::AntechamberConfig {
             net_charge,
-            charge_method: rst_antechamber::ChargeMethod::Am1Bcc,
+            charge_method: charge_method.unwrap_or(rst_antechamber::ChargeMethod::Am1Bcc),
         };
         let result =
             rst_antechamber::parameterize_file(path, &config).map_err(|e| e.to_string())?;
-        mol2_to_system(&rst_antechamber::to_mol2(&result))
+        Ok(System::from(&result))
     }
 
     /// Load an mmCIF file and convert to a [`System`].
@@ -150,7 +290,8 @@ impl SystemBuilder {
     /// assembly is constructed automatically (symmetry operations are applied).
     pub fn load_mmcif(&self, path: &Path) -> Result<System, String> {
         let cif = parse_mmcif_file(path)?;
-        self.cif_to_system(&cif)
+        let input = input_from_cif(&cif);
+        self.structure_to_system(&input)
     }
 
     // -----------------------------------------------------------------------
@@ -206,14 +347,13 @@ impl SystemBuilder {
         closeness: f64,
     ) -> Result<(), String> {
         let water_template = self
-            .ff
             .residue_lib
             .get("OPCBOX")
-            .or_else(|| self.ff.residue_lib.get("TP4EWBOX"))
+            .or_else(|| self.residue_lib.get("TP4EWBOX"))
             .ok_or("No water box template found. Did you call load_water_opc()?")?;
 
         let config = SolvateConfig { buffer, closeness };
-        let params = &self.ff.params;
+        let params = &self.params;
         solvate_box(system, water_template, &config, &|t| {
             params.lj(t).map(|lj| lj.radius)
         })
@@ -232,7 +372,7 @@ impl SystemBuilder {
         count: IonCount,
     ) -> Result<usize, String> {
         let config = IonConfig::default();
-        add_ions(system, &self.ff.residue_lib, ion_name, count, &config, None)
+        add_ions(system, &self.residue_lib, ion_name, count, &config, None)
     }
 
     /// Add a 1:1 salt (e.g. NaCl, KCl) at a target molar concentration.
@@ -260,48 +400,15 @@ impl SystemBuilder {
         concentration: f64,
     ) -> Result<(usize, usize), String> {
         let config = IonConfig::default();
-
-        // Step 1: Neutralize.
-        let n_neutralize_cat = add_ions(
+        add_salt(
             system,
-            &self.ff.residue_lib,
+            &self.residue_lib,
             cation,
-            IonCount::Neutralize,
-            &config,
-            None,
-        )?;
-        let n_neutralize_an = add_ions(
-            system,
-            &self.ff.residue_lib,
             anion,
-            IonCount::Neutralize,
+            concentration,
             &config,
             None,
-        )?;
-
-        // Step 2: Add salt at the target concentration.
-        let conc_count = IonCount::Concentration(concentration);
-        let n_excess_cat = add_ions(
-            system,
-            &self.ff.residue_lib,
-            cation,
-            conc_count,
-            &config,
-            None,
-        )?;
-        let n_excess_an = add_ions(
-            system,
-            &self.ff.residue_lib,
-            anion,
-            conc_count,
-            &config,
-            None,
-        )?;
-
-        Ok((
-            n_neutralize_cat + n_excess_cat,
-            n_neutralize_an + n_excess_an,
-        ))
+        )
     }
 
     /// Add ions with custom configuration.
@@ -313,14 +420,7 @@ impl SystemBuilder {
         config: &IonConfig,
         rng_seed: Option<u64>,
     ) -> Result<usize, String> {
-        add_ions(
-            system,
-            &self.ff.residue_lib,
-            ion_name,
-            count,
-            config,
-            rng_seed,
-        )
+        add_ions(system, &self.residue_lib, ion_name, count, config, rng_seed)
     }
 
     // -----------------------------------------------------------------------
@@ -332,19 +432,28 @@ impl SystemBuilder {
     /// The `base_path` is used as a prefix: `base_path.prmtop` and
     /// `base_path.inpcrd` are written.
     pub fn write_amber(&self, system: &System, base_path: &Path) -> Result<(), String> {
-        let title = base_path
-            .file_name()
+        let prmtop_path = base_path.with_extension("prmtop");
+        let inpcrd_path = base_path.with_extension("inpcrd");
+        self.write_amber_files(system, &prmtop_path, &inpcrd_path)
+    }
+
+    /// Parameterize the system and write prmtop + inpcrd files to explicit paths.
+    pub fn write_amber_files(
+        &self,
+        system: &System,
+        prmtop_path: &Path,
+        inpcrd_path: &Path,
+    ) -> Result<(), String> {
+        let title = prmtop_path
+            .file_stem()
             .and_then(|n| n.to_str())
             .unwrap_or("system");
 
         let topology = self.parameterize(system, title)?;
         let inpcrd_data = generate_inpcrd_data(system, title);
 
-        let prmtop_path = base_path.with_extension("prmtop");
-        let inpcrd_path = base_path.with_extension("inpcrd");
-
-        write_prmtop(&topology, &prmtop_path)?;
-        write_inpcrd(&inpcrd_data, &inpcrd_path)?;
+        write_prmtop(&topology, prmtop_path)?;
+        write_inpcrd(&inpcrd_data, inpcrd_path)?;
 
         log::info!(
             "Wrote {} ({} atoms, {} residues)",
@@ -385,69 +494,117 @@ impl SystemBuilder {
     /// Run the parameterization pipeline and return the system's Topology,
     /// ready to minimize, analyse or write.
     pub fn parameterize(&self, system: &System, title: &str) -> Result<Topology, String> {
-        build_topology(system, &self.ff.params, title)
+        build_topology(system, &self.params, title)
     }
 
     /// Generate inpcrd data without writing to disk.
-    pub fn generate_inpcrd(&self, system: &System, title: &str) -> InpcrdData {
+    pub fn generate_inpcrd(&self, system: &System, title: &str) -> Inpcrd {
         generate_inpcrd_data(system, title)
     }
 
-    /// Get a reference to the loaded force field.
-    pub fn force_field(&self) -> &LoadedForceField {
-        &self.ff
+    /// Read-only access to the staged force-field parameter set.
+    pub fn params(&self) -> &ParameterSet {
+        &self.params
+    }
+
+    /// Read-only access to the staged residue template library.
+    pub fn residue_lib(&self) -> &ResidueLibrary {
+        &self.residue_lib
+    }
+
+    /// Map a standard PDB residue name to its default AMBER residue name.
+    fn map_residue_name<'a>(&self, pdb_name: &'a str) -> &'a str {
+        match pdb_name {
+            "HIS" => "HIE",
+            other => other,
+        }
+    }
+
+    /// Look up the AMBER residue name for a PDB residue at a terminal position.
+    fn map_terminal_residue(&self, pdb_name: &str, position: TerminalPosition) -> Option<&str> {
+        self.pdb_res_map
+            .iter()
+            .find(|(pos, name, _)| *pos == position && name == pdb_name)
+            .map(|(_, _, amber_name)| amber_name.as_str())
     }
 
     // -----------------------------------------------------------------------
-    // Internal conversion: PDB -> System
+    // Internal conversion: normalized InputStructure -> System
     // -----------------------------------------------------------------------
 
-    fn pdb_to_system(&self, pdb: &PdbStructure) -> Result<System, String> {
+    /// Resolve a single normalized residue against the staged templates and
+    /// append it to `system`, returning `(system_residue_index, template)`.
+    fn append_input_residue<'a>(
+        &'a self,
+        system: &mut System,
+        res: &InputResidue,
+        terminal_pos: Option<TerminalPosition>,
+    ) -> (usize, Option<&'a ResidueTemplate>) {
+        let amber_name = self.resolve_residue_name(&res.name, terminal_pos);
+        let template = self.residue_lib.get(&amber_name);
+        let (atoms, internal_bonds) = build_residue_atoms(&res.atoms, template, &amber_name);
+        let res_sys_idx = system.add_residue(
+            &amber_name,
+            res.chain_id,
+            res.res_seq,
+            atoms,
+            internal_bonds,
+        );
+        (res_sys_idx, template)
+    }
+
+    /// Convert a normalized PDB or mmCIF structure into a [`System`].
+    ///
+    /// Polymer chains are segmented by chain identity, explicit `TER` records,
+    /// and non-polymer boundaries (waters, ions, and templates without polymer
+    /// head/tail connectivity). Terminal variants (N-/C-terminal amino acids,
+    /// 5'/3' nucleotides) and inter-residue bonds are applied only within
+    /// contiguous polymer chains.
+    fn structure_to_system(&self, input: &InputStructure) -> Result<System, String> {
         let mut system = System::new();
+        let segments = self.segment_polymer_chains(&input.residues);
 
-        for (chain_idx, chain) in pdb.chains.iter().enumerate() {
-            let n_residues_in_chain = chain.residue_indices.len();
+        for segment in segments {
+            match segment {
+                ResidueSegment::NonPolymer(res_idx) => {
+                    self.append_input_residue(&mut system, &input.residues[res_idx], None);
+                }
+                ResidueSegment::Polymer(indices) => {
+                    let n_in_chain = indices.len();
+                    for (pos_in_chain, &res_idx) in indices.iter().enumerate() {
+                        let terminal_pos = if n_in_chain > 1 {
+                            if pos_in_chain == 0 {
+                                Some(TerminalPosition::Head)
+                            } else if pos_in_chain == n_in_chain - 1 {
+                                Some(TerminalPosition::Tail)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
 
-            for (pos_in_chain, &res_idx) in chain.residue_indices.iter().enumerate() {
-                let pdb_res = &pdb.residues[res_idx];
+                        let (res_sys_idx, template) = self.append_input_residue(
+                            &mut system,
+                            &input.residues[res_idx],
+                            terminal_pos,
+                        );
 
-                // Determine the AMBER residue name, accounting for terminal variants.
-                let amber_name = self.resolve_residue_name(
-                    &pdb_res.name,
-                    pos_in_chain,
-                    n_residues_in_chain,
-                    chain_idx,
-                );
-
-                // Look up the template.
-                let template = self.ff.residue_lib.get(&amber_name);
-
-                // Build atoms for this residue.
-                let (atoms, internal_bonds) =
-                    self.build_residue_atoms(pdb, pdb_res, template, &amber_name)?;
-
-                let res_sys_idx = system.add_residue(
-                    &amber_name,
-                    pdb_res.chain_id,
-                    pdb_res.res_seq,
-                    atoms,
-                    internal_bonds,
-                );
-
-                // Add inter-residue bond to previous residue (peptide bond N-C).
-                if pos_in_chain > 0 {
-                    self.add_inter_residue_bond(
-                        &mut system,
-                        res_sys_idx - 1,
-                        res_sys_idx,
-                        template,
-                    );
+                        if pos_in_chain > 0 {
+                            self.add_inter_residue_bond(
+                                &mut system,
+                                res_sys_idx - 1,
+                                res_sys_idx,
+                                template,
+                            );
+                        }
+                    }
                 }
             }
         }
 
-        // A CRYST1 record makes the system periodic.
-        if let Some(cell) = &pdb.unit_cell {
+        // A CRYST1 (PDB) or _cell.* (mmCIF) unit cell makes the system periodic.
+        if let Some(cell) = &input.unit_cell {
             system.box_dimensions = Some([cell.a, cell.b, cell.c]);
             system.box_angles = Some([cell.alpha, cell.beta, cell.gamma]);
         }
@@ -455,157 +612,118 @@ impl SystemBuilder {
         Ok(system)
     }
 
-    /// Determine the AMBER residue name, using terminal variants if applicable.
+    /// Whether a residue participates in polymer chains.
+    ///
+    /// Waters and ions are always non-polymer. Otherwise, if a template is
+    /// loaded for the residue (or its mapped name), polymer membership requires
+    /// head or tail connectivity (`head_atom` or `tail_atom`). When no template
+    /// is loaded, fall back to `rst_core::residues` polymer classification.
+    fn is_polymer_residue(&self, raw_name: &str) -> bool {
+        if residues::is_water_residue(raw_name) || residues::is_ion_residue(raw_name) {
+            return false;
+        }
+        let mapped = self.map_residue_name(raw_name);
+        if let Some(tmpl) = self.residue_lib.get(mapped) {
+            return tmpl.head_atom.is_some() || tmpl.tail_atom.is_some();
+        }
+        residues::is_protein_residue(mapped)
+            || residues::is_nucleic_acid_residue(mapped)
+            || residues::is_terminal_cap_residue(mapped)
+    }
+
+    /// Whether a residue's loaded template lacks a tail connection (so no
+    /// subsequent residue can bond to it, e.g. `NME`, `CALA`, `DA3`).
+    fn terminates_polymer_after(&self, raw_name: &str) -> bool {
+        let mapped = self.map_residue_name(raw_name);
+        self.residue_lib
+            .get(mapped)
+            .is_some_and(|t| t.tail_atom.is_none())
+    }
+
+    /// Whether a residue's loaded template lacks a head connection (so it must
+    /// start a new polymer chain, e.g. `ACE`, `NALA`, `DA5`).
+    fn starts_new_polymer(&self, raw_name: &str) -> bool {
+        let mapped = self.map_residue_name(raw_name);
+        self.residue_lib
+            .get(mapped)
+            .is_some_and(|t| t.head_atom.is_none())
+    }
+
+    /// Partition residues into contiguous polymer chains and standalone
+    /// non-polymer residues.
+    fn segment_polymer_chains(&self, input_residues: &[InputResidue]) -> Vec<ResidueSegment> {
+        let mut segments: Vec<ResidueSegment> = Vec::new();
+        let mut current_chain: Vec<usize> = Vec::new();
+        let mut current_key: Option<&ChainKey> = None;
+
+        for (idx, res) in input_residues.iter().enumerate() {
+            if !self.is_polymer_residue(&res.name) {
+                if !current_chain.is_empty() {
+                    segments.push(ResidueSegment::Polymer(std::mem::take(&mut current_chain)));
+                    current_key = None;
+                }
+                segments.push(ResidueSegment::NonPolymer(idx));
+                continue;
+            }
+
+            let must_break = current_key.is_some_and(|k| k != &res.chain_key)
+                || (!current_chain.is_empty() && self.starts_new_polymer(&res.name));
+
+            if must_break && !current_chain.is_empty() {
+                segments.push(ResidueSegment::Polymer(std::mem::take(&mut current_chain)));
+            }
+
+            current_chain.push(idx);
+            current_key = Some(&res.chain_key);
+
+            if res.ter_after || self.terminates_polymer_after(&res.name) {
+                segments.push(ResidueSegment::Polymer(std::mem::take(&mut current_chain)));
+                current_key = None;
+            }
+        }
+
+        if !current_chain.is_empty() {
+            segments.push(ResidueSegment::Polymer(current_chain));
+        }
+
+        segments
+    }
+
+    /// Determine the AMBER residue name, using terminal variants when
+    /// `terminal_pos` is `Some(Head)` (N-terminal / 5') or `Some(Tail)` (C-terminal / 3').
     fn resolve_residue_name(
         &self,
         pdb_name: &str,
-        pos_in_chain: usize,
-        n_residues_in_chain: usize,
-        _chain_idx: usize,
+        terminal_pos: Option<TerminalPosition>,
     ) -> String {
         // Map common PDB names first (e.g. HIS -> HIE).
-        let mapped = self.ff.map_residue_name(pdb_name);
+        let mapped = self.map_residue_name(pdb_name);
 
-        // Check if this is a terminal residue.
-        if n_residues_in_chain > 1 {
-            if pos_in_chain == 0 {
-                // N-terminal.
-                if let Some(nt_name) = self.ff.map_terminal_residue(mapped, 0) {
-                    if self.ff.residue_lib.get(nt_name).is_some() {
-                        return nt_name.to_string();
-                    }
+        if let Some(pos) = terminal_pos {
+            if let Some(term_name) = self.map_terminal_residue(mapped, pos) {
+                if self.residue_lib.get(term_name).is_some() {
+                    return term_name.to_string();
                 }
-            } else if pos_in_chain == n_residues_in_chain - 1 {
-                // C-terminal.
-                if let Some(ct_name) = self.ff.map_terminal_residue(mapped, 1) {
-                    if self.ff.residue_lib.get(ct_name).is_some() {
-                        return ct_name.to_string();
-                    }
+            }
+            if residues::is_nucleic_acid_residue(mapped) {
+                let suffix = match pos {
+                    TerminalPosition::Head => '5',
+                    TerminalPosition::Tail => '3',
+                };
+                let candidate = format!("{mapped}{suffix}");
+                if self.residue_lib.get(&candidate).is_some() {
+                    return candidate;
                 }
             }
         }
 
         // Check if the mapped name exists in the library.
-        if self.ff.residue_lib.get(mapped).is_some() {
+        if self.residue_lib.get(mapped).is_some() {
             return mapped.to_string();
         }
 
         // Fall back to the original PDB name.
         pdb_name.to_string()
-    }
-
-    /// Build atoms and internal bonds for a single residue from PDB data.
-    ///
-    /// If a template is available, atom types, charges, and masses are taken
-    /// from it. Otherwise, PDB data is used with defaults.
-    #[allow(clippy::type_complexity)]
-    fn build_residue_atoms(
-        &self,
-        pdb: &PdbStructure,
-        pdb_res: &rst_core::pdb::PdbResidue,
-        template: Option<&ResidueTemplate>,
-        amber_name: &str,
-    ) -> Result<(Vec<Atom>, Vec<(usize, usize)>), String> {
-        let mut atoms = Vec::with_capacity(pdb_res.atom_indices.len());
-        let mut internal_bonds = Vec::new();
-
-        if let Some(tmpl) = template {
-            // Map PDB atoms to template atoms by name.
-            let mut pdb_to_local: std::collections::HashMap<String, usize> =
-                std::collections::HashMap::new();
-
-            for &pdb_atom_idx in &pdb_res.atom_indices {
-                let pdb_atom = &pdb.atoms[pdb_atom_idx];
-                let atom_name = pdb_atom.name.trim();
-
-                // Find matching template atom.
-                if let Some(tmpl_atom) = tmpl.atoms.iter().find(|ta| ta.name == atom_name) {
-                    let element = element_from_type(&tmpl_atom.atom_type).unwrap_or("");
-                    let mass = element::mass(element);
-                    let atomic_number = if tmpl_atom.element_number > 0 {
-                        tmpl_atom.element_number
-                    } else {
-                        element::atomic_number(element) as i32
-                    };
-
-                    let local_idx = atoms.len();
-                    pdb_to_local.insert(atom_name.to_string(), local_idx);
-
-                    atoms.push(Atom {
-                        name: atom_name.to_string(),
-                        atom_type: tmpl_atom.atom_type.clone(),
-                        element: element.to_string(),
-                        charge: tmpl_atom.charge,
-                        mass,
-                        atomic_number,
-                        position: pdb_atom.position,
-                        residue_idx: 0,
-                        born_radius: 0.0,
-                        screen: 0.0,
-                    });
-                } else {
-                    // Atom not in template - use PDB data with defaults.
-                    let local_idx = atoms.len();
-                    pdb_to_local.insert(atom_name.to_string(), local_idx);
-
-                    atoms.push(Atom {
-                        name: atom_name.to_string(),
-                        atom_type: guess_atom_type(atom_name, &pdb_atom.element),
-                        element: pdb_atom.element.clone(),
-                        charge: 0.0,
-                        mass: element::mass(&pdb_atom.element),
-                        atomic_number: element::atomic_number(&pdb_atom.element) as i32,
-                        position: pdb_atom.position,
-                        residue_idx: 0,
-                        born_radius: 0.0,
-                        screen: 0.0,
-                    });
-
-                    log::debug!(
-                        "Atom '{}' in residue '{}' not found in template - using defaults",
-                        atom_name,
-                        amber_name,
-                    );
-                }
-            }
-
-            // Build internal bonds from template.
-            for tb in &tmpl.bonds {
-                let name1 = &tmpl.atoms[tb.atom1].name;
-                let name2 = &tmpl.atoms[tb.atom2].name;
-                if let (Some(&idx1), Some(&idx2)) =
-                    (pdb_to_local.get(name1), pdb_to_local.get(name2))
-                {
-                    internal_bonds.push((idx1, idx2));
-                }
-            }
-        } else {
-            // No template found - build atoms from PDB data only.
-            log::warn!(
-                "No template found for residue '{}' - using PDB atom data",
-                amber_name,
-            );
-
-            for &pdb_atom_idx in &pdb_res.atom_indices {
-                let pdb_atom = &pdb.atoms[pdb_atom_idx];
-                let atom_name = pdb_atom.name.trim();
-
-                atoms.push(Atom {
-                    name: atom_name.to_string(),
-                    atom_type: guess_atom_type(atom_name, &pdb_atom.element),
-                    element: pdb_atom.element.clone(),
-                    charge: 0.0,
-                    mass: element::mass(&pdb_atom.element),
-                    atomic_number: element::atomic_number(&pdb_atom.element) as i32,
-                    position: pdb_atom.position,
-                    residue_idx: 0,
-                    born_radius: 0.0,
-                    screen: 0.0,
-                });
-            }
-        }
-
-        Ok((atoms, internal_bonds))
     }
 
     /// Add a backbone bond between the tail atom of the previous residue and
@@ -621,7 +739,7 @@ impl SystemBuilder {
         let curr_res = &system.residues[curr_res_idx];
 
         // Look up templates for both residues.
-        let prev_template = self.ff.residue_lib.get(&prev_res.name);
+        let prev_template = self.residue_lib.get(&prev_res.name);
 
         // Find tail atom of previous residue.
         let tail_atom = prev_template
@@ -642,91 +760,6 @@ impl SystemBuilder {
         if let (Some(tail), Some(head)) = (tail_atom, head_atom) {
             system.add_bond(tail, head);
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // Internal conversion: CIF -> System
-    // -----------------------------------------------------------------------
-
-    fn cif_to_system(&self, cif: &CifStructure) -> Result<System, String> {
-        let mut system = System::new();
-
-        // Group CIF atoms by (chain_id, res_seq, ins_code) to form residues.
-        let mut residue_groups: Vec<ResidueGroup> = Vec::new();
-        let mut current_key: Option<(String, i32, String)> = None;
-
-        for cif_atom in &cif.atoms {
-            let key = (
-                cif_atom.auth_chain_id.clone(),
-                cif_atom.res_seq,
-                cif_atom.ins_code.clone(),
-            );
-
-            if current_key.as_ref() != Some(&key) {
-                residue_groups.push(ResidueGroup {
-                    name: cif_atom.residue_name.clone(),
-                    chain_id: cif_atom.auth_chain_id.chars().next().unwrap_or(' '),
-                    res_seq: cif_atom.res_seq,
-                    atom_indices: Vec::new(),
-                });
-                current_key = Some(key);
-            }
-
-            if let Some(group) = residue_groups.last_mut() {
-                group.atom_indices.push(cif_atom);
-            }
-        }
-
-        // Group residues by chain for terminal detection.
-        let mut chain_groups: Vec<Vec<usize>> = Vec::new();
-        let mut current_chain: Option<char> = None;
-
-        for (idx, group) in residue_groups.iter().enumerate() {
-            if current_chain != Some(group.chain_id) {
-                chain_groups.push(Vec::new());
-                current_chain = Some(group.chain_id);
-            }
-            if let Some(chain) = chain_groups.last_mut() {
-                chain.push(idx);
-            }
-        }
-
-        // Process each chain.
-        for (chain_idx, chain_res_indices) in chain_groups.iter().enumerate() {
-            let n_in_chain = chain_res_indices.len();
-
-            for (pos_in_chain, &group_idx) in chain_res_indices.iter().enumerate() {
-                let group = &residue_groups[group_idx];
-
-                let amber_name =
-                    self.resolve_residue_name(&group.name, pos_in_chain, n_in_chain, chain_idx);
-
-                let template = self.ff.residue_lib.get(&amber_name);
-
-                let (atoms, internal_bonds) =
-                    build_residue_atoms_from_cif(group, template, &amber_name, &self.ff)?;
-
-                let res_sys_idx = system.add_residue(
-                    &amber_name,
-                    group.chain_id,
-                    group.res_seq,
-                    atoms,
-                    internal_bonds,
-                );
-
-                // Inter-residue bond.
-                if pos_in_chain > 0 {
-                    self.add_inter_residue_bond(
-                        &mut system,
-                        res_sys_idx - 1,
-                        res_sys_idx,
-                        template,
-                    );
-                }
-            }
-        }
-
-        Ok(system)
     }
 }
 
@@ -809,9 +842,48 @@ fn mol2_to_system(mol2: &Mol2Molecule) -> Result<System, String> {
     Ok(system)
 }
 
+/// Convert an [`rst_antechamber::AntechamberResult`] directly into a [`System`]
+/// without round-tripping through a mol2 intermediate.
+impl From<&rst_antechamber::AntechamberResult> for System {
+    fn from(result: &rst_antechamber::AntechamberResult) -> Self {
+        let mol = &result.molecule;
+        let mut system = System::new();
+
+        let atoms: Vec<Atom> = mol
+            .atoms
+            .iter()
+            .map(|a| {
+                let elem_entry = element::from_atomic_number(a.atomic_number);
+                let symbol = elem_entry.map_or(a.element.as_str(), |e| e.symbol);
+                let mass = elem_entry.map_or_else(|| element::mass(symbol), |e| e.mass);
+                Atom {
+                    name: a.name.clone(),
+                    atom_type: a.gaff2_type.clone(),
+                    element: symbol.to_string(),
+                    charge: a.charge,
+                    mass,
+                    atomic_number: a.atomic_number as i32,
+                    position: a.position,
+                    residue_idx: 0,
+                }
+            })
+            .collect();
+
+        let bonds: Vec<(usize, usize)> = mol.bonds.iter().map(|b| (b.atom1, b.atom2)).collect();
+        let res_name = if mol.name.trim().is_empty() {
+            "UNK"
+        } else {
+            mol.name.trim()
+        };
+
+        system.add_residue(res_name, ' ', 1, atoms, bonds);
+        system
+    }
+}
+
 /// Convert a single mol2 atom to a system atom.
 fn mol2_atom_to_system_atom(ma: &rst_core::mol2::Mol2Atom) -> Atom {
-    let element = element_from_type(&ma.atom_type).unwrap_or("X");
+    let element = element_from_type_or_name(&ma.atom_type, &ma.name).unwrap_or("X");
     Atom {
         name: ma.name.clone(),
         atom_type: ma.atom_type.clone(),
@@ -821,40 +893,135 @@ fn mol2_atom_to_system_atom(ma: &rst_core::mol2::Mol2Atom) -> Atom {
         atomic_number: element::atomic_number(element) as i32,
         position: ma.position,
         residue_idx: 0,
-        born_radius: 0.0,
-        screen: 0.0,
     }
 }
 
 // ===========================================================================
-// Helpers: CIF residue building
+// Helpers: normalized PDB / mmCIF representation
 // ===========================================================================
 
-/// Temporary grouping of CIF atoms by residue.
-struct ResidueGroup<'a> {
+struct InputAtom {
     name: String,
-    chain_id: char,
-    res_seq: i32,
-    atom_indices: Vec<&'a rst_core::mmcif::CifAtom>,
+    element: String,
+    position: [f64; 3],
 }
 
-/// Build system atoms and internal bonds from a CIF residue group.
-#[allow(clippy::type_complexity)]
-fn build_residue_atoms_from_cif(
-    group: &ResidueGroup,
+#[derive(PartialEq, Eq)]
+struct ChainKey {
+    auth: String,
+    label: String,
+}
+
+struct InputResidue {
+    name: String,
+    chain_id: char,
+    chain_key: ChainKey,
+    res_seq: i32,
+    atoms: Vec<InputAtom>,
+    ter_after: bool,
+}
+
+struct InputStructure {
+    residues: Vec<InputResidue>,
+    unit_cell: Option<UnitCell>,
+}
+
+enum ResidueSegment {
+    Polymer(Vec<usize>),
+    NonPolymer(usize),
+}
+
+fn input_from_pdb(pdb: &PdbStructure) -> InputStructure {
+    let residues = pdb
+        .residues
+        .iter()
+        .map(|res| InputResidue {
+            name: res.name.clone(),
+            chain_id: res.chain_id,
+            chain_key: ChainKey {
+                auth: res.chain_id.to_string(),
+                label: String::new(),
+            },
+            res_seq: res.res_seq,
+            atoms: res
+                .atom_indices
+                .iter()
+                .map(|&idx| {
+                    let a = &pdb.atoms[idx];
+                    InputAtom {
+                        name: a.name.trim().to_string(),
+                        element: a.element.clone(),
+                        position: a.position,
+                    }
+                })
+                .collect(),
+            ter_after: res.ter_after,
+        })
+        .collect();
+
+    InputStructure {
+        residues,
+        unit_cell: pdb.unit_cell.clone(),
+    }
+}
+
+fn input_from_cif(cif: &CifStructure) -> InputStructure {
+    let mut residues: Vec<InputResidue> = Vec::new();
+    let mut current_key: Option<(String, String, i32, String)> = None;
+
+    for cif_atom in &cif.atoms {
+        let key = (
+            cif_atom.auth_chain_id.clone(),
+            cif_atom.chain_id.clone(),
+            cif_atom.res_seq,
+            cif_atom.ins_code.clone(),
+        );
+
+        if current_key.as_ref() != Some(&key) {
+            residues.push(InputResidue {
+                name: cif_atom.residue_name.clone(),
+                chain_id: cif_atom.auth_chain_id.chars().next().unwrap_or(' '),
+                chain_key: ChainKey {
+                    auth: cif_atom.auth_chain_id.clone(),
+                    label: cif_atom.chain_id.clone(),
+                },
+                res_seq: cif_atom.res_seq,
+                atoms: Vec::new(),
+                ter_after: false,
+            });
+            current_key = Some(key);
+        }
+
+        if let Some(res) = residues.last_mut() {
+            res.atoms.push(InputAtom {
+                name: cif_atom.name.trim().to_string(),
+                element: cif_atom.element.clone(),
+                position: cif_atom.position,
+            });
+        }
+    }
+
+    InputStructure {
+        residues,
+        unit_cell: cif.unit_cell.clone(),
+    }
+}
+
+/// Build system atoms and internal bonds for a single normalized residue.
+fn build_residue_atoms(
+    input_atoms: &[InputAtom],
     template: Option<&ResidueTemplate>,
     amber_name: &str,
-    ff: &LoadedForceField,
-) -> Result<(Vec<Atom>, Vec<(usize, usize)>), String> {
-    let mut atoms = Vec::with_capacity(group.atom_indices.len());
+) -> (Vec<Atom>, Vec<(usize, usize)>) {
+    let mut atoms = Vec::with_capacity(input_atoms.len());
     let mut internal_bonds = Vec::new();
 
     if let Some(tmpl) = template {
         let mut name_to_local: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
 
-        for cif_atom in &group.atom_indices {
-            let atom_name = cif_atom.name.trim();
+        for src_atom in input_atoms {
+            let atom_name = src_atom.name.as_str();
 
             if let Some(tmpl_atom) = tmpl.atoms.iter().find(|ta| ta.name == atom_name) {
                 let element = element_from_type(&tmpl_atom.atom_type).unwrap_or("");
@@ -875,10 +1042,8 @@ fn build_residue_atoms_from_cif(
                     charge: tmpl_atom.charge,
                     mass,
                     atomic_number,
-                    position: cif_atom.position,
+                    position: src_atom.position,
                     residue_idx: 0,
-                    born_radius: 0.0,
-                    screen: 0.0,
                 });
             } else {
                 let local_idx = atoms.len();
@@ -886,20 +1051,23 @@ fn build_residue_atoms_from_cif(
 
                 atoms.push(Atom {
                     name: atom_name.to_string(),
-                    atom_type: guess_atom_type(atom_name, &cif_atom.element),
-                    element: cif_atom.element.clone(),
+                    atom_type: guess_atom_type(atom_name, &src_atom.element),
+                    element: src_atom.element.clone(),
                     charge: 0.0,
-                    mass: element::mass(&cif_atom.element),
-                    atomic_number: element::atomic_number(&cif_atom.element) as i32,
-                    position: cif_atom.position,
+                    mass: element::mass(&src_atom.element),
+                    atomic_number: element::atomic_number(&src_atom.element) as i32,
+                    position: src_atom.position,
                     residue_idx: 0,
-                    born_radius: 0.0,
-                    screen: 0.0,
                 });
+
+                log::debug!(
+                    "Atom '{}' in residue '{}' not found in template - using defaults",
+                    atom_name,
+                    amber_name,
+                );
             }
         }
 
-        // Internal bonds from template.
         for tb in &tmpl.bonds {
             let name1 = &tmpl.atoms[tb.atom1].name;
             let name2 = &tmpl.atoms[tb.atom2].name;
@@ -910,31 +1078,26 @@ fn build_residue_atoms_from_cif(
         }
     } else {
         log::warn!(
-            "No template found for residue '{}' in mmCIF - using CIF atom data",
+            "No template found for residue '{}' - using structure atom data",
             amber_name,
         );
 
-        for cif_atom in &group.atom_indices {
-            let atom_name = cif_atom.name.trim();
+        for src_atom in input_atoms {
+            let atom_name = src_atom.name.as_str();
             atoms.push(Atom {
                 name: atom_name.to_string(),
-                atom_type: guess_atom_type(atom_name, &cif_atom.element),
-                element: cif_atom.element.clone(),
+                atom_type: guess_atom_type(atom_name, &src_atom.element),
+                element: src_atom.element.clone(),
                 charge: 0.0,
-                mass: element::mass(&cif_atom.element),
-                atomic_number: element::atomic_number(&cif_atom.element) as i32,
-                position: cif_atom.position,
+                mass: element::mass(&src_atom.element),
+                atomic_number: element::atomic_number(&src_atom.element) as i32,
+                position: src_atom.position,
                 residue_idx: 0,
-                born_radius: 0.0,
-                screen: 0.0,
             });
         }
     }
 
-    // Suppress unused variable warning.
-    let _ = ff;
-
-    Ok((atoms, internal_bonds))
+    (atoms, internal_bonds)
 }
 
 // ===========================================================================
@@ -996,94 +1159,12 @@ fn find_atom_by_name(system: &System, res: &crate::system::Residue, name: &str) 
         .map(|(local_idx, _)| res.atom_range.start + local_idx)
 }
 
-/// Check whether a residue name is a standard amino acid or nucleotide.
+/// Check whether a residue name is a standard amino acid, nucleotide, terminal cap, or water.
 fn is_standard_residue(name: &str) -> bool {
-    matches!(
-        name,
-        "ALA"
-            | "ARG"
-            | "ASN"
-            | "ASP"
-            | "CYS"
-            | "CYX"
-            | "GLN"
-            | "GLU"
-            | "GLY"
-            | "HID"
-            | "HIE"
-            | "HIP"
-            | "HIS"
-            | "HYP"
-            | "ILE"
-            | "LEU"
-            | "LYS"
-            | "MET"
-            | "PHE"
-            | "PRO"
-            | "SER"
-            | "THR"
-            | "TRP"
-            | "TYR"
-            | "VAL"
-            | "WAT"
-            | "HOH"
-            | "NALA"
-            | "NARG"
-            | "NASN"
-            | "NASP"
-            | "NCYS"
-            | "NCYX"
-            | "NGLN"
-            | "NGLU"
-            | "NGLY"
-            | "NHID"
-            | "NHIE"
-            | "NHIP"
-            | "NHYP"
-            | "NILE"
-            | "NLEU"
-            | "NLYS"
-            | "NMET"
-            | "NPHE"
-            | "NPRO"
-            | "NSER"
-            | "NTHR"
-            | "NTRP"
-            | "NTYR"
-            | "NVAL"
-            | "CALA"
-            | "CARG"
-            | "CASN"
-            | "CASP"
-            | "CCYS"
-            | "CCYX"
-            | "CGLN"
-            | "CGLU"
-            | "CGLY"
-            | "CHID"
-            | "CHIE"
-            | "CHIP"
-            | "CHYP"
-            | "CILE"
-            | "CLEU"
-            | "CLYS"
-            | "CMET"
-            | "CPHE"
-            | "CPRO"
-            | "CSER"
-            | "CTHR"
-            | "CTRP"
-            | "CTYR"
-            | "CVAL"
-            | "DA"
-            | "DC"
-            | "DG"
-            | "DT"
-            | "RA"
-            | "RC"
-            | "RG"
-            | "RU"
-    )
+    rst_core::residues::is_protein_residue(name)
+        || rst_core::residues::is_nucleic_acid_residue(name)
+        || rst_core::residues::is_terminal_cap_residue(name)
+        || rst_core::residues::is_water_residue(name)
 }
 
 /// Guess a basic AMBER atom type from an atom name and element.

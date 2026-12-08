@@ -34,10 +34,14 @@ pub struct UnwrappedTrajectory {
 
 /// Read `range` of a DCD file and unwrap it with [`unwrap_system`].
 ///
-/// Every selected frame must carry a unit cell.
+/// Every selected frame must carry a unit cell. Optional `fragment_indices` and/or `topology`
+/// reconstruct broken covalent Fragments in the initial frame and unwrap multi-atom Fragments
+/// coherently across frames.
 pub fn unwrap_dcd(
     path: impl AsRef<Path>,
     range: FrameRange,
+    fragment_indices: Option<&[usize]>,
+    topology: Option<&Topology>,
 ) -> Result<UnwrappedTrajectory, UnwrapDcdError> {
     let mut reader = DcdReader::open(path)
         .map_err(|e| UnwrapDcdError::Io(format!("Failed to open DCD: {}", e)))?;
@@ -61,7 +65,7 @@ pub fn unwrap_dcd(
         box_lengths.push(lengths);
     }
 
-    let positions = unwrap_system(&trajectory, &box_lengths, None, None)
+    let positions = unwrap_system(&trajectory, &box_lengths, fragment_indices, topology)
         .map_err(|e| UnwrapDcdError::Invalid(format!("Unwrapping failed: {}", e)))?;
     Ok(UnwrappedTrajectory {
         positions,

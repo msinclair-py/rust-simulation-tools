@@ -58,18 +58,6 @@ impl MolGraph {
         }
     }
 
-    /// Build from a mol2 molecule.
-    pub fn from_mol2(mol: &crate::mol2::Mol2Molecule) -> Self {
-        let bonds: Vec<(usize, usize)> = mol.bonds.iter().map(|b| (b.atom1, b.atom2)).collect();
-        Self::new(mol.atoms.len(), &bonds)
-    }
-
-    /// Build from an SDF molecule.
-    pub fn from_sdf(mol: &crate::sdf::SdfMolecule) -> Self {
-        let bonds: Vec<(usize, usize)> = mol.bonds.iter().map(|b| (b.atom1, b.atom2)).collect();
-        Self::new(mol.atoms.len(), &bonds)
-    }
-
     /// Find all relevant rings up to `max_size` atoms.
     ///
     /// Uses a BFS-based approach: for each edge not in the spanning tree,

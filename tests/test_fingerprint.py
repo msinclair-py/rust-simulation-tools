@@ -211,6 +211,82 @@ class TestComputeFingerprints:
             f"Attractive ES {es_attract[0]} should be less than repulsive {es_repel[0]}"
 
 
+class TestComputeFingerprintsValidation:
+    """Validation tests ensuring malformed inputs raise ValueError without panicking."""
+
+    @staticmethod
+    def _base():
+        positions = np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]], dtype=np.float64)
+        charges = np.array([1.0, -1.0], dtype=np.float64)
+        sigmas = np.array([3.0, 3.0], dtype=np.float64)
+        epsilons = np.array([0.25, 0.25], dtype=np.float64)
+        resmap_indices = np.array([0], dtype=np.int64)
+        resmap_offsets = np.array([0, 1], dtype=np.int64)
+        binder_indices = np.array([1], dtype=np.int64)
+        return (
+            positions,
+            charges,
+            sigmas,
+            epsilons,
+            resmap_indices,
+            resmap_offsets,
+            binder_indices,
+        )
+
+    def test_empty_and_single_element_offsets_raise_value_error(self):
+        pos, q, s, e, ridx, _, bidx = self._base()
+        with pytest.raises(ValueError, match="at least 2"):
+            compute_fingerprints(pos, q, s, e, ridx, np.array([], dtype=np.int64), bidx)
+        with pytest.raises(ValueError, match="at least 2"):
+            compute_fingerprints(pos, q, s, e, ridx, np.array([0], dtype=np.int64), bidx)
+
+    def test_non_monotonic_and_out_of_bounds_offsets_raise_value_error(self):
+        pos, q, s, e, _, _, bidx = self._base()
+        ridx = np.array([0, 0], dtype=np.int64)
+        with pytest.raises(ValueError, match="monotonically"):
+            compute_fingerprints(
+                pos, q, s, e, ridx, np.array([0, 2, 1], dtype=np.int64), bidx
+            )
+        with pytest.raises(ValueError, match="exceeds"):
+            compute_fingerprints(
+                pos, q, s, e, ridx, np.array([0, 5], dtype=np.int64), bidx
+            )
+
+    def test_negative_indices_raise_value_error(self):
+        pos, q, s, e, ridx, roff, bidx = self._base()
+        with pytest.raises(ValueError, match="non-negative"):
+            compute_fingerprints(pos, q, s, e, np.array([-1], dtype=np.int64), roff, bidx)
+        with pytest.raises(ValueError, match="non-negative"):
+            compute_fingerprints(pos, q, s, e, ridx, np.array([-1, 1], dtype=np.int64), bidx)
+        with pytest.raises(ValueError, match="non-negative"):
+            compute_fingerprints(pos, q, s, e, ridx, roff, np.array([-1], dtype=np.int64))
+
+    def test_out_of_bounds_atom_indices_raise_value_error(self):
+        pos, q, s, e, ridx, roff, bidx = self._base()
+        with pytest.raises(ValueError, match="out of bounds"):
+            compute_fingerprints(pos, q, s, e, np.array([9], dtype=np.int64), roff, bidx)
+        with pytest.raises(ValueError, match="out of bounds"):
+            compute_fingerprints(pos, q, s, e, ridx, roff, np.array([9], dtype=np.int64))
+
+    def test_parameter_length_and_shape_mismatches_raise_value_error(self):
+        pos, q, s, e, ridx, roff, bidx = self._base()
+        with pytest.raises(ValueError, match="charges"):
+            compute_fingerprints(pos, q[:1], s, e, ridx, roff, bidx)
+        with pytest.raises(ValueError, match="sigmas"):
+            compute_fingerprints(pos, q, s[:1], e, ridx, roff, bidx)
+        with pytest.raises(ValueError, match="epsilons"):
+            compute_fingerprints(pos, q, s, e[:1], ridx, roff, bidx)
+        with pytest.raises(ValueError, match="shape"):
+            compute_fingerprints(np.zeros((2, 2), dtype=np.float64), q, s, e, ridx, roff, bidx)
+
+    def test_non_contiguous_array_raises_value_error(self):
+        pos, q, s, e, ridx, roff, bidx = self._base()
+        non_contig = np.array([1.0, 0.0, -1.0, 0.0], dtype=np.float64)[::2]
+        assert not non_contig.flags["C_CONTIGUOUS"]
+        with pytest.raises(ValueError, match="contiguous"):
+            compute_fingerprints(pos, non_contig, s, e, ridx, roff, bidx)
+
+
 class TestFingerprintWithRealData:
     """Test fingerprints with real molecular data if available."""
 
