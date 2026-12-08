@@ -160,12 +160,15 @@ jobs:
         run: cargo test --workspace --exclude rst-bindings
 
   ambertools-oracle:
-    name: AmberTools oracle (sander energies)
+    name: AmberTools oracle (PR fast tier)
     runs-on: ubuntu-latest
-    # AmberTools judges our prmtop output: see docs/adr/0003.
+    timeout-minutes: 30
+    # AmberTools judges our outputs across subsystems: see docs/adr/0003 and #74.
     defaults:
       run:
         shell: bash -el {0}
+    env:
+      RST_REQUIRE_AMBERTOOLS: "1"
 
     steps:
       - uses: actions/checkout@v7
@@ -194,10 +197,29 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-oracle-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Compare our prmtops with tleap's under sander
-        env:
-          RST_REQUIRE_AMBERTOOLS: "1"
+      - name: tleap + sander + parmed topology oracle
         run: cargo test -p rst-tleap --test ambertools_oracle -- --nocapture
+
+      - name: rst-mm + rst-minimize energy, force, and minimization oracle
+        run: |
+          cargo test -p rst-mm --test mm_reference -- --nocapture
+          cargo test -p rst-minimize --test pme_reference --test sander_oracle -- --nocapture
+
+      - name: antechamber/sqm + parmchk2 ligand smoke oracle
+        run: |
+          cargo test -p rst-antechamber --test ambertools_oracle -- --nocapture
+          cargo test -p rst-tleap --test parmchk2_oracle -- --nocapture
+
+      - name: cpptraj trajectory parity oracle
+        run: cargo test -p rst-core --test cpptraj_parity -- --nocapture
+
+  ambertools-nightly:
+    name: AmberTools nightly / pre-release validation
+    needs: [configure]
+    if: needs.configure.outputs.full == 'true'
+    uses: ./.github/workflows/ambertools-nightly.yml
+    with:
+      release_tag: ${{ inputs.release_tag }}
 
   lint:
     name: Lint and format checks
@@ -303,7 +325,7 @@ jobs:
     name: Release to PyPI
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release
-    needs: [test, rust-tests, ambertools-oracle, build-wheels, build-sdist]
+    needs: [test, rust-tests, ambertools-oracle, ambertools-nightly, build-wheels, build-sdist]
     permissions:
       id-token: write
 
