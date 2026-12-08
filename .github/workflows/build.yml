@@ -176,14 +176,7 @@ jobs:
           ref: ${{ inputs.release_tag }}
 
       - name: Install AmberTools
-        uses: mamba-org/setup-micromamba@v3
-        with:
-          environment-name: ambertools
-          create-args: ambertools=26.0
-          condarc: |
-            channels:
-              - conda-forge
-          cache-environment: true
+        uses: ./.github/actions/setup-ambertools
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable

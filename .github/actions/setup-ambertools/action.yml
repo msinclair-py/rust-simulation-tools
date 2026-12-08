@@ -1,0 +1,15 @@
+name: Set up AmberTools
+description: Install pinned AmberTools from conda-forge via micromamba
+
+runs:
+  using: composite
+  steps:
+    - name: Install AmberTools
+      uses: mamba-org/setup-micromamba@v3
+      with:
+        environment-name: ambertools
+        create-args: ambertools=26.0
+        condarc: |
+          channels:
+            - conda-forge
+        cache-environment: true
