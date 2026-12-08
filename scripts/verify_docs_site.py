@@ -11,6 +11,12 @@ import re
 import subprocess
 import sys
 
+_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from bundle_rustdoc import WORKSPACE_CRATES  # noqa: E402
+
 EXPECTED_SVGS = [
     "am1bcc_parity.svg",
     "mm_forces_parity.svg",
@@ -42,19 +48,8 @@ EXCLUDED_TOP_LEVEL = [
 ]
 
 PAGES_URL = "https://msinclair-py.github.io/rust-simulation-tools/"
-RUSTDOC_URL = f"{PAGES_URL}rust/"
 
-EXPECTED_RUST_CRATES = [
-    "rst_core",
-    "rst_mm",
-    "rst_sasa",
-    "rst_am1",
-    "rst_antechamber",
-    "rst_tleap",
-    "rst_minimize",
-    "rst_mmpbsa",
-    "rst_ipsae",
-]
+EXPECTED_RUST_CRATES = [doc_dir for _, doc_dir, _, _ in WORKSPACE_CRATES]
 
 EXCLUDED_RUST_CRATES = [
     "rst_bindings",
@@ -86,6 +81,11 @@ EXPECTED_USER_GUIDES: dict[str, tuple[str, list[str]]] = {
     "ipsae": ("api/ipsae/", ["Å"]),
 }
 
+RUST_NAV_PATTERN = re.compile(
+    r'<a\s+[^>]*href="([^"]*rust/)"[^>]*>\s*(?:<[^>]+>\s*)*Rust API\s*(?:</[^>]+>\s*)*</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+
 
 def _stub_public_symbols(repo_root: pathlib.Path) -> tuple[list[str], list[str]]:
     """Return (classes, functions) declared at top level in __init__.pyi."""
@@ -102,57 +102,75 @@ def _visible_text(raw_html: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", "", raw_html))
 
 
-def verify_site(
-    repo_root: pathlib.Path,
-    site_dir: pathlib.Path,
-    *,
-    skip_rustdoc: bool = False,
-) -> list[str]:
+def _check_rust_nav_link(page_label: str, page_raw: str) -> list[str]:
+    match = RUST_NAV_PATTERN.search(page_raw)
+    if not match:
+        return [f"{page_label} page missing top-nav 'Rust API' link to /rust/"]
+    href = match.group(1)
+    if href == "/rust/":
+        return [
+            f"{page_label} page 'Rust API' link uses root-relative '/rust/' "
+            f"which breaks under GitHub Pages subpath {PAGES_URL}"
+        ]
+    return []
+
+
+def _check_home(site_dir: pathlib.Path) -> list[str]:
     errors: list[str] = []
-
-    if not site_dir.is_dir():
-        return [f"Built site directory does not exist: {site_dir}"]
-
-    # 1. Home / Getting Started page
     index_html = site_dir / "index.html"
     if not index_html.is_file():
-        errors.append(f"Missing Home page: {index_html}")
-    else:
-        index_raw = index_html.read_text(encoding="utf-8")
-        index_text = _visible_text(index_raw)
-        for needle in ["pip install", "uv pip install", "kcal/mol", "Å", "Å²"]:
-            if needle not in index_text:
-                errors.append(f"Home page missing expected content: {needle!r}")
-        if "arithmatex" not in index_raw:
-            errors.append("Home page missing arithmatex math rendering markup")
+        return [f"Missing Home page: {index_html}"]
 
-    # 2. Validation & Benchmarks page + 6 SVGs
+    index_raw = index_html.read_text(encoding="utf-8")
+    index_text = _visible_text(index_raw)
+    for needle in ["pip install", "uv pip install", "kcal/mol", "Å", "Å²"]:
+        if needle not in index_text:
+            errors.append(f"Home page missing expected content: {needle!r}")
+    if "arithmatex" not in index_raw:
+        errors.append("Home page missing arithmatex math rendering markup")
+    if "Python API Reference" not in index_text:
+        errors.append("Home page navigation missing 'Python API Reference'")
+    if "User Guides" not in index_text:
+        errors.append("Home page navigation missing 'User Guides'")
+    errors.extend(_check_rust_nav_link("Home", index_raw))
+    return errors
+
+
+def _check_validation(site_dir: pathlib.Path) -> list[str]:
+    errors: list[str] = []
     validation_html = site_dir / "validation" / "index.html"
     if not validation_html.is_file():
-        errors.append(f"Missing Validation page: {validation_html}")
-    else:
-        val_text = validation_html.read_text(encoding="utf-8")
-        for svg in EXPECTED_SVGS:
-            svg_path = site_dir / "validation" / svg
-            if not svg_path.is_file():
-                errors.append(f"Missing validation SVG in site output: {svg_path}")
-            if svg not in val_text:
-                errors.append(f"Validation HTML does not reference SVG: {svg}")
+        return [f"Missing Validation page: {validation_html}"]
 
-    # 3. Concepts / Glossary page
+    val_raw = validation_html.read_text(encoding="utf-8")
+    for svg in EXPECTED_SVGS:
+        svg_path = site_dir / "validation" / svg
+        if not svg_path.is_file():
+            errors.append(f"Missing validation SVG in site output: {svg_path}")
+        if svg not in val_raw:
+            errors.append(f"Validation HTML does not reference SVG: {svg}")
+    errors.extend(_check_rust_nav_link("Validation", val_raw))
+    return errors
+
+
+def _check_glossary(site_dir: pathlib.Path) -> list[str]:
+    errors: list[str] = []
     glossary_html = site_dir / "glossary" / "index.html"
     if not glossary_html.is_file():
-        errors.append(f"Missing Glossary page: {glossary_html}")
-    else:
-        glossary_raw = glossary_html.read_text(encoding="utf-8")
-        if "--8<--" in glossary_raw:
-            errors.append("Glossary page contains unexpanded pymdownx.snippets directive")
-        glossary_text = _visible_text(glossary_raw)
-        for term in EXPECTED_GLOSSARY_TERMS:
-            if term not in glossary_text:
-                errors.append(f"Glossary page missing canonical term: {term!r}")
+        return [f"Missing Glossary page: {glossary_html}"]
 
-    # 4. Excluded internal docs must be absent
+    glossary_raw = glossary_html.read_text(encoding="utf-8")
+    if "--8<--" in glossary_raw:
+        errors.append("Glossary page contains unexpanded pymdownx.snippets directive")
+    glossary_text = _visible_text(glossary_raw)
+    for term in EXPECTED_GLOSSARY_TERMS:
+        if term not in glossary_text:
+            errors.append(f"Glossary page missing canonical term: {term!r}")
+    return errors
+
+
+def _check_exclusions(site_dir: pathlib.Path) -> list[str]:
+    errors: list[str] = []
     for rel in EXCLUDED_TOP_LEVEL:
         forbidden = site_dir / rel
         if forbidden.exists():
@@ -161,94 +179,76 @@ def verify_site(
     ds_stores = list(site_dir.rglob(".DS_Store"))
     if ds_stores:
         errors.append(f".DS_Store files leaked into site output: {ds_stores}")
+    return errors
 
-    # 5. Repository README links to GitHub Pages URL
+
+def _check_readme(repo_root: pathlib.Path) -> list[str]:
     readme = repo_root / "README.md"
     if not readme.is_file() or PAGES_URL not in readme.read_text(encoding="utf-8"):
-        errors.append(f"README.md does not link to {PAGES_URL}")
+        return [f"README.md does not link to {PAGES_URL}"]
+    return []
 
-    # 6. Zensical top navigation links to Rust API (/rust/)
-    rust_nav_pattern = re.compile(
-        r'<a\s+[^>]*href="([^"]*rust/)"[^>]*>\s*(?:<[^>]+>\s*)*Rust API\s*(?:</[^>]+>\s*)*</a>',
-        re.IGNORECASE | re.DOTALL,
-    )
-    for page_label, page_path in [
-        ("Home", site_dir / "index.html"),
-        ("Validation", site_dir / "validation" / "index.html"),
-    ]:
-        if page_path.is_file():
-            page_raw = page_path.read_text(encoding="utf-8")
-            match = rust_nav_pattern.search(page_raw)
-            if not match:
-                errors.append(f"{page_label} page missing top-nav 'Rust API' link to /rust/")
-            else:
-                href = match.group(1)
-                if href == "/rust/":
-                    errors.append(
-                        f"{page_label} page 'Rust API' link uses root-relative '/rust/' "
-                        f"which breaks under GitHub Pages subpath {PAGES_URL}"
-                    )
 
-    # 7. Co-hosted Rustdoc under site/rust/
-    if not skip_rustdoc:
-        rust_dir = site_dir / "rust"
-        if not rust_dir.is_dir():
-            errors.append(f"Missing co-hosted Rustdoc directory: {rust_dir}")
-        else:
-            rust_index = rust_dir / "index.html"
-            if not rust_index.is_file():
-                errors.append(f"Missing Rustdoc landing page: {rust_index}")
-            else:
-                rust_index_raw = rust_index.read_text(encoding="utf-8")
-                for crate in EXPECTED_RUST_CRATES:
-                    expected_href = f"{crate}/index.html"
-                    if expected_href not in rust_index_raw:
-                        errors.append(
-                            f"Rustdoc landing page missing link to crate: {expected_href}"
-                        )
+def _check_rustdoc(site_dir: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    rust_dir = site_dir / "rust"
+    if not rust_dir.is_dir():
+        return [f"Missing co-hosted Rustdoc directory: {rust_dir}"]
 
-            for crate in EXPECTED_RUST_CRATES:
-                crate_index = rust_dir / crate / "index.html"
-                if not crate_index.is_file():
-                    errors.append(f"Missing Rustdoc crate index: {crate_index}")
+    rust_index = rust_dir / "index.html"
+    if not rust_index.is_file():
+        errors.append(f"Missing Rustdoc landing page: {rust_index}")
+    else:
+        rust_index_raw = rust_index.read_text(encoding="utf-8")
+        for crate in EXPECTED_RUST_CRATES:
+            expected_href = f"{crate}/index.html"
+            if expected_href not in rust_index_raw:
+                errors.append(f"Rustdoc landing page missing link to crate: {expected_href}")
 
-            for excluded in EXCLUDED_RUST_CRATES:
-                if (rust_dir / excluded).exists():
-                    errors.append(
-                        f"Excluded bindings crate leaked into Rustdoc output: {rust_dir / excluded}"
-                    )
+    for crate in EXPECTED_RUST_CRATES:
+        crate_index = rust_dir / crate / "index.html"
+        if not crate_index.is_file():
+            errors.append(f"Missing Rustdoc crate index: {crate_index}")
 
-            crates_js = rust_dir / "crates.js"
-            if not crates_js.is_file():
-                errors.append(f"Missing Rustdoc crate registry: {crates_js}")
-            else:
-                crates_js_text = crates_js.read_text(encoding="utf-8")
-                for crate in EXPECTED_RUST_CRATES:
-                    if f'"{crate}"' not in crates_js_text:
-                        errors.append(f"crates.js missing crate entry: {crate}")
-                for excluded in EXCLUDED_RUST_CRATES:
-                    if f'"{excluded}"' in crates_js_text:
-                        errors.append(f"crates.js contains excluded crate: {excluded}")
-
-            search_index_dir = rust_dir / "search.index"
-            has_search_index_dir = search_index_dir.is_dir() and any(
-                search_index_dir.glob("*.js")
+    for excluded in EXCLUDED_RUST_CRATES:
+        if (rust_dir / excluded).exists():
+            errors.append(
+                f"Excluded bindings crate leaked into Rustdoc output: {rust_dir / excluded}"
             )
-            has_search_index_js = any(rust_dir.glob("search-index*.js"))
-            if not (has_search_index_dir or has_search_index_js):
-                errors.append(
-                    f"Missing Rustdoc client-side search index in {rust_dir} "
-                    "(expected search.index/*.js or search-index*.js)"
-                )
 
-            static_files = rust_dir / "static.files"
-            if not (static_files.is_dir() and any(static_files.glob("search*.js"))):
-                errors.append(f"Missing Rustdoc search script in {static_files}")
+    crates_js = rust_dir / "crates.js"
+    if not crates_js.is_file():
+        errors.append(f"Missing Rustdoc crate registry: {crates_js}")
+    else:
+        crates_js_text = crates_js.read_text(encoding="utf-8")
+        for crate in EXPECTED_RUST_CRATES:
+            if f'"{crate}"' not in crates_js_text:
+                errors.append(f"crates.js missing crate entry: {crate}")
+        for excluded in EXCLUDED_RUST_CRATES:
+            if f'"{excluded}"' in crates_js_text:
+                errors.append(f"crates.js contains excluded crate: {excluded}")
 
-            if (rust_dir / ".lock").exists():
-                errors.append(f"Cargo doc .lock file leaked into site output: {rust_dir / '.lock'}")
+    search_index_dir = rust_dir / "search.index"
+    has_search_index_dir = search_index_dir.is_dir() and any(search_index_dir.glob("*.js"))
+    has_search_index_js = any(rust_dir.glob("search-index*.js"))
+    if not (has_search_index_dir or has_search_index_js):
+        errors.append(
+            f"Missing Rustdoc client-side search index in {rust_dir} "
+            "(expected search.index/*.js or search-index*.js)"
+        )
 
-    # 8. Domain-grouped Python API Reference under site/api/
+    static_files = rust_dir / "static.files"
+    if not (static_files.is_dir() and any(static_files.glob("search*.js"))):
+        errors.append(f"Missing Rustdoc search script in {static_files}")
+
+    if (rust_dir / ".lock").exists():
+        errors.append(f"Cargo doc .lock file leaked into site output: {rust_dir / '.lock'}")
+
+    return errors
+
+
+def _check_python_api(repo_root: pathlib.Path, site_dir: pathlib.Path) -> list[str]:
+    errors: list[str] = []
     api_dir = site_dir / "api"
     api_index = api_dir / "index.html"
     if not api_index.is_file():
@@ -291,14 +291,11 @@ def verify_site(
         dup_desc = ", ".join(f"{sym} ({'/'.join(pages)})" for sym, pages in duplicate_symbols.items())
         errors.append(f"Python API Reference has duplicate symbol(s) across pages: {dup_desc}")
 
-    if index_html.is_file():
-        index_text = _visible_text(index_html.read_text(encoding="utf-8"))
-        if "Python API Reference" not in index_text:
-            errors.append("Home page navigation missing 'Python API Reference'")
-        if "User Guides" not in index_text:
-            errors.append("Home page navigation missing 'User Guides'")
+    return errors
 
-    # 9. User Guides under site/guides/
+
+def _check_user_guides(site_dir: pathlib.Path) -> list[str]:
+    errors: list[str] = []
     guides_dir = site_dir / "guides"
     for slug, (api_href, unit_needles) in EXPECTED_USER_GUIDES.items():
         guide_path = guides_dir / slug / "index.html"
@@ -317,7 +314,28 @@ def verify_site(
                 errors.append(
                     f"User Guide '{slug}' missing expected AMBER unit convention: {needle!r}"
                 )
+    return errors
 
+
+def verify_site(
+    repo_root: pathlib.Path,
+    site_dir: pathlib.Path,
+    *,
+    skip_rustdoc: bool = False,
+) -> list[str]:
+    if not site_dir.is_dir():
+        return [f"Built site directory does not exist: {site_dir}"]
+
+    errors: list[str] = []
+    errors.extend(_check_home(site_dir))
+    errors.extend(_check_validation(site_dir))
+    errors.extend(_check_glossary(site_dir))
+    errors.extend(_check_exclusions(site_dir))
+    errors.extend(_check_readme(repo_root))
+    if not skip_rustdoc:
+        errors.extend(_check_rustdoc(site_dir))
+    errors.extend(_check_python_api(repo_root, site_dir))
+    errors.extend(_check_user_guides(site_dir))
     return errors
 
 

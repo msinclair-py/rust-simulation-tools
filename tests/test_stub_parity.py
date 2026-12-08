@@ -140,8 +140,30 @@ def test_class_member_parity() -> None:
     assert not phantom_by_class, f"Stale/phantom class members in __init__.pyi: {phantom_by_class}"
 
 
+def _stub_class_ann_assign_docstrings(cls_node: ast.ClassDef) -> dict[str, str | None]:
+    """Map each public ``AnnAssign`` class member name to its following attribute docstring."""
+    result: dict[str, str | None] = {}
+    body = cls_node.body
+    for idx, node in enumerate(body):
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            name = node.target.id
+            if name.startswith("_"):
+                continue
+            doc: str | None = None
+            if idx + 1 < len(body):
+                next_node = body[idx + 1]
+                if (
+                    isinstance(next_node, ast.Expr)
+                    and isinstance(next_node.value, ast.Constant)
+                    and isinstance(next_node.value.value, str)
+                ):
+                    doc = next_node.value.value
+            result[name] = doc
+    return result
+
+
 def test_every_public_symbol_has_docstring() -> None:
-    """Every public class, method, property, and function in __init__.pyi must have a docstring."""
+    """Every public class, method, property, attribute, and function in __init__.pyi must have a docstring."""
     tree = _parse_stub()
     stub_classes, stub_functions = _stub_top_level_symbols(tree)
 
@@ -158,6 +180,9 @@ def test_every_public_symbol_has_docstring() -> None:
         for member_name, defs in sorted(members.items()):
             if not any((ast.get_docstring(fn) or "").strip() for fn in defs):
                 missing_docs.append(f"{cls_name}.{member_name}")
+        for attr_name, doc in sorted(_stub_class_ann_assign_docstrings(cls_node).items()):
+            if not (doc or "").strip():
+                missing_docs.append(f"{cls_name}.{attr_name}")
 
     if missing_docs:
         pytest.fail("Missing docstrings in __init__.pyi:\n  - " + "\n  - ".join(missing_docs))

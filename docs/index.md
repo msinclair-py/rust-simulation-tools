@@ -75,7 +75,7 @@ result = minimize(
     config=MinimizeConfig(
         max_cycles=5000,
         sd_cycles=100,
-        restraint_mask="backbone",
+        restraints="backbone",
         restraint_weight=10.0,  # kcal/(mol·Å²)
     ),
     output="minimized.inpcrd",
@@ -104,6 +104,14 @@ print(f"Pocket atoms: {pocket.n_atoms} | Ligand SASA in complex: {sasa['total']:
 
 ## Where to Go Next
 
+- **User Guides** — End-to-end workflows with runnable examples:
+  [System Building & Parameterization](guides/system-building.md),
+  [Ligand Parameterization](guides/ligand-parameterization.md),
+  [Minimization & Molecular Mechanics](guides/minimization.md),
+  [Trajectory Analysis & Wrapping](guides/trajectories.md),
+  [Selections, SASA & Interaction Fingerprints](guides/selections-sasa-fingerprints.md),
+  [MM-PBSA/GBSA & Entropy](guides/mmpbsa.md), and
+  [ipSAE Interface Scoring](guides/ipsae.md).
 - **[Python API Reference](api/index.md)** — Domain-grouped reference for all 24 classes and 31 functions with NumPy array shapes, types, and unit conventions.
 - **[Validation & Benchmarks](validation/README.md)** — Differential parity against AmberTools 26.0 (`tleap`, `antechamber`, `sqm`, `sander`, `MMPBSA.py`, `cpptraj`) and kernel/pipeline benchmarks.
 - **[Concepts & Glossary](glossary.md)** — Canonical domain terminology (`Topology`, `Prmtop`, `Inpcrd`, `Parameter set`, `Frcmod`, `CMAP`, `Fragment`, `Subset selection`).

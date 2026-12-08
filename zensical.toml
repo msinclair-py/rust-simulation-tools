@@ -39,7 +39,7 @@ nav = [
         { "ipSAE" = "api/ipsae.md" },
     ] },
     { "Concepts & Glossary" = "glossary.md" },
-    { "Rust API" = "https://msinclair-py.github.io/rust-simulation-tools/rust/" },
+    { "Rust API" = "rust/" },
 ]
 
 extra_javascript = [

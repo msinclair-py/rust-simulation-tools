@@ -1280,7 +1280,9 @@ class FingerprintMode:
     """
 
     Target: ClassVar[FingerprintMode]
+    """Accumulate per-residue interaction energies onto target residues."""
     Binder: ClassVar[FingerprintMode]
+    """Accumulate per-residue interaction energies onto binder residues."""
 
     def __eq__(self, other: object) -> bool: ...
     def __ne__(self, other: object) -> bool: ...
@@ -1668,8 +1670,11 @@ class GbModel:
     """
 
     Hct: ClassVar[GbModel]
+    """Hawkins–Cramer–Truhlar Generalized Born model (AMBER ``igb=1``)."""
     ObcI: ClassVar[GbModel]
+    """Onufriev–Bashford–Case I Generalized Born model (AMBER ``igb=2``)."""
     ObcII: ClassVar[GbModel]
+    """Onufriev–Bashford–Case II Generalized Born model (AMBER ``igb=5``)."""
 
     def __eq__(self, other: object) -> bool: ...
     def __ne__(self, other: object) -> bool: ...
