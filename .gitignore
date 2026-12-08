@@ -12,3 +12,7 @@ mmpbsa_test/
 __pycache__/
 python/rust_simulation_tools/*.so
 python/rust_simulation_tools/*.pyd
+
+# Documentation build artifacts
+site/
+.cache/
