@@ -207,7 +207,7 @@ pub fn write_prmtop_string(top: &Topology) -> Result<String, String> {
     }
 
     write_flag_format(&mut out, "RADIUS_SET", "(1a80)");
-    let _ = writeln!(out, "{:<80}", "modified Bondi radii (mbondi3)");
+    let _ = writeln!(out, "{:<80}", "modified Bondi radii (mbondi)");
     write_float_section(&mut out, "RADII", top.radii());
     write_float_section(&mut out, "SCREEN", top.screen());
     write_integer_section(&mut out, "IPOL", &[0]);

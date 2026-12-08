@@ -703,10 +703,7 @@ fn build_lj_table(
 // Step 9: Born radii and screening parameters
 // ===========================================================================
 
-/// Assign Born radii and screening parameters using mbondi3 radii.
-///
-/// The mbondi3 set is the default for AMBER simulations with the OPC water model
-/// and the GBNeck2 generalized Born model.
+/// Assign Born radii and screening parameters using tleap's default `mbondi` set.
 fn assign_born_params(system: &System, adj: &[Vec<usize>]) -> (Vec<f64>, Vec<f64>) {
     let n_atoms = system.n_atoms();
     let mut radii = Vec::with_capacity(n_atoms);
@@ -722,13 +719,12 @@ fn assign_born_params(system: &System, adj: &[Vec<usize>]) -> (Vec<f64>, Vec<f64
     (radii, screen)
 }
 
-/// Assign a single Born radius using the mbondi3 scheme.
+/// Assign a single Born radius using AMBER tleap's default `mbondi` scheme.
 ///
-/// Most elements get a fixed radius. Hydrogen radii depend on what they are
-/// bonded to:
-/// - H bonded to N: 0.80 Angstroms
-/// - H bonded to O: 1.00 Angstroms
-/// - All other H: 1.20 Angstroms
+/// Hydrogen radii depend on the bonded partner element:
+/// - H bonded to C or N: 1.30 Å
+/// - H bonded to O or S: 0.80 Å
+/// - All other H: 1.20 Å
 fn assign_born_radius(
     element: &str,
     _atom_name: &str,
@@ -738,12 +734,11 @@ fn assign_born_radius(
 ) -> f64 {
     match element {
         "H" => {
-            // Check what element this hydrogen is bonded to.
             for &neighbor in &adj[atom_idx] {
                 let neighbor_element = system.atoms[neighbor].element.as_str();
                 match neighbor_element {
-                    "N" => return 0.80,
-                    "O" => return 1.00,
+                    "C" | "N" => return 1.30,
+                    "O" | "S" => return 0.80,
                     _ => {}
                 }
             }
@@ -752,23 +747,26 @@ fn assign_born_radius(
         "C" => 1.70,
         "N" => 1.55,
         "O" => 1.50,
-        "S" => 1.80,
+        "F" => 1.50,
+        "Si" => 2.10,
         "P" => 1.85,
-        "F" => 1.47,
-        "Cl" => 1.77,
+        "S" => 1.80,
+        "Cl" => 1.70,
         "Br" => 1.85,
         "I" => 1.98,
         _ => 1.50,
     }
 }
 
-/// Assign a Generalized Born screening parameter for a given element.
+/// Assign a Generalized Born screening parameter for a given element (AMBER `unitio.c`).
 fn assign_screen(element: &str) -> f64 {
     match element {
-        "C" => 0.72,
         "H" => 0.85,
+        "C" => 0.72,
         "N" => 0.79,
         "O" => 0.85,
+        "F" => 0.88,
+        "P" => 0.86,
         "S" => 0.96,
         _ => 0.80,
     }
@@ -805,12 +803,15 @@ fn build_box_info(system: &System) -> Option<BoxInfo> {
     })
 }
 
-/// Find the 1-based index of the last non-solvent, non-ion residue.
+/// Find the 1-based index of the last non-water (solute) residue.
+///
+/// Matches AMBER tleap's `SOLVENT_POINTERS`: ions placed before water are
+/// counted as solute, and only water residues are counted as solvent.
 fn find_last_solute_residue(system: &System) -> usize {
     let mut last_solute: usize = 0; // default: no solute residues
 
     for (idx, res) in system.residues.iter().enumerate() {
-        if !is_solvent_or_ion(res) {
+        if !res.is_water() {
             last_solute = idx + 1; // 1-based
         }
     }
@@ -823,14 +824,13 @@ fn find_last_solute_residue(system: &System) -> usize {
     }
 }
 
-/// Find the 1-based index of the first solvent molecule.
+/// Find the 1-based index of the first solvent (water) molecule.
 fn find_first_solvent_molecule(system: &System, molecules: &[crate::system::Molecule]) -> usize {
-    // Build a set of residue indices that belong to solvent.
     let solvent_residues: HashSet<usize> = system
         .residues
         .iter()
         .enumerate()
-        .filter(|(_, r)| is_solvent_or_ion(r))
+        .filter(|(_, r)| r.is_water())
         .map(|(idx, _)| idx)
         .collect();
 
@@ -850,11 +850,6 @@ fn find_first_solvent_molecule(system: &System, molecules: &[crate::system::Mole
     }
 
     molecules.len() + 1
-}
-
-/// Check whether a residue name corresponds to solvent or an ion.
-fn is_solvent_or_ion(res: &crate::system::Residue) -> bool {
-    res.is_water() || rst_core::residues::is_ion_residue(&res.name)
 }
 
 // ===========================================================================
@@ -1155,5 +1150,80 @@ cA  1.9080  0.1094
             .find(|p| (p.i, p.j) == (1, 4))
             .expect("1-4 pair (1, 4)");
         assert_eq!((pair_14.scee, pair_14.scnb), (1.2, 2.0));
+    }
+
+    #[test]
+    fn born_radii_and_screen_match_tleap_mbondi_defaults() {
+        let mut sys = System::new();
+        // C-HC, N-HN, O-HO, S-HS, P, F, Cl, Na+
+        sys.add_residue(
+            "TST",
+            'A',
+            1,
+            vec![
+                make_atom("C1", "CT", "C"),
+                make_atom("HC", "HC", "H"),
+                make_atom("N1", "N", "N"),
+                make_atom("HN", "H", "H"),
+                make_atom("O1", "OH", "O"),
+                make_atom("HO", "HO", "H"),
+                make_atom("S1", "SH", "S"),
+                make_atom("HS", "HS", "H"),
+                make_atom("P1", "P", "P"),
+                make_atom("F1", "F", "F"),
+                make_atom("CL", "Cl-", "Cl"),
+                make_atom("NA", "Na+", "Na"),
+            ],
+            vec![(0, 1), (2, 3), (4, 5), (6, 7)],
+        );
+        let adj = build_adjacency_list(sys.n_atoms(), &sys.bonds);
+        let (radii, screen) = assign_born_params(&sys, &adj);
+
+        assert_eq!(radii[1], 1.30, "H bonded to C");
+        assert_eq!(radii[3], 1.30, "H bonded to N");
+        assert_eq!(radii[5], 0.80, "H bonded to O");
+        assert_eq!(radii[7], 0.80, "H bonded to S");
+        assert_eq!(radii[8], 1.85, "P");
+        assert_eq!(radii[9], 1.50, "F");
+        assert_eq!(radii[10], 1.70, "Cl");
+        assert_eq!(radii[11], 1.50, "Na+");
+
+        assert_eq!(screen[8], 0.86, "P screen");
+        assert_eq!(screen[9], 0.88, "F screen");
+    }
+
+    #[test]
+    fn solvent_pointers_treat_ions_as_solute_like_tleap() {
+        let mut sys = System::new();
+        sys.box_dimensions = Some([20.0, 20.0, 20.0]);
+        // Residue 1: solute peptide (2 atoms)
+        sys.add_residue(
+            "ALA",
+            'A',
+            1,
+            vec![make_atom("N", "N", "N"), make_atom("CA", "CX", "C")],
+            vec![(0, 1)],
+        );
+        // Residue 2: Na+ ion (1 atom)
+        sys.add_residue("Na+", ' ', 2, vec![make_atom("Na+", "Na+", "Na")], vec![]);
+        // Residue 3: Cl- ion (1 atom)
+        sys.add_residue("Cl-", ' ', 3, vec![make_atom("Cl-", "Cl-", "Cl")], vec![]);
+        // Residue 4: WAT (3 atoms)
+        sys.add_residue(
+            "WAT",
+            'W',
+            4,
+            vec![
+                make_atom("O", "OW", "O"),
+                make_atom("H1", "HW", "H"),
+                make_atom("H2", "HW", "H"),
+            ],
+            vec![(0, 1), (0, 2)],
+        );
+
+        let box_info = build_box_info(&sys).expect("box info");
+        assert_eq!(box_info.last_solute_residue, 3);
+        assert_eq!(box_info.atoms_per_molecule, vec![2, 1, 1, 3]);
+        assert_eq!(box_info.first_solvent_molecule, 4);
     }
 }
