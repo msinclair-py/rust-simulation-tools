@@ -10,6 +10,7 @@
 //! `VDWAALS` and PME `EEL` are validated in `rst-minimize`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use rst_core::amber::prmtop::parse_prmtop;
@@ -121,6 +122,43 @@ fn check_term(mismatches: &mut Vec<String>, fixture: &str, term: &str, got: f64,
     }
 }
 
+struct EnergyRecord {
+    fixture: String,
+    n_atoms: usize,
+    terms: Vec<(&'static str, f64, f64)>,
+}
+
+fn export_mm_energies_json(filename: &str, periodic: bool, records: &[EnergyRecord]) {
+    let Some(dir) = std::env::var_os("RST_VALIDATION_OUT") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create RST_VALIDATION_OUT directory");
+
+    let mut out = format!("{{\n  \"periodic\": {periodic},\n  \"fixtures\": [\n");
+    for (i, rec) in records.iter().enumerate() {
+        if i > 0 {
+            out.push_str(",\n");
+        }
+        let _ = writeln!(out, "    {{");
+        let _ = writeln!(out, "      \"name\": {:?},", rec.fixture);
+        let _ = writeln!(out, "      \"n_atoms\": {},", rec.n_atoms);
+        out.push_str("      \"terms\": [\n");
+        for (j, &(term, rst, sander)) in rec.terms.iter().enumerate() {
+            if j > 0 {
+                out.push_str(",\n");
+            }
+            let _ = write!(
+                out,
+                "        {{\"term\": {term:?}, \"rst\": {rst}, \"sander\": {sander}}}"
+            );
+        }
+        out.push_str("\n      ]\n    }");
+    }
+    out.push_str("\n  ]\n}\n");
+    std::fs::write(dir.join(filename), out).expect("write mm energies validation JSON");
+}
+
 #[test]
 fn vacuum_fixtures_match_sander_on_every_mm_term() {
     let fixtures: Vec<Fixture> = all_fixtures().into_iter().filter(|f| !f.periodic).collect();
@@ -131,6 +169,7 @@ fn vacuum_fixtures_match_sander_on_every_mm_term() {
     );
 
     let mut mismatches = Vec::new();
+    let mut records = Vec::with_capacity(fixtures.len());
     for f in &fixtures {
         let model = MmModel::new(&f.topology);
         let e = model.energy(&f.topology, &f.coords);
@@ -149,16 +188,25 @@ fn vacuum_fixtures_match_sander_on_every_mm_term() {
             ("1-4 VDW", e.vdw_14),
             ("1-4 EEL", e.elec_14),
         ];
+        let mut terms = Vec::with_capacity(8);
         for (term, got) in checks {
             let want = *f
                 .energies
                 .get(term)
                 .unwrap_or_else(|| panic!("{}: missing {term} in reference.energies", f.name));
             check_term(&mut mismatches, &f.name, term, got, want);
+            terms.push((term, got, want));
         }
         let want_cmap = f.energies.get("CMAP").copied().unwrap_or(0.0);
         check_term(&mut mismatches, &f.name, "CMAP", e.cmap, want_cmap);
+        terms.push(("CMAP", e.cmap, want_cmap));
+        records.push(EnergyRecord {
+            fixture: f.name.clone(),
+            n_atoms: f.topology.n_atoms(),
+            terms,
+        });
     }
+    export_mm_energies_json("mm_energies_vacuum.json", false, &records);
     assert!(
         mismatches.is_empty(),
         "vacuum MM mismatches:\n{}",
@@ -222,6 +270,7 @@ fn periodic_fixtures_match_sander_on_bonded_and_14_terms() {
     );
 
     let mut mismatches = Vec::new();
+    let mut records = Vec::with_capacity(fixtures.len());
     for f in &fixtures {
         let box_dims = f
             .box_dims
@@ -239,16 +288,25 @@ fn periodic_fixtures_match_sander_on_bonded_and_14_terms() {
             ("1-4 VDW", vdw_14),
             ("1-4 EEL", elec_14),
         ];
+        let mut terms = Vec::with_capacity(6);
         for (term, got) in checks {
             let want = *f
                 .energies
                 .get(term)
                 .unwrap_or_else(|| panic!("{}: missing {term} in reference.energies", f.name));
             check_term(&mut mismatches, &f.name, term, got, want);
+            terms.push((term, got, want));
         }
         let want_cmap = f.energies.get("CMAP").copied().unwrap_or(0.0);
         check_term(&mut mismatches, &f.name, "CMAP", bonded.cmap, want_cmap);
+        terms.push(("CMAP", bonded.cmap, want_cmap));
+        records.push(EnergyRecord {
+            fixture: f.name.clone(),
+            n_atoms: f.topology.n_atoms(),
+            terms,
+        });
     }
+    export_mm_energies_json("mm_energies_periodic.json", true, &records);
     assert!(
         mismatches.is_empty(),
         "periodic bonded/1-4 MM mismatches:\n{}",

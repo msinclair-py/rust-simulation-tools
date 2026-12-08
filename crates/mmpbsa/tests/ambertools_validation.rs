@@ -49,6 +49,7 @@
 //!      overlap so systematic per-residue offsets do not distort hotspot ranking.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -341,6 +342,26 @@ fn run_mmpbsa(
     (results, decomp)
 }
 
+fn write_validation_json(filename: &str, json: &str) {
+    let Some(dir) = std::env::var_os("RST_VALIDATION_OUT") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create RST_VALIDATION_OUT directory");
+    std::fs::write(dir.join(filename), json).expect("write mmpbsa validation JSON");
+}
+
+fn write_json_f64_array(out: &mut String, vals: &[f64]) {
+    out.push('[');
+    for (i, &v) in vals.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{v}");
+    }
+    out.push(']');
+}
+
 #[test]
 fn effective_born_radii_audit_against_sander() {
     let Some(sander) = find_amber_tool("sander") else {
@@ -353,6 +374,9 @@ fn effective_born_radii_audit_against_sander() {
 
     let top = parse_prmtop(&prmtop_path).unwrap();
     let crd = parse_inpcrd(&inpcrd_path).unwrap();
+
+    let export_enabled = std::env::var_os("RST_VALIDATION_OUT").is_some();
+    let mut born_json_cases: Vec<String> = Vec::new();
 
     for (igb, model) in [(2, GbModel::ObcI), (5, GbModel::ObcII)] {
         for saltcon in [0.0, 0.15] {
@@ -434,6 +458,24 @@ fn effective_born_radii_audit_against_sander() {
 
             let _ = std::fs::remove_dir_all(&dir);
 
+            if export_enabled && saltcon == 0.0 {
+                let mut entry = String::new();
+                let _ = writeln!(entry, "    {{");
+                let _ = writeln!(entry, "      \"igb\": {igb},");
+                let _ = writeln!(entry, "      \"salt\": {saltcon},");
+                let _ = writeln!(entry, "      \"n_atoms\": {},", rust_radii.len());
+                let _ = writeln!(entry, "      \"rmsd\": {rmsd},");
+                let _ = writeln!(entry, "      \"max_abs_err\": {max_abs_diff},");
+                let _ = writeln!(entry, "      \"egb_rust\": {},", rust_gb.total);
+                let _ = writeln!(entry, "      \"egb_sander\": {sander_egb},");
+                entry.push_str("      \"rst\": ");
+                write_json_f64_array(&mut entry, &rust_radii);
+                entry.push_str(",\n      \"sander\": ");
+                write_json_f64_array(&mut entry, &sander_radii);
+                entry.push_str("\n    }");
+                born_json_cases.push(entry);
+            }
+
             assert!(
                 max_abs_diff < 1e-3,
                 "igb={igb}, saltcon={saltcon}: Born radii max|dR|={max_abs_diff:.6} A >= 1e-3 A"
@@ -446,6 +488,14 @@ fn effective_born_radii_audit_against_sander() {
             );
         }
     }
+
+    if export_enabled {
+        let json = format!(
+            "{{\n  \"cases\": [\n{}\n  ]\n}}\n",
+            born_json_cases.join(",\n")
+        );
+        write_validation_json("mmpbsa_born_radii.json", &json);
+    }
 }
 
 #[test]
@@ -453,6 +503,9 @@ fn multi_complex_mmgbsa_validation_against_mmpbsa_py() {
     let Some(mmpbsa_py) = find_amber_tool("MMPBSA.py") else {
         return;
     };
+
+    let export_enabled = std::env::var_os("RST_VALIDATION_OUT").is_some();
+    let mut gb_json_cases: Vec<String> = Vec::new();
 
     for fix in COMPLEXES {
         let fdir = complexes_dir().join(fix.name);
@@ -553,6 +606,34 @@ fn multi_complex_mmgbsa_validation_against_mmpbsa_py() {
                     (1.0..=2.5).contains(&sa_ratio),
                     "{tag}: unexpected Shrake-Rupley/LCPO ESURF ratio {sa_ratio:.3}"
                 );
+                if export_enabled {
+                    let mut entry = String::new();
+                    let _ = writeln!(entry, "    {{");
+                    let _ = writeln!(entry, "      \"complex\": {:?},", fix.name);
+                    let _ = writeln!(entry, "      \"igb\": {igb},");
+                    let _ = writeln!(entry, "      \"salt\": {saltcon},");
+                    let _ = writeln!(
+                        entry,
+                        "      \"rust\": {{\"com_egb\": {}, \"rec_egb\": {}, \"lig_egb\": {}, \"delta_gb\": {}, \"delta_mm\": {}}},",
+                        frame.complex.polar,
+                        frame.receptor.polar,
+                        frame.ligand.polar,
+                        frame.delta_polar,
+                        frame.delta_mm,
+                    );
+                    let _ = writeln!(
+                        entry,
+                        "      \"amber\": {{\"com_egb\": {}, \"rec_egb\": {}, \"lig_egb\": {}, \"delta_gb\": {}, \"delta_mm\": {}}}",
+                        amber.complex["EGB"],
+                        amber.receptor["EGB"],
+                        amber.ligand["EGB"],
+                        amber.diff["EGB"],
+                        amber.diff["DELTA G gas"],
+                    );
+                    entry.push_str("    }");
+                    gb_json_cases.push(entry);
+                }
+
                 assert!(
                     frame.delta_sa < 0.0 && amber.diff["ESURF"] < 0.0,
                     "{tag}: binding should bury surface area (rust dSA={}, amber dESURF={})",
@@ -562,6 +643,14 @@ fn multi_complex_mmgbsa_validation_against_mmpbsa_py() {
             }
         }
     }
+
+    if export_enabled {
+        let json = format!(
+            "{{\n  \"cases\": [\n{}\n  ]\n}}\n",
+            gb_json_cases.join(",\n")
+        );
+        write_validation_json("mmpbsa_gb_energies.json", &json);
+    }
 }
 
 #[test]
@@ -569,6 +658,9 @@ fn multi_complex_mmpbsa_validation_against_mmpbsa_py() {
     let Some(mmpbsa_py) = find_amber_tool("MMPBSA.py") else {
         return;
     };
+
+    let export_enabled = std::env::var_os("RST_VALIDATION_OUT").is_some();
+    let mut pb_json_cases: Vec<String> = Vec::new();
 
     for fix in COMPLEXES {
         let fdir = complexes_dir().join(fix.name);
@@ -650,6 +742,33 @@ fn multi_complex_mmpbsa_validation_against_mmpbsa_py() {
                 dg_rel * 100.0,
             );
 
+            if export_enabled {
+                let mut entry = String::new();
+                let _ = writeln!(entry, "    {{");
+                let _ = writeln!(entry, "      \"complex\": {:?},", fix.name);
+                let _ = writeln!(entry, "      \"salt\": {saltcon},");
+                let _ = writeln!(
+                    entry,
+                    "      \"rust\": {{\"com_epb\": {}, \"rec_epb\": {}, \"lig_epb\": {}, \"delta_pb\": {}, \"delta_g\": {}}},",
+                    frame.complex.polar,
+                    frame.receptor.polar,
+                    frame.ligand.polar,
+                    frame.delta_polar,
+                    frame.delta_total,
+                );
+                let _ = writeln!(
+                    entry,
+                    "      \"amber\": {{\"com_epb\": {}, \"rec_epb\": {}, \"lig_epb\": {}, \"delta_pb\": {}, \"delta_g\": {}}}",
+                    amber.complex["EPB"],
+                    amber.receptor["EPB"],
+                    amber.ligand["EPB"],
+                    amber.diff["EPB"],
+                    amber.diff["DELTA TOTAL"],
+                );
+                entry.push_str("    }");
+                pb_json_cases.push(entry);
+            }
+
             // Grid flood-fill SES + harmonic dielectric vs AMBER level-set SES + smoothopt=1 + eneopt=2:
             // Complex & receptor EPB agree within 10%; isolated ligand, ΔEPB, and total PB ΔG
             // obey the per-fixture bounds documented in the file header and `COMPLEXES`.
@@ -706,6 +825,14 @@ fn multi_complex_mmpbsa_validation_against_mmpbsa_py() {
                 amber.diff["DELTA TOTAL"]
             );
         }
+    }
+
+    if export_enabled {
+        let json = format!(
+            "{{\n  \"cases\": [\n{}\n  ]\n}}\n",
+            pb_json_cases.join(",\n")
+        );
+        write_validation_json("mmpbsa_pb_energies.json", &json);
     }
 }
 
@@ -831,6 +958,9 @@ fn per_residue_decomposition_validation_against_mmpbsa_py() {
     let Some(mmpbsa_py) = find_amber_tool("MMPBSA.py") else {
         return;
     };
+
+    let export_enabled = std::env::var_os("RST_VALIDATION_OUT").is_some();
+    let mut decomp_json_cases: Vec<String> = Vec::new();
 
     for fix in COMPLEXES {
         let fdir = complexes_dir().join(fix.name);
@@ -958,7 +1088,35 @@ fn per_residue_decomposition_validation_against_mmpbsa_py() {
                 r2_tot >= 0.95,
                 "{tag}: TOTAL Pearson R^2={r2_tot:.3} < 0.95"
             );
+            if export_enabled {
+                let mut entry = String::new();
+                let _ = writeln!(entry, "    {{");
+                let _ = writeln!(entry, "      \"complex\": {:?},", fix.name);
+                let _ = writeln!(entry, "      \"idecomp\": {idecomp},");
+                let _ = writeln!(entry, "      \"spearman_rho\": {rho_tot},");
+                let _ = writeln!(entry, "      \"r2\": {r2_tot},");
+                let _ = writeln!(entry, "      \"top3_overlap\": {top3},");
+                entry.push_str("      \"rust_total\": ");
+                write_json_f64_array(&mut entry, &r_tot);
+                entry.push_str(",\n      \"amber_total\": ");
+                write_json_f64_array(&mut entry, &a_tot);
+                entry.push_str(",\n      \"rust_polar\": ");
+                write_json_f64_array(&mut entry, &r_pol);
+                entry.push_str(",\n      \"amber_polar\": ");
+                write_json_f64_array(&mut entry, &a_pol);
+                entry.push_str("\n    }");
+                decomp_json_cases.push(entry);
+            }
+
             assert!(top3 >= 2, "{tag}: top-3 hotspot overlap {top3}/3 < 2/3");
         }
+    }
+
+    if export_enabled {
+        let json = format!(
+            "{{\n  \"cases\": [\n{}\n  ]\n}}\n",
+            decomp_json_cases.join(",\n")
+        );
+        write_validation_json("mmpbsa_decomp.json", &json);
     }
 }

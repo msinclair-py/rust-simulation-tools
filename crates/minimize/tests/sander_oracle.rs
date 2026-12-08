@@ -18,6 +18,7 @@
 //! Live `sander` tests skip cleanly when `sander` is not on `PATH`, unless
 //! `RST_REQUIRE_AMBERTOOLS` is set (CI sets it so tests can never silently skip).
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -361,6 +362,32 @@ fn rms_gradient(forces: &[[f64; 3]]) -> f64 {
     (sum_sq / (3.0 * forces.len() as f64)).sqrt()
 }
 
+fn write_flat_forces_array(out: &mut String, vecs: &[[f64; 3]]) {
+    out.push('[');
+    for (i, f) in vecs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{},{},{}", f[0], f[1], f[2]);
+    }
+    out.push(']');
+}
+
+fn export_forces_json(filename: &str, label: &str, rst: &[[f64; 3]], sander: &[[f64; 3]]) {
+    let Some(dir) = std::env::var_os("RST_VALIDATION_OUT") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create RST_VALIDATION_OUT directory");
+
+    let mut out = format!("{{\n  \"label\": {label:?},\n  \"rst\": ");
+    write_flat_forces_array(&mut out, rst);
+    out.push_str(",\n  \"sander\": ");
+    write_flat_forces_array(&mut out, sander);
+    out.push_str("\n}\n");
+    std::fs::write(dir.join(filename), out).expect("write forces validation JSON");
+}
+
 fn assert_forces_match(
     label: &str,
     got: &[[f64; 3]],
@@ -497,6 +524,12 @@ fn sander_forces_vacuum_ff19sb_peptide() {
     let mut got = vec![[0.0; 3]; coords.len()];
     ctx.compute_forces(&top, &coords, &mut got);
 
+    export_forces_json(
+        "mm_forces_vacuum_peptide.json",
+        "vacuum ff19sb_peptide",
+        &got,
+        &want,
+    );
     assert_forces_match("vacuum ff19sb_peptide", &got, &want, 1e-3, 1e-5);
 }
 
@@ -537,6 +570,12 @@ fn sander_forces_vacuum_gaff2_ligand() {
     let mut got = vec![[0.0; 3]; coords.len()];
     ctx.compute_forces(&top, &coords, &mut got);
 
+    export_forces_json(
+        "mm_forces_vacuum_ligand.json",
+        "vacuum gaff2_ligand",
+        &got,
+        &want,
+    );
     assert_forces_match("vacuum gaff2_ligand", &got, &want, 1e-3, 1e-5);
 }
 
@@ -610,6 +649,17 @@ fn sander_forces_periodic_pme_solvated_peptide() {
     assert!(
         water_net_got.len() > 100,
         "expected OPC water molecules in solvated_peptide"
+    );
+
+    let mut combined_got = solute_got.clone();
+    combined_got.extend_from_slice(&water_net_got);
+    let mut combined_want = solute_want.clone();
+    combined_want.extend_from_slice(&water_net_want);
+    export_forces_json(
+        "mm_forces_pme.json",
+        "periodic PME solvated_peptide",
+        &combined_got,
+        &combined_want,
     );
 
     // At cut=7.0, PME 1.0 A grid B-spline aliasing introduces small O(0.1-0.5)
@@ -710,6 +760,12 @@ fn sander_forces_harmonic_restraints_ntr1() {
         e.restraint
     );
 
+    export_forces_json(
+        "mm_forces_restrained.json",
+        "vacuum ff19sb_peptide (ntr=1)",
+        &got,
+        &want,
+    );
     assert_forces_match(
         "vacuum ff19sb_peptide with ntr=1 restraints",
         &got,

@@ -11,6 +11,7 @@
 //!
 //! Skips when `sander` is not on PATH, unless `RST_REQUIRE_AMBERTOOLS` is set.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -155,6 +156,26 @@ fn parse_md_series(mdout: &str, field: &str) -> Vec<f64> {
     values
 }
 
+fn write_json_f64_array(out: &mut String, vals: &[f64]) {
+    out.push('[');
+    for (i, &v) in vals.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{v}");
+    }
+    out.push(']');
+}
+
+fn write_validation_json(filename: &str, json: &str) {
+    let Some(dir) = std::env::var_os("RST_VALIDATION_OUT") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create RST_VALIDATION_OUT directory");
+    std::fs::write(dir.join(filename), json).expect("write md validation JSON");
+}
+
 const HEAT_MDIN: &str = "\
 brief NVT heating
  &cntrl
@@ -215,6 +236,29 @@ NVE energy conservation smoke test
         "non-finite Etot in NVE output: {etot:?}"
     );
     let drift_per_atom = (etot.last().unwrap() - etot.first().unwrap()).abs() / n_atoms as f64;
+
+    if std::env::var_os("RST_VALIDATION_OUT").is_some() {
+        let time_ps = parse_md_series(&nve_out, "TIME(PS)");
+        let eptot = parse_md_series(&nve_out, "EPtot");
+        let ektot = parse_md_series(&nve_out, "EKtot");
+        let temp = parse_md_series(&nve_out, "TEMP(K)");
+        let mut json = String::from("{\n");
+        let _ = writeln!(json, "  \"n_atoms\": {n_atoms},");
+        let _ = writeln!(json, "  \"drift_per_atom\": {drift_per_atom},");
+        json.push_str("  \"time_ps\": ");
+        write_json_f64_array(&mut json, &time_ps);
+        json.push_str(",\n  \"etot\": ");
+        write_json_f64_array(&mut json, &etot);
+        json.push_str(",\n  \"eptot\": ");
+        write_json_f64_array(&mut json, &eptot);
+        json.push_str(",\n  \"ektot\": ");
+        write_json_f64_array(&mut json, &ektot);
+        json.push_str(",\n  \"temp\": ");
+        write_json_f64_array(&mut json, &temp);
+        json.push_str("\n}\n");
+        write_validation_json("md_nve.json", &json);
+    }
+
     assert!(
         drift_per_atom < 0.05,
         "excessive NVE energy drift: {:.6} kcal/(mol*atom) (first={}, last={}, n_atoms={})",
@@ -277,10 +321,55 @@ NPT density equilibration smoke test
         densities.len()
     );
     let final_density = *densities.last().unwrap();
+
+    if std::env::var_os("RST_VALIDATION_OUT").is_some() {
+        let time_ps = parse_md_series(&npt_out, "TIME(PS)");
+        let temp = parse_md_series(&npt_out, "TEMP(K)");
+        let mut json = String::from("{\n");
+        json.push_str("  \"time_ps\": ");
+        write_json_f64_array(&mut json, &time_ps);
+        json.push_str(",\n  \"density\": ");
+        write_json_f64_array(&mut json, &densities);
+        json.push_str(",\n  \"temp\": ");
+        write_json_f64_array(&mut json, &temp);
+        json.push_str(",\n  \"etot\": ");
+        write_json_f64_array(&mut json, &etot);
+        json.push_str("\n}\n");
+        write_validation_json("md_npt.json", &json);
+    }
+
     assert!(
         (0.80..=1.20).contains(&final_density),
         "NPT density out of physical range: {final_density:.4} g/cm^3 (series: {densities:?})"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_md_series_extracts_time_energy_temp_and_density() {
+    let sample = "\
+ NSTEP =       50   TIME(PS) =       0.150  TEMP(K) =   288.45  PRESS =    -12.3
+ Etot   =     -5123.4567  EKtot   =       612.3456  EPtot      =     -5735.8023
+ Density    =       0.9854
+ NSTEP =      100   TIME(PS) =       0.200  TEMP(K) =   295.10  PRESS =      4.1
+ Etot   =     -5123.5000  EKtot   =       620.0000  EPtot      =     -5743.5000
+ Density    =       1.0012
+      A V E R A G E S   O V E R      100 S T E P S
+ NSTEP =      100   TIME(PS) =       0.175  TEMP(K) =   291.77  PRESS =     -4.1
+ Etot   =     -5123.4783  EKtot   =       616.1728  EPtot      =     -5739.6511
+ Density    =       0.9933
+";
+    assert_eq!(parse_md_series(sample, "TIME(PS)"), vec![0.15, 0.20]);
+    assert_eq!(parse_md_series(sample, "TEMP(K)"), vec![288.45, 295.10]);
+    assert_eq!(
+        parse_md_series(sample, "Etot"),
+        vec![-5123.4567, -5123.5000]
+    );
+    assert_eq!(parse_md_series(sample, "EKtot"), vec![612.3456, 620.0000]);
+    assert_eq!(
+        parse_md_series(sample, "EPtot"),
+        vec![-5735.8023, -5743.5000]
+    );
+    assert_eq!(parse_md_series(sample, "Density"), vec![0.9854, 1.0012]);
 }

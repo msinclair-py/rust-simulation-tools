@@ -25,6 +25,7 @@ jobs:
         shell: bash -el {0}
     env:
       RST_REQUIRE_AMBERTOOLS: "1"
+      RST_VALIDATION_OUT: ${{ runner.temp }}/validation-metrics
 
     steps:
       - uses: actions/checkout@v7
@@ -46,6 +47,11 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-nightly-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: MM reference energies and sander analytical force oracle
+        run: |
+          cargo test --release -p rst-mm --test mm_reference -- --nocapture
+          cargo test --release -p rst-minimize --test sander_oracle -- --nocapture
+
       - name: Full antechamber/sqm ligand corpus (66 ligands)
         run: cargo test --release -p rst-antechamber --test ambertools_oracle -- --ignored --nocapture
 
@@ -57,3 +63,12 @@ jobs:
 
       - name: Multi-complex MMPBSA.py, decomposition, and Born radii validation
         run: cargo test --release -p rst-mmpbsa --test ambertools_validation -- --nocapture
+
+      - name: Generate validation plots and summary report
+        run: python3 scripts/generate_validation_plots.py --input "$RST_VALIDATION_OUT" --output docs/validation
+
+      - name: Upload validation plots artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ambertools-validation-plots
+          path: docs/validation/

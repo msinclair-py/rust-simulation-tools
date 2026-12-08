@@ -8,7 +8,7 @@ runs:
       uses: mamba-org/setup-micromamba@v3
       with:
         environment-name: ambertools
-        create-args: ambertools=26.0
+        create-args: ambertools=26.0 matplotlib
         condarc: |
           channels:
             - conda-forge

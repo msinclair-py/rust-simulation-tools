@@ -12,6 +12,7 @@
 //! `RST_REQUIRE_AMBERTOOLS=1` is set (CI sets it so checks can never silently skip).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -375,6 +376,11 @@ struct LigandReport {
     bcc_sp_rmsd: f64,
     bcc_opt_drift_max: f64,
     bcc_opt_drift_rmsd: f64,
+    rst_mulliken: Vec<f64>,
+    sqm_mulliken: Vec<f64>,
+    rst_bcc: Vec<f64>,
+    amber_bcc_sp: Vec<f64>,
+    amber_bcc_opt: Vec<f64>,
     fatal_error: Option<String>,
 }
 
@@ -406,6 +412,11 @@ fn evaluate_ligand(entry: &LigandEntry, antechamber: &Path, sqm: &Path) -> Ligan
         bcc_sp_rmsd: f64::NAN,
         bcc_opt_drift_max: f64::NAN,
         bcc_opt_drift_rmsd: f64::NAN,
+        rst_mulliken: Vec::new(),
+        sqm_mulliken: Vec::new(),
+        rst_bcc: Vec::new(),
+        amber_bcc_sp: Vec::new(),
+        amber_bcc_opt: Vec::new(),
         fatal_error: None,
     };
 
@@ -469,6 +480,8 @@ fn evaluate_ligand(entry: &LigandEntry, antechamber: &Path, sqm: &Path) -> Ligan
     let (m_max, m_rmsd) = charge_stats(&rst_mulliken, &sqm_mulliken);
     report.mulliken_max_err = m_max;
     report.mulliken_rmsd = m_rmsd;
+    report.rst_mulliken = rst_mulliken;
+    report.sqm_mulliken = sqm_mulliken;
 
     // 4. AmberTools antechamber single-point (maxcyc=0)
     let dir_sp = scratch_dir(&format!("ac_sp_{}", entry.name));
@@ -556,6 +569,8 @@ fn evaluate_ligand(entry: &LigandEntry, antechamber: &Path, sqm: &Path) -> Ligan
     let (sp_max, sp_rmsd) = charge_stats(&rst_bcc_charges, &amber_sp.charges);
     report.bcc_sp_max_err = sp_max;
     report.bcc_sp_rmsd = sp_rmsd;
+    report.rst_bcc = rst_bcc_charges.clone();
+    report.amber_bcc_sp = amber_sp.charges;
 
     // 5. AmberTools default antechamber (SQM geometry optimization enabled)
     let dir_opt = scratch_dir(&format!("ac_opt_{}", entry.name));
@@ -564,6 +579,7 @@ fn evaluate_ligand(entry: &LigandEntry, antechamber: &Path, sqm: &Path) -> Ligan
             let (opt_max, opt_rmsd) = charge_stats(&rst_bcc_charges, &amber_opt.charges);
             report.bcc_opt_drift_max = opt_max;
             report.bcc_opt_drift_rmsd = opt_rmsd;
+            report.amber_bcc_opt = amber_opt.charges;
         }
         Err(e) => {
             report.fatal_error = Some(format!("antechamber(default) failed: {e}"));
@@ -574,7 +590,101 @@ fn evaluate_ligand(entry: &LigandEntry, antechamber: &Path, sqm: &Path) -> Ligan
     report
 }
 
-fn run_corpus_against_ambertools(entries: &[LigandEntry], tier_label: &str) {
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn write_json_f64(out: &mut String, v: f64) {
+    if v.is_finite() {
+        let _ = write!(out, "{v}");
+    } else {
+        out.push_str("null");
+    }
+}
+
+fn write_json_f64_array(out: &mut String, vals: &[f64]) {
+    out.push('[');
+    for (i, &v) in vals.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_json_f64(out, v);
+    }
+    out.push(']');
+}
+
+fn export_am1bcc_json(filename: &str, reports: &[LigandReport]) {
+    let Some(dir) = std::env::var_os("RST_VALIDATION_OUT") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create RST_VALIDATION_OUT directory");
+
+    let mut out = String::from("{\n  \"ligands\": [\n");
+    for (i, r) in reports.iter().enumerate() {
+        if i > 0 {
+            out.push_str(",\n");
+        }
+        out.push_str("    {\n");
+        let _ = writeln!(out, "      \"name\": {},", json_escape(&r.name));
+        let _ = writeln!(out, "      \"category\": {},", json_escape(&r.category));
+        let _ = writeln!(out, "      \"net_charge\": {},", r.net_charge);
+        let _ = writeln!(out, "      \"n_atoms\": {},", r.n_atoms);
+        let _ = writeln!(
+            out,
+            "      \"gaff2_mismatches\": {},",
+            r.gaff2_mismatches.len()
+        );
+        let _ = writeln!(
+            out,
+            "      \"bcc_atom_mismatches\": {},",
+            r.bcc_atom_mismatches.len()
+        );
+        let _ = writeln!(
+            out,
+            "      \"bcc_bond_mismatches\": {},",
+            r.bcc_bond_mismatches.len()
+        );
+        out.push_str("      \"mul_max_err\": ");
+        write_json_f64(&mut out, r.mulliken_max_err);
+        out.push_str(",\n      \"bcc_sp_max_err\": ");
+        write_json_f64(&mut out, r.bcc_sp_max_err);
+        out.push_str(",\n      \"opt_rmsd\": ");
+        write_json_f64(&mut out, r.bcc_opt_drift_rmsd);
+        out.push_str(",\n      \"rst_mulliken\": ");
+        write_json_f64_array(&mut out, &r.rst_mulliken);
+        out.push_str(",\n      \"sqm_mulliken\": ");
+        write_json_f64_array(&mut out, &r.sqm_mulliken);
+        out.push_str(",\n      \"rst_bcc\": ");
+        write_json_f64_array(&mut out, &r.rst_bcc);
+        out.push_str(",\n      \"amber_bcc_sp\": ");
+        write_json_f64_array(&mut out, &r.amber_bcc_sp);
+        out.push_str(",\n      \"amber_bcc_opt\": ");
+        write_json_f64_array(&mut out, &r.amber_bcc_opt);
+        out.push_str("\n    }");
+    }
+    out.push_str("\n  ]\n}\n");
+    std::fs::write(dir.join(filename), out).expect("write am1bcc validation JSON");
+}
+
+fn run_corpus_against_ambertools(
+    entries: &[LigandEntry],
+    tier_label: &str,
+    export_filename: Option<&str>,
+) {
     let Some((antechamber, sqm)) = ambertools_bins() else {
         return;
     };
@@ -681,6 +791,10 @@ fn run_corpus_against_ambertools(entries: &[LigandEntry], tier_label: &str) {
         }
     }
 
+    if let Some(filename) = export_filename {
+        export_am1bcc_json(filename, &reports);
+    }
+
     assert!(
         failures.is_empty(),
         "{}/{} ligands failed AmberTools differential parity in {tier_label}:\n\n{}",
@@ -758,7 +872,7 @@ fn pr_smoke_corpus_matches_ambertools() {
         .filter(|e| e.tier == "smoke")
         .collect();
     assert!(!smoke.is_empty(), "smoke tier must not be empty");
-    run_corpus_against_ambertools(&smoke, "PR smoke");
+    run_corpus_against_ambertools(&smoke, "PR smoke", None);
 }
 
 /// Nightly / pre-release tier (66 ligands): full differential corpus against AmberTools `antechamber` + `sqm`.
@@ -766,5 +880,5 @@ fn pr_smoke_corpus_matches_ambertools() {
 #[ignore = "nightly corpus (66 ligands); run with `cargo test -p rst-antechamber --test ambertools_oracle -- --ignored`"]
 fn nightly_corpus_matches_ambertools() {
     let all = load_manifest();
-    run_corpus_against_ambertools(&all, "nightly corpus");
+    run_corpus_against_ambertools(&all, "nightly corpus", Some("am1bcc_charges.json"));
 }
