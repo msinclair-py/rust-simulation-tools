@@ -19,6 +19,16 @@ pb_optimization_plan.md
 nav = [
     { "Home" = "index.md" },
     { "Validation & Benchmarks" = "validation/README.md" },
+    { "Python API Reference" = [
+        { "Overview" = "api/index.md" },
+        { "System Building & Topology" = "api/system-building.md" },
+        { "Parameterization & AM1-BCC" = "api/parameterization.md" },
+        { "Minimization & Molecular Mechanics" = "api/minimization.md" },
+        { "Trajectories & Wrapping" = "api/trajectories.md" },
+        { "Selections, SASA & Fingerprints" = "api/selections-sasa-fingerprints.md" },
+        { "MM-PBSA/GBSA & Entropy" = "api/mmpbsa.md" },
+        { "ipSAE" = "api/ipsae.md" },
+    ] },
     { "Concepts & Glossary" = "glossary.md" },
     { "Rust API" = "https://msinclair-py.github.io/rust-simulation-tools/rust/" },
 ]
@@ -69,3 +79,24 @@ toc = { permalink = true }
 "pymdownx.snippets" = { check_paths = true }
 "pymdownx.superfences" = {}
 "pymdownx.tabbed" = { alternate_style = true }
+
+[project.plugins.mkdocstrings]
+default_handler = "python"
+
+[project.plugins.mkdocstrings.handlers.python]
+paths = ["python"]
+
+[project.plugins.mkdocstrings.handlers.python.options]
+allow_inspection = false
+docstring_style = "numpy"
+docstring_section_style = "table"
+heading_level = 3
+members_order = "source"
+merge_init_into_class = true
+separate_signature = true
+show_root_full_path = false
+show_root_heading = true
+show_signature_annotations = true
+show_source = false
+show_symbol_type_heading = true
+show_symbol_type_toc = true
