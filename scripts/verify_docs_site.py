@@ -71,6 +71,16 @@ EXPECTED_API_PAGES = [
     "ipsae",
 ]
 
+EXPECTED_ANALYSIS_GUIDES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "trajectories": ("api/trajectories/", ("Å",)),
+    "selections-sasa-fingerprints": (
+        "api/selections-sasa-fingerprints/",
+        ("Å", "Å²", "kcal/mol"),
+    ),
+    "mmpbsa": ("api/mmpbsa/", ("kcal/mol", "Å")),
+    "ipsae": ("api/ipsae/", ("Å",)),
+}
+
 
 def _stub_public_symbols(repo_root: pathlib.Path) -> tuple[list[str], list[str]]:
     """Return (classes, functions) declared at top level in __init__.pyi."""
@@ -280,6 +290,27 @@ def verify_site(
         index_text = _visible_text(index_html.read_text(encoding="utf-8"))
         if "Python API Reference" not in index_text:
             errors.append("Home page navigation missing 'Python API Reference'")
+        if "User Guides" not in index_text:
+            errors.append("Home page navigation missing 'User Guides'")
+
+    # 9. Analysis, MM-PBSA, and ipSAE User Guides under site/guides/
+    guides_dir = site_dir / "guides"
+    for slug, (expected_api_href, required_units) in EXPECTED_ANALYSIS_GUIDES.items():
+        guide_path = guides_dir / slug / "index.html"
+        if not guide_path.is_file():
+            errors.append(f"Missing User Guide page: {guide_path}")
+            continue
+        guide_raw = guide_path.read_text(encoding="utf-8")
+        if expected_api_href not in guide_raw:
+            errors.append(
+                f"User Guide '{slug}' missing cross-link to Python API Reference ({expected_api_href})"
+            )
+        guide_text = _visible_text(guide_raw)
+        for unit in required_units:
+            if unit not in guide_text:
+                errors.append(
+                    f"User Guide '{slug}' missing expected AMBER unit convention: {unit!r}"
+                )
 
     return errors
 
@@ -330,7 +361,8 @@ def main() -> int:
         else f"Rustdoc ({len(EXPECTED_RUST_CRATES)} crates + search index), "
     )
     print(
-        f"OK: Verified Home, Validation ({len(EXPECTED_SVGS)} SVGs), "
+        f"OK: Verified Home, User Guides ({len(EXPECTED_ANALYSIS_GUIDES)} analysis guides), "
+        f"Validation ({len(EXPECTED_SVGS)} SVGs), "
         f"Python API Reference ({len(EXPECTED_API_PAGES)} domain pages, "
         f"{len(stub_classes)} classes, {len(stub_functions)} functions), "
         f"Glossary ({len(EXPECTED_GLOSSARY_TERMS)} terms), "

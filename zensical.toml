@@ -18,6 +18,12 @@ pb_optimization_plan.md
 
 nav = [
     { "Home" = "index.md" },
+    { "User Guides" = [
+        { "Trajectory Analysis & Wrapping" = "guides/trajectories.md" },
+        { "Selections, SASA & Interaction Fingerprints" = "guides/selections-sasa-fingerprints.md" },
+        { "MM-PBSA/GBSA & Entropy" = "guides/mmpbsa.md" },
+        { "ipSAE Interface Scoring" = "guides/ipsae.md" },
+    ] },
     { "Validation & Benchmarks" = "validation/README.md" },
     { "Python API Reference" = [
         { "Overview" = "api/index.md" },
