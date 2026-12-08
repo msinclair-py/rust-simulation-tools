@@ -12,10 +12,11 @@ pub mod minimizer;
 mod neighbor_list;
 mod nonbonded;
 mod pme;
-mod restraints;
+pub mod restraints;
 
 pub use config::MinimizeConfig;
 pub use io::{
     minimize_file, minimize_with_options, CoordinatesInput, MinimizeFileError, TopologyInput,
 };
 pub use minimizer::{minimize, MinimizeResult};
+pub use restraints::PositionalRestraints;
