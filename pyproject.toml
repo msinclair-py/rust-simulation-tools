@@ -27,7 +27,8 @@ dependencies = [
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
-module-name = "rust_simulation_tools"
+python-source = "python"
+module-name = "rust_simulation_tools.rust_simulation_tools"
 manifest-path = "crates/bindings/Cargo.toml"
 
 [tool.pytest.ini_options]
