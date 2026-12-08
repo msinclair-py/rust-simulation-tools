@@ -41,6 +41,24 @@ EXCLUDED_TOP_LEVEL = [
 ]
 
 PAGES_URL = "https://msinclair-py.github.io/rust-simulation-tools/"
+RUSTDOC_URL = f"{PAGES_URL}rust/"
+
+EXPECTED_RUST_CRATES = [
+    "rst_core",
+    "rst_mm",
+    "rst_sasa",
+    "rst_am1",
+    "rst_antechamber",
+    "rst_tleap",
+    "rst_minimize",
+    "rst_mmpbsa",
+    "rst_ipsae",
+]
+
+EXCLUDED_RUST_CRATES = [
+    "rst_bindings",
+    "rust_simulation_tools",
+]
 
 
 def _visible_text(raw_html: str) -> str:
@@ -107,6 +125,86 @@ def verify_site(repo_root: pathlib.Path, site_dir: pathlib.Path) -> list[str]:
     if not readme.is_file() or PAGES_URL not in readme.read_text(encoding="utf-8"):
         errors.append(f"README.md does not link to {PAGES_URL}")
 
+    # 6. Zensical top navigation links to Rust API (/rust/)
+    rust_nav_pattern = re.compile(
+        r'<a\s+[^>]*href="([^"]*rust/)"[^>]*>\s*(?:<[^>]+>\s*)*Rust API\s*(?:</[^>]+>\s*)*</a>',
+        re.IGNORECASE | re.DOTALL,
+    )
+    for page_label, page_path in [
+        ("Home", site_dir / "index.html"),
+        ("Validation", site_dir / "validation" / "index.html"),
+    ]:
+        if page_path.is_file():
+            page_raw = page_path.read_text(encoding="utf-8")
+            match = rust_nav_pattern.search(page_raw)
+            if not match:
+                errors.append(f"{page_label} page missing top-nav 'Rust API' link to /rust/")
+            else:
+                href = match.group(1)
+                if href == "/rust/":
+                    errors.append(
+                        f"{page_label} page 'Rust API' link uses root-relative '/rust/' "
+                        f"which breaks under GitHub Pages subpath {PAGES_URL}"
+                    )
+
+    # 7. Co-hosted Rustdoc under site/rust/
+    rust_dir = site_dir / "rust"
+    if not rust_dir.is_dir():
+        errors.append(f"Missing co-hosted Rustdoc directory: {rust_dir}")
+    else:
+        rust_index = rust_dir / "index.html"
+        if not rust_index.is_file():
+            errors.append(f"Missing Rustdoc landing page: {rust_index}")
+        else:
+            rust_index_raw = rust_index.read_text(encoding="utf-8")
+            for crate in EXPECTED_RUST_CRATES:
+                expected_href = f"{crate}/index.html"
+                if expected_href not in rust_index_raw:
+                    errors.append(
+                        f"Rustdoc landing page missing link to crate: {expected_href}"
+                    )
+
+        for crate in EXPECTED_RUST_CRATES:
+            crate_index = rust_dir / crate / "index.html"
+            if not crate_index.is_file():
+                errors.append(f"Missing Rustdoc crate index: {crate_index}")
+
+        for excluded in EXCLUDED_RUST_CRATES:
+            if (rust_dir / excluded).exists():
+                errors.append(
+                    f"Excluded bindings crate leaked into Rustdoc output: {rust_dir / excluded}"
+                )
+
+        crates_js = rust_dir / "crates.js"
+        if not crates_js.is_file():
+            errors.append(f"Missing Rustdoc crate registry: {crates_js}")
+        else:
+            crates_js_text = crates_js.read_text(encoding="utf-8")
+            for crate in EXPECTED_RUST_CRATES:
+                if f'"{crate}"' not in crates_js_text:
+                    errors.append(f"crates.js missing crate entry: {crate}")
+            for excluded in EXCLUDED_RUST_CRATES:
+                if f'"{excluded}"' in crates_js_text:
+                    errors.append(f"crates.js contains excluded crate: {excluded}")
+
+        search_index_dir = rust_dir / "search.index"
+        has_search_index_dir = search_index_dir.is_dir() and any(
+            search_index_dir.glob("*.js")
+        )
+        has_search_index_js = any(rust_dir.glob("search-index*.js"))
+        if not (has_search_index_dir or has_search_index_js):
+            errors.append(
+                f"Missing Rustdoc client-side search index in {rust_dir} "
+                "(expected search.index/*.js or search-index*.js)"
+            )
+
+        static_files = rust_dir / "static.files"
+        if not (static_files.is_dir() and any(static_files.glob("search*.js"))):
+            errors.append(f"Missing Rustdoc search script in {static_files}")
+
+        if (rust_dir / ".lock").exists():
+            errors.append(f"Cargo doc .lock file leaked into site output: {rust_dir / '.lock'}")
+
     return errors
 
 
@@ -146,7 +244,9 @@ def main() -> int:
 
     print(
         f"OK: Verified Home, Validation ({len(EXPECTED_SVGS)} SVGs), "
-        f"Glossary ({len(EXPECTED_GLOSSARY_TERMS)} terms), exclusions, and README link."
+        f"Glossary ({len(EXPECTED_GLOSSARY_TERMS)} terms), "
+        f"Rustdoc ({len(EXPECTED_RUST_CRATES)} crates + search index), "
+        "exclusions, and README link."
     )
     return 0
 
