@@ -212,6 +212,82 @@ pub fn compute_born_radii(topology: &Topology, coords: &[[f64; 3]], params: &GbP
 ///
 /// Charges are in elementary charges; the sum is scaled by AMBER's Coulomb
 /// constant to give kcal/mol.
+/// AMBER Debye-Hückel scaling factor (Srinivasan et al.).
+const KSCALE: f64 = 0.73;
+
+/// Precomputed constants and pairwise kernel for GB polar solvation energy.
+struct GbKernel {
+    kappa: f64,
+    cutoff_sq: f64,
+    inv_ein: f64,
+    inv_eout: f64,
+    dielectric_no_salt: f64,
+}
+
+impl GbKernel {
+    fn new(params: &GbParams) -> Self {
+        let kappa = crate::debye_huckel_kappa(
+            params.salt_concentration,
+            params.solvent_dielectric,
+            params.temperature,
+        );
+        let inv_ein = 1.0 / params.solute_dielectric;
+        let inv_eout = 1.0 / params.solvent_dielectric;
+        Self {
+            kappa,
+            cutoff_sq: params.cutoff * params.cutoff,
+            inv_ein,
+            inv_eout,
+            dielectric_no_salt: -0.5 * (inv_ein - inv_eout),
+        }
+    }
+
+    /// Half of a pairwise GB interaction (or full self-energy when `qi == qj` and `f_gb == R_i`),
+    /// before multiplying by `COULOMB_KCAL_ANGSTROM`.
+    ///
+    /// - With salt:    `-0.5 * q_i * q_j * (1/ε_in - exp(-KSCALE * κ * f_GB) / ε_out) / f_GB`
+    /// - Without salt: `-0.5 * q_i * q_j * (1/ε_in - 1/ε_out) / f_GB`
+    #[inline]
+    fn half_energy(&self, qi: f64, qj: f64, f_gb: f64) -> f64 {
+        if self.kappa <= 0.0 {
+            self.dielectric_no_salt * qi * qj / f_gb
+        } else {
+            -0.5 * qi * qj * (self.inv_ein - (-KSCALE * self.kappa * f_gb).exp() * self.inv_eout)
+                / f_gb
+        }
+    }
+
+    /// Self-energy term for an atom, before multiplying by `COULOMB_KCAL_ANGSTROM`.
+    #[inline]
+    fn self_energy(&self, qi: f64, ri: f64) -> f64 {
+        self.half_energy(qi, qi, ri)
+    }
+
+    /// Half of the pairwise GB energy between atoms `i` and `j`, returning `0.0` when
+    /// their squared distance exceeds `cutoff²`. Before multiplying by `COULOMB_KCAL_ANGSTROM`.
+    #[inline]
+    fn half_pair_energy(
+        &self,
+        qi: f64,
+        qj: f64,
+        ri: f64,
+        rj: f64,
+        pos_i: [f64; 3],
+        pos_j: [f64; 3],
+    ) -> f64 {
+        let dx = pos_i[0] - pos_j[0];
+        let dy = pos_i[1] - pos_j[1];
+        let dz = pos_i[2] - pos_j[2];
+        let r2 = dx * dx + dy * dy + dz * dz;
+        if r2 > self.cutoff_sq {
+            return 0.0;
+        }
+        let ri_rj = ri * rj;
+        let f_gb = (r2 + ri_rj * (-r2 / (4.0 * ri_rj)).exp()).sqrt();
+        self.half_energy(qi, qj, f_gb)
+    }
+}
+
 /// Compute GB energy given pre-computed Born radii.
 fn compute_gb_energy_from_radii(
     topology: &Topology,
@@ -221,65 +297,23 @@ fn compute_gb_energy_from_radii(
 ) -> f64 {
     let n = topology.n_atoms();
     let q = topology.charges();
-    let kappa = crate::debye_huckel_kappa(
-        params.salt_concentration,
-        params.solvent_dielectric,
-        params.temperature,
-    );
-    let cutoff_sq = params.cutoff * params.cutoff;
-    let inv_ein = 1.0 / params.solute_dielectric;
-    let inv_eout = 1.0 / params.solvent_dielectric;
-
-    // AMBER Debye-Hückel scaling factor (Srinivasan et al.)
-    const KSCALE: f64 = 0.73;
-
-    // Dielectric factor depends on whether salt screening is active:
-    //   With salt:    E = -0.5 * q_i*q_j * (1/ε_in - exp(-KSCALE*κ*f)/ε_out) / f
-    //   Without salt: E = -0.5 * q_i*q_j * (1/ε_in - 1/ε_out) / f
-    let no_salt = kappa <= 0.0;
-    let dielectric_no_salt = -0.5 * (inv_ein - inv_eout);
+    let kernel = GbKernel::new(params);
 
     // Self-energy terms (O(N), kept serial)
-    let mut energy = 0.0;
-    for i in 0..n {
-        let qi = q[i];
-        let self_energy = if no_salt {
-            dielectric_no_salt * qi * qi / born_radii[i]
-        } else {
-            -0.5 * qi * qi * (inv_ein - (-KSCALE * kappa * born_radii[i]).exp() * inv_eout)
-                / born_radii[i]
-        };
-        energy += self_energy;
-    }
+    let mut energy: f64 = (0..n)
+        .map(|i| kernel.self_energy(q[i], born_radii[i]))
+        .sum();
 
     // Cross terms (O(N²), parallelized over outer index)
     let cross_energy: f64 = (0..n)
         .into_par_iter()
         .map(|i| {
             let qi = q[i];
+            let ri = born_radii[i];
+            let pos_i = coords[i];
             let mut sum = 0.0;
             for j in (i + 1)..n {
-                let qj = q[j];
-
-                let dx = coords[i][0] - coords[j][0];
-                let dy = coords[i][1] - coords[j][1];
-                let dz = coords[i][2] - coords[j][2];
-                let r2 = dx * dx + dy * dy + dz * dz;
-
-                if r2 > cutoff_sq {
-                    continue;
-                }
-
-                let ri_rj = born_radii[i] * born_radii[j];
-                let f_gb = (r2 + ri_rj * (-r2 / (4.0 * ri_rj)).exp()).sqrt();
-
-                let pair_energy = if no_salt {
-                    dielectric_no_salt * qi * qj / f_gb
-                } else {
-                    -0.5 * qi * qj * (inv_ein - (-KSCALE * kappa * f_gb).exp() * inv_eout) / f_gb
-                };
-
-                sum += 2.0 * pair_energy;
+                sum += 2.0 * kernel.half_pair_energy(qi, q[j], ri, born_radii[j], pos_i, coords[j]);
             }
             sum
         })
@@ -301,49 +335,21 @@ pub(crate) fn compute_gb_per_atom_from_radii(
 ) -> Vec<f64> {
     let n = topology.n_atoms();
     let q = topology.charges();
-    let kappa = crate::debye_huckel_kappa(
-        params.salt_concentration,
-        params.solvent_dielectric,
-        params.temperature,
-    );
-    let cutoff_sq = params.cutoff * params.cutoff;
-    let inv_ein = 1.0 / params.solute_dielectric;
-    let inv_eout = 1.0 / params.solvent_dielectric;
-    const KSCALE: f64 = 0.73;
-    let no_salt = kappa <= 0.0;
-    let dielectric_no_salt = -0.5 * (inv_ein - inv_eout);
+    let kernel = GbKernel::new(params);
 
     (0..n)
         .into_par_iter()
         .map(|i| {
             let qi = q[i];
             let ri = born_radii[i];
-            let mut sum = if no_salt {
-                dielectric_no_salt * qi * qi / ri
-            } else {
-                -0.5 * qi * qi * (inv_ein - (-KSCALE * kappa * ri).exp() * inv_eout) / ri
-            };
+            let pos_i = coords[i];
+            let mut sum = kernel.self_energy(qi, ri);
 
             for j in 0..n {
                 if i == j {
                     continue;
                 }
-                let dx = coords[i][0] - coords[j][0];
-                let dy = coords[i][1] - coords[j][1];
-                let dz = coords[i][2] - coords[j][2];
-                let r2 = dx * dx + dy * dy + dz * dz;
-                if r2 > cutoff_sq {
-                    continue;
-                }
-                let qj = q[j];
-                let ri_rj = ri * born_radii[j];
-                let f_gb = (r2 + ri_rj * (-r2 / (4.0 * ri_rj)).exp()).sqrt();
-                let half_pair = if no_salt {
-                    dielectric_no_salt * qi * qj / f_gb
-                } else {
-                    -0.5 * qi * qj * (inv_ein - (-KSCALE * kappa * f_gb).exp() * inv_eout) / f_gb
-                };
-                sum += half_pair;
+                sum += kernel.half_pair_energy(qi, q[j], ri, born_radii[j], pos_i, coords[j]);
             }
 
             COULOMB_KCAL_ANGSTROM * sum

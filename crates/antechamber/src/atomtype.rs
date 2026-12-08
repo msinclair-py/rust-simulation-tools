@@ -11,6 +11,14 @@
 use crate::data;
 use crate::molecule::{AcMolecule, AromaticType, BondOrder};
 
+/// Atom-typing rule set (`ATOMTYPE_GFF2.DEF` vs `ATOMTYPE_BCC.DEF`), which
+/// determines numeric type ID parsing and `WILDATOM` definitions (notably `XB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleSet {
+    Gaff2,
+    Bcc,
+}
+
 /// A parsed atom type rule from ATD lines.
 #[derive(Debug, Clone)]
 struct AtomTypeRule {
@@ -42,19 +50,19 @@ struct AtomTypeRule {
 
 /// Parse ATOMTYPE_GFF2.DEF into rules.
 fn parse_gaff2_rules() -> Vec<AtomTypeRule> {
-    parse_atomtype_def(data::ATOMTYPE_GFF2, false)
+    parse_atomtype_def(data::ATOMTYPE_GFF2, RuleSet::Gaff2)
 }
 
 /// Parse ATOMTYPE_BCC.DEF into rules.
 fn parse_bcc_rules() -> Vec<AtomTypeRule> {
-    parse_atomtype_def(data::ATOMTYPE_BCC, true)
+    parse_atomtype_def(data::ATOMTYPE_BCC, RuleSet::Bcc)
 }
 
 /// Parse an ATOMTYPE DEF file into rules.
 ///
 /// In the GAFF2 DEF format, `&` at the end of a line is a TERMINATOR (end of rule).
 /// Each `ATD ... &` line is a complete, independent rule.
-fn parse_atomtype_def(content: &str, is_bcc: bool) -> Vec<AtomTypeRule> {
+fn parse_atomtype_def(content: &str, rule_set: RuleSet) -> Vec<AtomTypeRule> {
     let mut rules = Vec::new();
 
     for line in content.lines() {
@@ -83,7 +91,7 @@ fn parse_atomtype_def(content: &str, is_bcc: bool) -> Vec<AtomTypeRule> {
             trimmed
         };
 
-        if let Some(rule) = parse_atd_line(clean, is_bcc) {
+        if let Some(rule) = parse_atd_line(clean, rule_set) {
             rules.push(rule);
         }
     }
@@ -100,17 +108,16 @@ fn parse_atomtype_def(content: &str, is_bcc: bool) -> Vec<AtomTypeRule> {
 ///   f7 = for H: number of electron-withdrawing groups on parent; else *
 ///   f8 = atomic property constraints [AR1, RG6, sb, db, ...] or *
 ///   f9 = neighbor constraints (XX(YY)) or &
-fn parse_atd_line(line: &str, is_bcc: bool) -> Option<AtomTypeRule> {
+fn parse_atd_line(line: &str, rule_set: RuleSet) -> Option<AtomTypeRule> {
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 3 || parts[0] != "ATD" {
         return None;
     }
 
     let type_name = parts[1].to_string();
-    let type_id = if is_bcc {
-        type_name.parse::<u32>().unwrap_or(0)
-    } else {
-        0
+    let type_id = match rule_set {
+        RuleSet::Bcc => type_name.parse::<u32>().unwrap_or(0),
+        RuleSet::Gaff2 => 0,
     };
 
     // f3: residue (skip, always *)
@@ -216,7 +223,7 @@ fn parse_atd_line(line: &str, is_bcc: bool) -> Option<AtomTypeRule> {
 }
 
 /// Check if an atom matches a rule.
-fn matches_rule(mol: &AcMolecule, atom_idx: usize, rule: &AtomTypeRule, is_bcc: bool) -> bool {
+fn matches_rule(mol: &AcMolecule, atom_idx: usize, rule: &AtomTypeRule, rule_set: RuleSet) -> bool {
     let atom = &mol.atoms[atom_idx];
 
     // Check atomic number
@@ -286,7 +293,7 @@ fn matches_rule(mol: &AcMolecule, atom_idx: usize, rule: &AtomTypeRule, is_bcc: 
 
     // Neighbor constraints
     if !rule.neighbor_constraints.is_empty() {
-        if !check_neighbor_constraints(mol, atom_idx, &rule.neighbor_constraints, is_bcc) {
+        if !check_neighbor_constraints(mol, atom_idx, &rule.neighbor_constraints, rule_set) {
             return false;
         }
     }
@@ -429,7 +436,7 @@ fn check_neighbor_constraints(
     mol: &AcMolecule,
     atom_idx: usize,
     constraints: &[String],
-    is_bcc: bool,
+    rule_set: RuleSet,
 ) -> bool {
     let atom = &mol.atoms[atom_idx];
 
@@ -460,7 +467,7 @@ fn check_neighbor_constraints(
                 if used[ni] {
                     continue;
                 }
-                if neighbor_matches_spec(mol, atom_idx, neighbor_idx, &parsed, is_bcc) {
+                if neighbor_matches_spec(mol, atom_idx, neighbor_idx, &parsed, rule_set) {
                     used[ni] = true;
                     found = true;
                     break;
@@ -634,12 +641,12 @@ fn neighbor_matches_spec(
     from_idx: usize,
     neighbor_idx: usize,
     spec: &NeighborSpec,
-    is_bcc: bool,
+    rule_set: RuleSet,
 ) -> bool {
     let neighbor = &mol.atoms[neighbor_idx];
 
     // Check element
-    if !element_matches(neighbor, &spec.element, is_bcc) {
+    if !element_matches(neighbor, &spec.element, rule_set) {
         return false;
     }
 
@@ -692,7 +699,7 @@ fn neighbor_matches_spec(
         let has_matching_sub = neighbor
             .neighbors
             .iter()
-            .any(|&sub_idx| neighbor_matches_spec(mol, neighbor_idx, sub_idx, sub, is_bcc));
+            .any(|&sub_idx| neighbor_matches_spec(mol, neighbor_idx, sub_idx, sub, rule_set));
         if !has_matching_sub {
             return false;
         }
@@ -702,21 +709,20 @@ fn neighbor_matches_spec(
 }
 
 /// Check if an atom matches an element specification.
-fn element_matches(atom: &crate::molecule::AcAtom, element: &str, is_bcc: bool) -> bool {
+fn element_matches(atom: &crate::molecule::AcAtom, element: &str, rule_set: RuleSet) -> bool {
     match element {
         "XX" => true,
         "XA" => atom.atomic_number == 8 || atom.atomic_number == 16, // O, S
-        "XB" => {
-            if is_bcc {
+        "XB" => match rule_set {
+            RuleSet::Bcc => {
                 // ATOMTYPE_BCC.DEF: WILDATOM XB C3 N2 N3 O2 S2 P2
                 matches!(
                     (atom.atomic_number, atom.degree),
                     (6, 3) | (7, 2) | (7, 3) | (8, 2) | (16, 2) | (15, 2)
                 )
-            } else {
-                atom.atomic_number == 7 || atom.atomic_number == 15 // N, P
             }
-        }
+            RuleSet::Gaff2 => atom.atomic_number == 7 || atom.atomic_number == 15, // N, P
+        },
         "XC" => {
             // F, Cl, Br, I (halogens)
             matches!(atom.atomic_number, 9 | 17 | 35 | 53)
@@ -744,7 +750,7 @@ pub fn assign_gaff2_types(mol: &mut AcMolecule) -> Result<(), String> {
         let mut assigned = false;
 
         for rule in &rules {
-            if matches_rule(mol, i, rule, false) {
+            if matches_rule(mol, i, rule, RuleSet::Gaff2) {
                 mol.atoms[i].gaff2_type = rule.type_name.clone();
                 assigned = true;
                 break;
@@ -827,7 +833,7 @@ pub fn assign_bcc_types(mol: &mut AcMolecule) -> Result<(), String> {
         let mut assigned = false;
 
         for rule in &rules {
-            if matches_rule(mol, i, rule, true) {
+            if matches_rule(mol, i, rule, RuleSet::Bcc) {
                 mol.atoms[i].bcc_type = rule.type_id;
                 assigned = true;
                 break;
