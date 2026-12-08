@@ -2,8 +2,11 @@
 
 [![CI/CD](https://github.com/msinclair-py/rust-simulation-tools/workflows/CI%2FCD/badge.svg)](https://github.com/msinclair-py/rust-simulation-tools/actions)
 [![PyPI version](https://img.shields.io/pypi/v/rust-simulation-tools)](https://pypi.org/project/rust-simulation-tools/)
+[![Documentation](https://img.shields.io/badge/docs-GitHub%20Pages-blue)](https://msinclair-py.github.io/rust-simulation-tools/)
 
 **AMBER system preparation, ligand parameterization, energy minimization, and trajectory analysis in native Rust — packaged for Python with zero external binary dependencies.**
+
+Read the full documentation at **[msinclair-py.github.io/rust-simulation-tools](https://msinclair-py.github.io/rust-simulation-tools/)**.
 
 Most Python molecular dynamics pipelines still stitch together Conda-installed Fortran/C binaries (`tleap`, `antechamber`, `sqm`, `MMPBSA.py`) via shell scripts and temporary files, alongside separate trajectory libraries that disagree on units. `rust-simulation-tools` internalizes that workflow into a single `pip`/`uv`-installable package: build simulation-ready AMBER topologies with `ff19SB`, `Lipid21`, `GAFF2`, and `OPC`, assign `AM1-BCC` ligand charges from scratch, run PME energy minimization, and analyze trajectories or MM-PBSA/GBSA binding free energies directly in memory.
 
@@ -195,9 +198,32 @@ Rather than embedding simulation logic inside PyO3 glue code, `rust-simulation-t
 | `crates/ipsae` (`rst-ipsae`) | `ipSAE`, `pDockQ`, `pDockQ2`, `LIS`, and `ipTM` interface scoring over PDB/mmCIF models |
 | `crates/bindings` (`rst-bindings`) | Thin PyO3 + `rust-numpy` translation layer producing the `rust_simulation_tools` Python extension |
 
-### Physics Verification
+## Validation Against AmberTools
 
-Topologies written by `rst-tleap` and energies evaluated by `rst-mm` are validated in CI against pinned **AmberTools (`tleap` + `sander`)** oracle tests ([ADR-0003](https://github.com/msinclair-py/rust-simulation-tools/blob/main/docs/adr/0003-ambertools-is-the-prmtop-oracle-for-now.md)), checking term-by-term agreement across protein (`ff19SB` + CMAP), small-molecule (`GAFF2` + `AM1-BCC`), per-dihedral `SCEE`/`SCNB`, improper atom ordering, and solvated PME systems. Domain terminology and design decisions are documented in [`GLOSSARY.md`](https://github.com/msinclair-py/rust-simulation-tools/blob/main/GLOSSARY.md) and [`docs/adr/`](https://github.com/msinclair-py/rust-simulation-tools/tree/main/docs/adr).
+Every physics kernel and topology writer is differentially validated in CI against pinned **AmberTools 26.0** (`tleap`, `antechamber`, `sqm`, `sander`, `MMPBSA.py`; see [ADR-0003](https://github.com/msinclair-py/rust-simulation-tools/blob/main/docs/adr/0003-ambertools-is-the-prmtop-oracle-for-now.md)). Full parity metrics and regeneration instructions live in [`docs/validation/README.md`](docs/validation/README.md).
+
+| Domain | AmberTools Oracle | Parity Summary |
+| :--- | :--- | :--- |
+| **Ligand Parameterization** (`rst-am1`, `rst-antechamber`) | `sqm` + `antechamber` (66-ligand corpus) | 100% `GAFF2` / BCC atom & bond type match; AM1 Mulliken & AM1-BCC single-point parity within `≤ 0.015 e` |
+| **MM Energies & Forces** (`rst-mm`, `rst-minimize`) | `sander` (`ff19SB` + CMAP, `GAFF2`, `ntr=1`, PME) | All 8 MM energy terms within `10⁻³ kcal/mol`; analytical forces match `sander` across vacuum, restrained, and solvated PME |
+| **Energy Minimization** (`rst-minimize`) | `sander` `imin=1` (clashing `GAFF2` ligand & `ff19SB` peptide) | Ligand final energy within `0.0012 kcal/mol`; resolves `>10⁴ kcal/mol` peptide clash with 0 chirality inversions or amide flips |
+| **MM-GBSA / MM-PBSA** (`rst-mmpbsa`) | `sander` + `MMPBSA.py` (5,757-atom solute, 3 complexes) | Effective Born radii `Rᵢ` within `10⁻³ Å`; GB `EGB`/`ΔGB` within `0.05–0.15 kcal/mol`; per-residue decomposition `ρ ≥ 0.95` |
+| **End-to-End MD Stability** (`rst-tleap`, `rst-minimize` → `sander`) | `sander` NVE & NPT (`ff19SB` + OPC + 0.15 M NaCl) | `sander` runs cleanly on `rst-tleap` + `rst-minimize` outputs: 0 SHAKE/barostat errors, conserved NVE energy, physical NPT density |
+
+<p align="center">
+  <img src="docs/validation/am1bcc_parity.svg" alt="AM1-BCC Charge Parity" width="49%" />
+  <img src="docs/validation/mm_forces_parity.svg" alt="MM Forces and Energies Parity" width="49%" />
+</p>
+<p align="center">
+  <img src="docs/validation/minimization_parity.svg" alt="Energy Minimization Parity" width="49%" />
+  <img src="docs/validation/mmpbsa_parity.svg" alt="MM-PBSA and MM-GBSA Parity" width="49%" />
+</p>
+<p align="center">
+  <img src="docs/validation/md_stability.svg" alt="sander NVE and NPT MD Stability" width="49%" />
+  <img src="docs/validation/performance_comparison.svg" alt="Computational Efficiency Comparison" width="49%" />
+</p>
+
+Domain terminology and design decisions are documented in [`GLOSSARY.md`](https://github.com/msinclair-py/rust-simulation-tools/blob/main/GLOSSARY.md) and [`docs/adr/`](https://github.com/msinclair-py/rust-simulation-tools/tree/main/docs/adr).
 
 ## AI Agent Skills
 

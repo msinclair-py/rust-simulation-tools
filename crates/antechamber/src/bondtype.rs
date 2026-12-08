@@ -29,10 +29,11 @@ fn expected_valence(atomic_number: u8) -> u8 {
 /// For each atom, compute the valence deficit between expected connectivity
 /// and current bond order sum, then promote bonds to satisfy valences.
 pub fn perceive_bond_types(mol: &mut AcMolecule) -> Result<(), String> {
-    // If bonds already have types from the input (e.g., SDF), use those.
-    // Only re-perceive if we have all single bonds.
+    // If bonds already have types from the input (e.g., SDF), keep them,
+    // then detect delocalized terminal X-O groups (carboxylate, nitro, sulfonate, phosphate).
     let all_single = mol.bonds.iter().all(|b| b.order == BondOrder::Single);
     if !all_single {
+        mark_delocalized_bonds(mol);
         return Ok(());
     }
 
@@ -80,7 +81,53 @@ pub fn perceive_bond_types(mol: &mut AcMolecule) -> Result<(), String> {
         }
     }
 
+    mark_delocalized_bonds(mol);
     Ok(())
+}
+
+/// Mark delocalized terminal X-O / X-S bonds (BCC bond code 9) on groups such as
+/// carboxylate (-COO-), nitro (-NO2), sulfonate (-SO3-), and phosphate (-PO3^2-).
+///
+/// When a central atom (C, N, S, P) is bonded to >= 2 terminal oxygen atoms (degree 1)
+/// with a mix of single and double bonds, all of those terminal X-O bonds are delocalized.
+fn mark_delocalized_bonds(mol: &mut AcMolecule) {
+    let mut deloc_bond_indices = Vec::new();
+
+    for (center_idx, center) in mol.atoms.iter().enumerate() {
+        if !matches!(center.atomic_number, 6 | 7 | 15 | 16) {
+            continue;
+        }
+        let mut term_o_bonds = Vec::new();
+        let mut has_single = false;
+        let mut has_double = false;
+
+        for (bi, bond) in mol.bonds.iter().enumerate() {
+            let other = if bond.atom1 == center_idx {
+                bond.atom2
+            } else if bond.atom2 == center_idx {
+                bond.atom1
+            } else {
+                continue;
+            };
+            let nbr = &mol.atoms[other];
+            if nbr.atomic_number == 8 && nbr.degree == 1 {
+                match bond.order {
+                    BondOrder::Single => has_single = true,
+                    BondOrder::Double => has_double = true,
+                    _ => {}
+                }
+                term_o_bonds.push(bi);
+            }
+        }
+
+        if term_o_bonds.len() >= 2 && has_single && has_double {
+            deloc_bond_indices.extend(term_o_bonds);
+        }
+    }
+
+    for bi in deloc_bond_indices {
+        mol.bonds[bi].order = BondOrder::Deloc;
+    }
 }
 
 /// Compute adjusted valence considering formal charge and hypervalency.

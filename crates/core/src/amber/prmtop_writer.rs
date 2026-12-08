@@ -80,7 +80,8 @@ impl Encoded {
 /// outer atoms i and l, as tleap does, but only when its phase is 0 or π:
 /// the swap negates φ, and cos(nφ - phase) is even in φ only then.
 fn sign_encodable(d: &Dihedral, phase: f64) -> Result<[usize; 4], String> {
-    let needs_sign = |k: usize, l: usize| (!d.calc_14 && k == 0) || (d.improper && l == 0);
+    let needs_sign =
+        |k: usize, l: usize| (!d.improper && !d.calc_14 && k == 0) || (d.improper && l == 0);
     let forward = [d.i, d.j, d.k, d.l];
     if !needs_sign(forward[2], forward[3]) {
         return Ok(forward);
@@ -207,7 +208,7 @@ pub fn write_prmtop_string(top: &Topology) -> Result<String, String> {
     }
 
     write_flag_format(&mut out, "RADIUS_SET", "(1a80)");
-    let _ = writeln!(out, "{:<80}", "modified Bondi radii (mbondi3)");
+    let _ = writeln!(out, "{:<80}", "modified Bondi radii (mbondi)");
     write_float_section(&mut out, "RADII", top.radii());
     write_float_section(&mut out, "SCREEN", top.screen());
     write_integer_section(&mut out, "IPOL", &[0]);

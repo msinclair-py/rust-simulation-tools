@@ -70,7 +70,7 @@ pub struct GbEnergy {
 /// Compute effective Born radii using HCT pairwise descreening with optional OBC corrections.
 ///
 /// Coordinates must be in Angstroms. Returns Born radii in Angstroms.
-fn compute_born_radii(topology: &Topology, coords: &[[f64; 3]], params: &GbParams) -> Vec<f64> {
+pub fn compute_born_radii(topology: &Topology, coords: &[[f64; 3]], params: &GbParams) -> Vec<f64> {
     let n = topology.n_atoms();
     let offset = params.offset;
 
@@ -107,23 +107,32 @@ fn compute_born_radii(topology: &Topology, coords: &[[f64; 3]], params: &GbParam
 
                 let sj = topology.screen()[j] * rho[j];
 
+                // AMBER rgbmax truncation: skip pairs beyond rgbmax + sj
+                if r >= params.rgbmax + sj {
+                    continue;
+                }
+
                 // Skip if atom j is completely inside atom i's intrinsic sphere
                 if rho_i >= r + sj {
                     continue;
                 }
 
-                // Integration bounds
-                let u = r + sj;
+                // Integration bounds (upper bound capped at rgbmax, matching AMBER egb.F90)
+                let u = (r + sj).min(params.rgbmax);
                 let l = if rho_i > (r - sj).abs() {
                     rho_i
                 } else {
                     (r - sj).abs()
                 };
+                if l >= u {
+                    continue;
+                }
 
                 let l_inv = 1.0 / l;
                 let u_inv = 1.0 / u;
 
-                // HCT descreening integral
+                // HCT descreening integral (factor of 0.5 applied to the full integral,
+                // including the inner-sphere shell term 2*(1/rho_i - 1/l) -> 1*(1/rho_i - 1/l))
                 let contrib = 0.5
                     * (l_inv - u_inv
                         + 0.25 * (u_inv * u_inv - l_inv * l_inv) * (r - sj * sj / r)
@@ -131,7 +140,7 @@ fn compute_born_radii(topology: &Topology, coords: &[[f64; 3]], params: &GbParam
 
                 // If atom i is completely inside atom j's scaled sphere
                 if rho_i < sj - r {
-                    psi_i += contrib + 2.0 * (1.0 / rho_i - l_inv);
+                    psi_i += contrib + (1.0 / rho_i - l_inv);
                 } else {
                     psi_i += contrib;
                 }
@@ -203,6 +212,82 @@ fn compute_born_radii(topology: &Topology, coords: &[[f64; 3]], params: &GbParam
 ///
 /// Charges are in elementary charges; the sum is scaled by AMBER's Coulomb
 /// constant to give kcal/mol.
+/// AMBER Debye-Hückel scaling factor (Srinivasan et al.).
+const KSCALE: f64 = 0.73;
+
+/// Precomputed constants and pairwise kernel for GB polar solvation energy.
+struct GbKernel {
+    kappa: f64,
+    cutoff_sq: f64,
+    inv_ein: f64,
+    inv_eout: f64,
+    dielectric_no_salt: f64,
+}
+
+impl GbKernel {
+    fn new(params: &GbParams) -> Self {
+        let kappa = crate::debye_huckel_kappa(
+            params.salt_concentration,
+            params.solvent_dielectric,
+            params.temperature,
+        );
+        let inv_ein = 1.0 / params.solute_dielectric;
+        let inv_eout = 1.0 / params.solvent_dielectric;
+        Self {
+            kappa,
+            cutoff_sq: params.cutoff * params.cutoff,
+            inv_ein,
+            inv_eout,
+            dielectric_no_salt: -0.5 * (inv_ein - inv_eout),
+        }
+    }
+
+    /// Half of a pairwise GB interaction (or full self-energy when `qi == qj` and `f_gb == R_i`),
+    /// before multiplying by `COULOMB_KCAL_ANGSTROM`.
+    ///
+    /// - With salt:    `-0.5 * q_i * q_j * (1/ε_in - exp(-KSCALE * κ * f_GB) / ε_out) / f_GB`
+    /// - Without salt: `-0.5 * q_i * q_j * (1/ε_in - 1/ε_out) / f_GB`
+    #[inline]
+    fn half_energy(&self, qi: f64, qj: f64, f_gb: f64) -> f64 {
+        if self.kappa <= 0.0 {
+            self.dielectric_no_salt * qi * qj / f_gb
+        } else {
+            -0.5 * qi * qj * (self.inv_ein - (-KSCALE * self.kappa * f_gb).exp() * self.inv_eout)
+                / f_gb
+        }
+    }
+
+    /// Self-energy term for an atom, before multiplying by `COULOMB_KCAL_ANGSTROM`.
+    #[inline]
+    fn self_energy(&self, qi: f64, ri: f64) -> f64 {
+        self.half_energy(qi, qi, ri)
+    }
+
+    /// Half of the pairwise GB energy between atoms `i` and `j`, returning `0.0` when
+    /// their squared distance exceeds `cutoff²`. Before multiplying by `COULOMB_KCAL_ANGSTROM`.
+    #[inline]
+    fn half_pair_energy(
+        &self,
+        qi: f64,
+        qj: f64,
+        ri: f64,
+        rj: f64,
+        pos_i: [f64; 3],
+        pos_j: [f64; 3],
+    ) -> f64 {
+        let dx = pos_i[0] - pos_j[0];
+        let dy = pos_i[1] - pos_j[1];
+        let dz = pos_i[2] - pos_j[2];
+        let r2 = dx * dx + dy * dy + dz * dz;
+        if r2 > self.cutoff_sq {
+            return 0.0;
+        }
+        let ri_rj = ri * rj;
+        let f_gb = (r2 + ri_rj * (-r2 / (4.0 * ri_rj)).exp()).sqrt();
+        self.half_energy(qi, qj, f_gb)
+    }
+}
+
 /// Compute GB energy given pre-computed Born radii.
 fn compute_gb_energy_from_radii(
     topology: &Topology,
@@ -212,71 +297,64 @@ fn compute_gb_energy_from_radii(
 ) -> f64 {
     let n = topology.n_atoms();
     let q = topology.charges();
-    let kappa = crate::debye_huckel_kappa(
-        params.salt_concentration,
-        params.solvent_dielectric,
-        params.temperature,
-    );
-    let cutoff_sq = params.cutoff * params.cutoff;
-    let inv_ein = 1.0 / params.solute_dielectric;
-    let inv_eout = 1.0 / params.solvent_dielectric;
-
-    // AMBER Debye-Hückel scaling factor (Srinivasan et al.)
-    const KSCALE: f64 = 0.73;
-
-    // Dielectric factor depends on whether salt screening is active:
-    //   With salt:    E = -0.5 * q_i*q_j * (1/ε_in - exp(-KSCALE*κ*f)/ε_out) / f
-    //   Without salt: E = -0.5 * q_i*q_j * (1/ε_in - 1/ε_out) / f
-    let no_salt = kappa <= 0.0;
-    let dielectric_no_salt = -0.5 * (inv_ein - inv_eout);
+    let kernel = GbKernel::new(params);
 
     // Self-energy terms (O(N), kept serial)
-    let mut energy = 0.0;
-    for i in 0..n {
-        let qi = q[i];
-        let self_energy = if no_salt {
-            dielectric_no_salt * qi * qi / born_radii[i]
-        } else {
-            -0.5 * qi * qi * (inv_ein - (-KSCALE * kappa * born_radii[i]).exp() * inv_eout)
-                / born_radii[i]
-        };
-        energy += self_energy;
-    }
+    let mut energy: f64 = (0..n)
+        .map(|i| kernel.self_energy(q[i], born_radii[i]))
+        .sum();
 
     // Cross terms (O(N²), parallelized over outer index)
     let cross_energy: f64 = (0..n)
         .into_par_iter()
         .map(|i| {
             let qi = q[i];
+            let ri = born_radii[i];
+            let pos_i = coords[i];
             let mut sum = 0.0;
             for j in (i + 1)..n {
-                let qj = q[j];
-
-                let dx = coords[i][0] - coords[j][0];
-                let dy = coords[i][1] - coords[j][1];
-                let dz = coords[i][2] - coords[j][2];
-                let r2 = dx * dx + dy * dy + dz * dz;
-
-                if r2 > cutoff_sq {
-                    continue;
-                }
-
-                let ri_rj = born_radii[i] * born_radii[j];
-                let f_gb = (r2 + ri_rj * (-r2 / (4.0 * ri_rj)).exp()).sqrt();
-
-                let pair_energy = if no_salt {
-                    dielectric_no_salt * qi * qj / f_gb
-                } else {
-                    -0.5 * qi * qj * (inv_ein - (-KSCALE * kappa * f_gb).exp() * inv_eout) / f_gb
-                };
-
-                sum += 2.0 * pair_energy;
+                sum += 2.0 * kernel.half_pair_energy(qi, q[j], ri, born_radii[j], pos_i, coords[j]);
             }
             sum
         })
         .sum();
     energy += cross_energy;
     COULOMB_KCAL_ANGSTROM * energy
+}
+
+/// Compute per-atom GB polar solvation energies (kcal/mol) given pre-computed Born radii.
+///
+/// Each atom `i` receives its full self-energy plus half of every pairwise GB
+/// interaction `(i, j)`, matching AMBER's `idecomp=1/2` GB decomposition. The
+/// sum of the returned vector equals `compute_gb_energy_from_radii` identically.
+pub(crate) fn compute_gb_per_atom_from_radii(
+    topology: &Topology,
+    coords: &[[f64; 3]],
+    params: &GbParams,
+    born_radii: &[f64],
+) -> Vec<f64> {
+    let n = topology.n_atoms();
+    let q = topology.charges();
+    let kernel = GbKernel::new(params);
+
+    (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let qi = q[i];
+            let ri = born_radii[i];
+            let pos_i = coords[i];
+            let mut sum = kernel.self_energy(qi, ri);
+
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                sum += kernel.half_pair_energy(qi, q[j], ri, born_radii[j], pos_i, coords[j]);
+            }
+
+            COULOMB_KCAL_ANGSTROM * sum
+        })
+        .collect()
 }
 
 pub fn compute_gb_energy(topology: &Topology, coords: &[[f64; 3]], params: &GbParams) -> GbEnergy {
@@ -381,5 +459,62 @@ mod tests {
             top.screen().iter().all(|&s| s >= 0.0),
             "All screen params should be non-negative"
         );
+    }
+
+    #[test]
+    fn test_per_atom_gb_sums_to_total_with_and_without_salt() {
+        use rst_core::topology::{Atom, LjTable, TopologyBuilder};
+
+        let mut b = TopologyBuilder::new("two atoms");
+        b.set_lj_table(LjTable::from_rmin_half_epsilon(&[(0.0, 0.0)]));
+        b.add_residue("DIM");
+        b.add_atom(Atom {
+            name: "A".into(),
+            amber_type: "A".into(),
+            lj_type: 0,
+            charge: 0.75,
+            atomic_number: 7,
+            mass: 14.0,
+            radius: 1.55,
+            screen: 0.79,
+        });
+        b.add_atom(Atom {
+            name: "B".into(),
+            amber_type: "B".into(),
+            lj_type: 0,
+            charge: -0.75,
+            atomic_number: 8,
+            mass: 16.0,
+            radius: 1.50,
+            screen: 0.85,
+        });
+        let top = b.build().unwrap();
+        let coords = [[0.0, 0.0, 0.0], [2.8, 0.0, 0.0]];
+
+        for salt in [0.0, 0.15] {
+            let params = GbParams {
+                salt_concentration: salt,
+                ..Default::default()
+            };
+            let gb = compute_gb_energy(&top, &coords, &params);
+            let per_atom = compute_gb_per_atom_from_radii(&top, &coords, &params, &gb.born_radii);
+            let sum: f64 = per_atom.iter().sum();
+            assert!(
+                (sum - gb.total).abs() < 1e-10,
+                "salt={salt}: per-atom sum {sum} != total {}",
+                gb.total
+            );
+        }
+
+        // Pair beyond rgbmax + sj should be skipped by rgbmax truncation, leaving isolated rho.
+        let far_coords = [[0.0, 0.0, 0.0], [30.0, 0.0, 0.0]];
+        let params = GbParams {
+            rgbmax: 25.0,
+            offset: 0.09,
+            ..Default::default()
+        };
+        let radii = compute_born_radii(&top, &far_coords, &params);
+        assert!((radii[0] - (1.55 - 0.09)).abs() < 1e-12);
+        assert!((radii[1] - (1.50 - 0.09)).abs() < 1e-12);
     }
 }

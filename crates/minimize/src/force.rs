@@ -164,7 +164,8 @@ impl ForceContext {
         Self::with_restraints(topology, positions, box_dims, cutoff, None)
     }
 
-    pub(crate) fn with_restraints(
+    /// Create a new force evaluation context with optional positional restraints.
+    pub fn with_restraints(
         topology: &Topology,
         positions: &[[f64; 3]],
         box_dims: Option<[f64; 3]>,

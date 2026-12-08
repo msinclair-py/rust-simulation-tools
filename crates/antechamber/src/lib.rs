@@ -82,12 +82,11 @@ pub fn run_antechamber(
     );
     let rings = graph.find_rings(9);
 
-    // Store ring membership
+    // Store ring membership (keep multiplicity so rules like `1RG6` can distinguish
+    // single-ring atoms such as biphenyl from fused bridgeheads such as naphthalene).
     for ring in &rings {
         for &atom_idx in &ring.atoms {
-            if !mol.atoms[atom_idx].ring_sizes.contains(&ring.atoms.len()) {
-                mol.atoms[atom_idx].ring_sizes.push(ring.atoms.len());
-            }
+            mol.atoms[atom_idx].ring_sizes.push(ring.atoms.len());
         }
         for i in 0..ring.atoms.len() {
             let a1 = ring.atoms[i];
