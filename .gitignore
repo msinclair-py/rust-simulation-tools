@@ -10,3 +10,7 @@ mmpbsa_test/
 
 # Python bytecode
 __pycache__/
+
+# Documentation build artifacts
+site/
+.cache/
