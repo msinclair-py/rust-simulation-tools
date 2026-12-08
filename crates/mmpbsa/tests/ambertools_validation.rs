@@ -290,15 +290,58 @@ fn parse_mmpbsa_section(text: &str, header: &str) -> MmpbsaSection {
     section
 }
 
+fn parse_sander_timer_ms(mdout: &str, key: &str) -> Option<f64> {
+    for line in mdout.lines() {
+        if let Some(idx) = line.find(key) {
+            let rest = &line[idx + key.len()..];
+            if let Some(tok) = rest.split_whitespace().next() {
+                if let Ok(secs) = tok.parse::<f64>() {
+                    return Some(secs * 1000.0);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse `sander`'s internal compute timer (`|    Runmd Time` in seconds,
+/// falling back to `Force time` if absent) and convert to milliseconds.
+fn parse_sander_kernel_ms(mdout: &str) -> Option<f64> {
+    parse_sander_timer_ms(mdout, "Runmd Time")
+        .or_else(|| parse_sander_timer_ms(mdout, "Force time"))
+}
+
+/// Sum `sander` internal `Runmd Time` across all `_MMPBSA_*.mdout*` files in `dir`.
+fn sum_mmpbsa_mdout_kernel_ms(dir: &Path) -> Option<f64> {
+    let mut total_ms = 0.0_f64;
+    let mut found_any = false;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("_MMPBSA_") && name.contains(".mdout") {
+            if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                if let Some(ms) = parse_sander_kernel_ms(&text) {
+                    total_ms += ms;
+                    found_any = true;
+                }
+            }
+        }
+    }
+    found_any.then_some(total_ms)
+}
+
 /// Run `MMPBSA.py` on a complex fixture with the given input file contents and return
-/// `(FINAL_RESULTS_MMPBSA.dat, Option<FINAL_DECOMP_MMPBSA.dat>)`.
+/// `(FINAL_RESULTS_MMPBSA.dat, Option<FINAL_DECOMP_MMPBSA.dat>, Option<amber_kernel_ms>)`.
 fn run_mmpbsa(
     mmpbsa_py: &Path,
     fixture_dir: &Path,
     scratch_name: &str,
     mmpbsa_in: &str,
     with_decomp: bool,
-) -> (String, Option<String>) {
+) -> (String, Option<String>, Option<f64>) {
     let dir = scratch_dir(scratch_name);
     let amberhome = amberhome_for(mmpbsa_py);
     std::fs::write(dir.join("mmpbsa.in"), mmpbsa_in).unwrap();
@@ -339,8 +382,9 @@ fn run_mmpbsa(
     } else {
         None
     };
+    let kernel_ms = sum_mmpbsa_mdout_kernel_ms(&dir);
     let _ = std::fs::remove_dir_all(&dir);
-    (results, decomp)
+    (results, decomp, kernel_ms)
 }
 
 fn write_validation_json(filename: &str, json: &str) {
@@ -352,11 +396,31 @@ fn write_validation_json(filename: &str, json: &str) {
     std::fs::write(dir.join(filename), json).expect("write mmpbsa validation JSON");
 }
 
-fn write_timing_json(filename: &str, label: &str, rst_ms: f64, amber_ms: f64) {
+fn write_timing_json(
+    filename: &str,
+    label: &str,
+    rst_ms: f64,
+    amber_ms: f64,
+    amber_kernel_ms: Option<f64>,
+) {
+    let kernel_str = match amber_kernel_ms {
+        Some(v) if v.is_finite() => format!("{v:.3}"),
+        _ => "null".to_string(),
+    };
     let json = format!(
-        "{{\n  \"label\": {label:?},\n  \"rst_ms\": {rst_ms:.3},\n  \"amber_ms\": {amber_ms:.3}\n}}\n"
+        "{{\n  \"label\": {label:?},\n  \"rst_ms\": {rst_ms:.3},\n  \"amber_ms\": {amber_ms:.3},\n  \"amber_kernel_ms\": {kernel_str}\n}}\n"
     );
     write_validation_json(filename, &json);
+}
+
+#[test]
+fn parse_sander_kernel_ms_reads_runmd_and_fallback() {
+    let sample = "|    Runmd Time                 0.02 (32.68% of Total)\n";
+    assert!((parse_sander_kernel_ms(sample).unwrap() - 20.0).abs() < 1e-9);
+    let zero = "|    Runmd Time                 0.00 ( 0.00% of Total)\n";
+    assert!((parse_sander_kernel_ms(zero).unwrap() - 0.0).abs() < 1e-9);
+    let fallback = "|    Force time                 0.15 (75.00% of Total)\n";
+    assert!((parse_sander_kernel_ms(fallback).unwrap() - 150.0).abs() < 1e-9);
 }
 
 fn write_json_f64_array(out: &mut String, vals: &[f64]) {
@@ -387,6 +451,8 @@ fn effective_born_radii_audit_against_sander() {
     let mut born_json_cases: Vec<String> = Vec::new();
     let mut rst_ms = 0.0_f64;
     let mut amber_ms = 0.0_f64;
+    let mut amber_kernel_ms = 0.0_f64;
+    let mut found_kernel = false;
 
     for (igb, model) in [(2, GbModel::ObcI), (5, GbModel::ObcII)] {
         for saltcon in [0.0, 0.15] {
@@ -422,6 +488,10 @@ fn effective_born_radii_audit_against_sander() {
                 .expect("run sander");
             amber_ms += t_amber.elapsed().as_secs_f64() * 1000.0;
             let out = std::fs::read_to_string(dir.join("gb.out")).unwrap_or_default();
+            if let Some(k_ms) = parse_sander_kernel_ms(&out) {
+                amber_kernel_ms += k_ms;
+                found_kernel = true;
+            }
             assert!(
                 status.success(),
                 "sander failed for igb={igb}, saltcon={saltcon}:\n{out}"
@@ -514,6 +584,7 @@ fn effective_born_radii_audit_against_sander() {
             "GB + Born Radii (5,757 atoms, 4 runs)",
             rst_ms,
             amber_ms,
+            found_kernel.then_some(amber_kernel_ms),
         );
     }
 }
@@ -528,6 +599,8 @@ fn multi_complex_mmgbsa_validation_against_mmpbsa_py() {
     let mut gb_json_cases: Vec<String> = Vec::new();
     let mut rst_ms = 0.0_f64;
     let mut amber_ms = 0.0_f64;
+    let mut amber_kernel_ms = 0.0_f64;
+    let mut found_kernel = false;
 
     for fix in COMPLEXES {
         let fdir = complexes_dir().join(fix.name);
@@ -541,7 +614,7 @@ fn multi_complex_mmgbsa_validation_against_mmpbsa_py() {
             for saltcon in [0.0, 0.15] {
                 let mmpbsa_in = format!(
                     "&general\n\
-                     startframe=1, endframe=1, interval=1, verbose=2, keep_files=0, use_sander=1, netcdf=1,\n\
+                     startframe=1, endframe=1, interval=1, verbose=2, keep_files=2, use_sander=1, netcdf=1,\n\
                      /\n\
                      &gb\n\
                      igb={igb}, saltcon={saltcon},\n\
@@ -549,8 +622,12 @@ fn multi_complex_mmgbsa_validation_against_mmpbsa_py() {
                 );
                 let tag = format!("gb_{}_igb{igb}_salt{}", fix.name, (saltcon * 100.0) as u32);
                 let t_amber = Instant::now();
-                let (out, _) = run_mmpbsa(&mmpbsa_py, &fdir, &tag, &mmpbsa_in, false);
+                let (out, _, k_ms) = run_mmpbsa(&mmpbsa_py, &fdir, &tag, &mmpbsa_in, false);
                 amber_ms += t_amber.elapsed().as_secs_f64() * 1000.0;
+                if let Some(ms) = k_ms {
+                    amber_kernel_ms += ms;
+                    found_kernel = true;
+                }
                 let amber = parse_mmpbsa_section(&out, "GENERALIZED BORN:");
 
                 // MMPBSA.py uses extdiel=80.0 by default for GB (unlike sander's 78.3 default).
@@ -681,6 +758,7 @@ fn multi_complex_mmgbsa_validation_against_mmpbsa_py() {
             "MM-GBSA (3 complexes × 4 configs)",
             rst_ms,
             amber_ms,
+            found_kernel.then_some(amber_kernel_ms),
         );
     }
 }
@@ -695,6 +773,8 @@ fn multi_complex_mmpbsa_validation_against_mmpbsa_py() {
     let mut pb_json_cases: Vec<String> = Vec::new();
     let mut rst_ms = 0.0_f64;
     let mut amber_ms = 0.0_f64;
+    let mut amber_kernel_ms = 0.0_f64;
+    let mut found_kernel = false;
 
     for fix in COMPLEXES {
         let fdir = complexes_dir().join(fix.name);
@@ -707,7 +787,7 @@ fn multi_complex_mmpbsa_validation_against_mmpbsa_py() {
         for saltcon in [0.0, 0.15] {
             let mmpbsa_in = format!(
                 "&general\n\
-                 startframe=1, endframe=1, interval=1, verbose=2, keep_files=0, use_sander=1, netcdf=1,\n\
+                 startframe=1, endframe=1, interval=1, verbose=2, keep_files=2, use_sander=1, netcdf=1,\n\
                  /\n\
                  &pb\n\
                  ipb=2, istrng={saltcon}, indi=1.0, exdi=80.0,\n\
@@ -716,8 +796,12 @@ fn multi_complex_mmpbsa_validation_against_mmpbsa_py() {
             );
             let tag = format!("pb_{}_salt{}", fix.name, (saltcon * 100.0) as u32);
             let t_amber = Instant::now();
-            let (out, _) = run_mmpbsa(&mmpbsa_py, &fdir, &tag, &mmpbsa_in, false);
+            let (out, _, k_ms) = run_mmpbsa(&mmpbsa_py, &fdir, &tag, &mmpbsa_in, false);
             amber_ms += t_amber.elapsed().as_secs_f64() * 1000.0;
+            if let Some(ms) = k_ms {
+                amber_kernel_ms += ms;
+                found_kernel = true;
+            }
             let amber = parse_mmpbsa_section(&out, "POISSON BOLTZMANN:");
 
             let pb_params = PbParams {
@@ -876,6 +960,7 @@ fn multi_complex_mmpbsa_validation_against_mmpbsa_py() {
             "MM-PBSA (3 complexes × 2 configs)",
             rst_ms,
             amber_ms,
+            found_kernel.then_some(amber_kernel_ms),
         );
     }
 }
@@ -1007,6 +1092,8 @@ fn per_residue_decomposition_validation_against_mmpbsa_py() {
     let mut decomp_json_cases: Vec<String> = Vec::new();
     let mut rst_ms = 0.0_f64;
     let mut amber_ms = 0.0_f64;
+    let mut amber_kernel_ms = 0.0_f64;
+    let mut found_kernel = false;
 
     for fix in COMPLEXES {
         let fdir = complexes_dir().join(fix.name);
@@ -1050,7 +1137,7 @@ fn per_residue_decomposition_validation_against_mmpbsa_py() {
         for idecomp in [1, 2] {
             let mmpbsa_in = format!(
                 "&general\n\
-                 startframe=1, endframe=1, interval=1, verbose=2, keep_files=0, use_sander=1, netcdf=1,\n\
+                 startframe=1, endframe=1, interval=1, verbose=2, keep_files=2, use_sander=1, netcdf=1,\n\
                  /\n\
                  &gb\n\
                  igb=2, saltcon=0.15,\n\
@@ -1061,8 +1148,12 @@ fn per_residue_decomposition_validation_against_mmpbsa_py() {
             );
             let tag = format!("decomp_{}_idecomp{idecomp}", fix.name);
             let t_amber = Instant::now();
-            let (_, decomp_txt) = run_mmpbsa(&mmpbsa_py, &fdir, &tag, &mmpbsa_in, true);
+            let (_, decomp_txt, k_ms) = run_mmpbsa(&mmpbsa_py, &fdir, &tag, &mmpbsa_in, true);
             amber_ms += t_amber.elapsed().as_secs_f64() * 1000.0;
+            if let Some(ms) = k_ms {
+                amber_kernel_ms += ms;
+                found_kernel = true;
+            }
             let amber_rows = parse_mmpbsa_gb_decomp(&decomp_txt.unwrap());
             assert_eq!(amber_rows.len(), n_res);
 
@@ -1173,6 +1264,7 @@ fn per_residue_decomposition_validation_against_mmpbsa_py() {
             "Per-Residue Decomp (3 complexes × 2 modes)",
             rst_ms,
             amber_ms,
+            found_kernel.then_some(amber_kernel_ms),
         );
     }
 }

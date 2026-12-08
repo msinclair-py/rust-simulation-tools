@@ -389,15 +389,47 @@ fn export_forces_json(filename: &str, label: &str, rst: &[[f64; 3]], sander: &[[
     std::fs::write(dir.join(filename), out).expect("write forces validation JSON");
 }
 
-fn export_timing_json(filename: &str, label: &str, n_atoms: usize, rst_ms: f64, amber_ms: f64) {
+fn parse_sander_timer_ms(mdout: &str, key: &str) -> Option<f64> {
+    for line in mdout.lines() {
+        if let Some(idx) = line.find(key) {
+            let rest = &line[idx + key.len()..];
+            if let Some(tok) = rest.split_whitespace().next() {
+                if let Ok(secs) = tok.parse::<f64>() {
+                    return Some(secs * 1000.0);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse `sander`'s internal compute timer from `mdout` (`|    Runmd Time` in seconds,
+/// falling back to `Force time` if absent) and convert to milliseconds.
+fn parse_sander_kernel_ms(mdout: &str) -> Option<f64> {
+    parse_sander_timer_ms(mdout, "Runmd Time")
+        .or_else(|| parse_sander_timer_ms(mdout, "Force time"))
+}
+
+fn export_timing_json(
+    filename: &str,
+    label: &str,
+    n_atoms: usize,
+    rst_ms: f64,
+    amber_ms: f64,
+    amber_kernel_ms: Option<f64>,
+) {
     let Some(dir) = std::env::var_os("RST_VALIDATION_OUT") else {
         return;
     };
     let dir = PathBuf::from(dir);
     std::fs::create_dir_all(&dir).expect("create RST_VALIDATION_OUT directory");
 
+    let kernel_str = match amber_kernel_ms {
+        Some(v) if v.is_finite() => format!("{v:.3}"),
+        _ => "null".to_string(),
+    };
     let json = format!(
-        "{{\n  \"label\": {label:?},\n  \"n_atoms\": {n_atoms},\n  \"rst_ms\": {rst_ms:.3},\n  \"amber_ms\": {amber_ms:.3}\n}}\n"
+        "{{\n  \"label\": {label:?},\n  \"n_atoms\": {n_atoms},\n  \"rst_ms\": {rst_ms:.3},\n  \"amber_ms\": {amber_ms:.3},\n  \"amber_kernel_ms\": {kernel_str}\n}}\n"
     );
     std::fs::write(dir.join(filename), json).expect("write timing JSON");
 }
@@ -441,6 +473,20 @@ fn assert_forces_match(
 // ============================================================================
 // Pure unit tests (run without AmberTools)
 // ============================================================================
+
+#[test]
+fn parse_sander_kernel_ms_reads_runmd_and_fallback() {
+    let sample_runmd = "\
+|    Setup wallclock           0 seconds
+|    Runmd Time                 0.02 (32.68% of Total)
+|    Force time                 0.01 (16.34% of Total)
+";
+    assert!((parse_sander_kernel_ms(sample_runmd).unwrap() - 20.0).abs() < 1e-9);
+
+    let sample_force_only = "|    Force time                 0.05 (50.00% of Total)\n";
+    assert!((parse_sander_kernel_ms(sample_force_only).unwrap() - 50.0).abs() < 1e-9);
+    assert!(parse_sander_kernel_ms("no timers").is_none());
+}
 
 #[test]
 fn parse_forcedump_reads_fortran_scientific_format() {
@@ -965,12 +1011,15 @@ fn sander_minimization_parity_clashing_gaff2_ligand() {
         "imin=1, ntmin=1, maxcyc=1000, ncyc=200, drms=0.01, ntb=0, cut=999.0, igb=0, ntpr=10, ntxo=1",
     );
     let amber_ms = t_amber.elapsed().as_secs_f64() * 1000.0;
+    let min_out = std::fs::read_to_string(scratch.path().join("min.out")).unwrap_or_default();
+    let amber_kernel_ms = parse_sander_kernel_ms(&min_out);
     export_timing_json(
         "timing_min_ligand.json",
         "Minimization: GAFF2 Ligand (21 atoms)",
         top.n_atoms(),
         rst_ms,
         amber_ms,
+        amber_kernel_ms,
     );
     let mut f_sander = vec![[0.0; 3]; sander_min.n_atoms()];
     let e_sander = ctx0
@@ -1090,12 +1139,15 @@ fn sander_minimization_parity_clashing_ff19sb_peptide() {
         "imin=1, ntmin=1, maxcyc=1000, ncyc=250, drms=0.05, ntb=0, cut=999.0, igb=0, ntpr=10, ntxo=1",
     );
     let amber_ms = t_amber.elapsed().as_secs_f64() * 1000.0;
+    let min_out = std::fs::read_to_string(scratch.path().join("min.out")).unwrap_or_default();
+    let amber_kernel_ms = parse_sander_kernel_ms(&min_out);
     export_timing_json(
         "timing_min_peptide.json",
         "Minimization: ff19SB Peptide (106 atoms)",
         top.n_atoms(),
         rst_ms,
         amber_ms,
+        amber_kernel_ms,
     );
     let mut f_sander = vec![[0.0; 3]; sander_min.n_atoms()];
     let e_sander = ctx

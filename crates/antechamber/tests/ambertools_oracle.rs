@@ -113,7 +113,8 @@ fn scratch_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// Run `sqm` single-point (`maxcyc=0`) on exact input coordinates and parse Mulliken charges.
+/// Run `sqm` single-point (`maxcyc=0`) on exact input coordinates and return
+/// `(mulliken_charges, sqm_elapsed_ms)`.
 fn run_sqm_single_point(
     sqm: &Path,
     dir: &Path,
@@ -121,7 +122,7 @@ fn run_sqm_single_point(
     elements: &[String],
     coords: &[[f64; 3]],
     net_charge: i32,
-) -> Result<Vec<f64>, String> {
+) -> Result<(Vec<f64>, f64), String> {
     let mut input = format!(
         "Single-point AM1 Mulliken charges\n &qmmm\n  qm_theory='AM1', maxcyc=0,\n  scfconv=1.d-10, ndiis_attempts=700, qmcharge={net_charge},\n /\n"
     );
@@ -138,11 +139,13 @@ fn run_sqm_single_point(
     let out_path = dir.join("sqm_sp.out");
     std::fs::write(&in_path, input).map_err(|e| format!("write sqm_sp.in: {e}"))?;
 
+    let t_sqm = Instant::now();
     let output = Command::new(sqm)
         .current_dir(dir)
         .args(["-O", "-i", "sqm_sp.in", "-o", "sqm_sp.out"])
         .output()
         .map_err(|e| format!("spawn sqm: {e}"))?;
+    let sqm_ms = t_sqm.elapsed().as_secs_f64() * 1000.0;
 
     let out_text = std::fs::read_to_string(&out_path).unwrap_or_default();
     if !output.status.success() {
@@ -163,7 +166,8 @@ fn run_sqm_single_point(
         ));
     }
 
-    parse_sqm_mulliken_charges(&out_text, atomic_numbers.len())
+    let charges = parse_sqm_mulliken_charges(&out_text, atomic_numbers.len())?;
+    Ok((charges, sqm_ms))
 }
 
 fn parse_sqm_mulliken_charges(text: &str, expected_atoms: usize) -> Result<Vec<f64>, String> {
@@ -383,6 +387,7 @@ struct LigandReport {
     amber_bcc_sp: Vec<f64>,
     amber_bcc_opt: Vec<f64>,
     rst_ms: f64,
+    amber_sqm_ms: f64,
     amber_sp_ms: f64,
     amber_opt_ms: f64,
     fatal_error: Option<String>,
@@ -422,6 +427,7 @@ fn evaluate_ligand(entry: &LigandEntry, antechamber: &Path, sqm: &Path) -> Ligan
         amber_bcc_sp: Vec::new(),
         amber_bcc_opt: Vec::new(),
         rst_ms: f64::NAN,
+        amber_sqm_ms: f64::NAN,
         amber_sp_ms: f64::NAN,
         amber_opt_ms: f64::NAN,
         fatal_error: None,
@@ -479,7 +485,10 @@ fn evaluate_ligand(entry: &LigandEntry, antechamber: &Path, sqm: &Path) -> Ligan
         &coords,
         entry.net_charge,
     ) {
-        Ok(q) => q,
+        Ok((q, sqm_ms)) => {
+            report.amber_sqm_ms = sqm_ms;
+            q
+        }
         Err(e) => {
             let _ = std::fs::remove_dir_all(&dir_sqm);
             report.fatal_error = Some(format!("sqm single-point failed: {e}"));
@@ -709,6 +718,11 @@ fn export_am1bcc_timing_json(filename: &str, reports: &[LigandReport]) {
         .filter(|r| r.rst_ms.is_finite())
         .map(|r| r.rst_ms)
         .sum();
+    let total_amber_sqm_ms: f64 = reports
+        .iter()
+        .filter(|r| r.amber_sqm_ms.is_finite())
+        .map(|r| r.amber_sqm_ms)
+        .sum();
     let total_amber_sp_ms: f64 = reports
         .iter()
         .filter(|r| r.amber_sp_ms.is_finite())
@@ -727,6 +741,7 @@ fn export_am1bcc_timing_json(filename: &str, reports: &[LigandReport]) {
         reports.len()
     );
     let _ = writeln!(out, "  \"rst_ms\": {total_rst_ms:.3},");
+    let _ = writeln!(out, "  \"total_amber_sqm_ms\": {total_amber_sqm_ms:.3},");
     let _ = writeln!(out, "  \"amber_sp_ms\": {total_amber_sp_ms:.3},");
     let _ = writeln!(out, "  \"amber_opt_ms\": {total_amber_opt_ms:.3},");
     out.push_str("  \"ligands\": [\n");
@@ -742,6 +757,8 @@ fn export_am1bcc_timing_json(filename: &str, reports: &[LigandReport]) {
             r.n_atoms
         );
         write_json_f64(&mut out, r.rst_ms);
+        out.push_str(", \"amber_sqm_ms\": ");
+        write_json_f64(&mut out, r.amber_sqm_ms);
         out.push_str(", \"amber_sp_ms\": ");
         write_json_f64(&mut out, r.amber_sp_ms);
         out.push_str(", \"amber_opt_ms\": ");

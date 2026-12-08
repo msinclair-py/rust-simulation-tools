@@ -4,6 +4,8 @@
 //! Skips when `cpptraj` is not on `PATH`, unless `RST_REQUIRE_AMBERTOOLS` is set
 //! (CI sets it so the check can never silently pass).
 
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -32,8 +34,8 @@ fn cpptraj() -> Option<PathBuf> {
     found
 }
 
-/// Run `cpptraj` with the given input script inside `dir`.
-fn run_cpptraj(cpptraj: &Path, dir: &Path, script: &str) {
+/// Run `cpptraj` with the given input script inside `dir`, returning stdout.
+fn run_cpptraj(cpptraj: &Path, dir: &Path, script: &str) -> String {
     let script_path = dir.join("cpptraj.in");
     std::fs::write(&script_path, script).expect("write cpptraj script");
     let output = Command::new(cpptraj)
@@ -41,13 +43,33 @@ fn run_cpptraj(cpptraj: &Path, dir: &Path, script: &str) {
         .args(["-i", "cpptraj.in"])
         .output()
         .expect("spawn cpptraj");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
         output.status.success(),
-        "cpptraj failed (status={}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        "cpptraj failed (status={}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    stdout
+}
+
+/// Parse `TIME: Trajectory Process : 0.1234 s ( 45.67%)` from `cpptraj` stdout
+/// and convert seconds to milliseconds.
+fn parse_cpptraj_trajectory_process_ms(stdout: &str) -> Option<f64> {
+    for line in stdout.lines() {
+        if let Some(idx) = line.find("Trajectory Process") {
+            let after_key = &line[idx + "Trajectory Process".len()..];
+            if let Some(colon) = after_key.find(':') {
+                let after_colon = &after_key[colon + 1..];
+                if let Some(tok) = after_colon.split_whitespace().next() {
+                    if let Ok(secs) = tok.parse::<f64>() {
+                        return Some(secs * 1000.0);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn export_timing_json(filename: &str, label: &str, rst_ms: f64, amber_ms: f64) {
@@ -731,5 +753,269 @@ fn unwrap_dcd_matches_cpptraj_unwrap_and_autoimage() {
             if npt { None } else { Some(&cpp_unwrap) },
             1e-4,
         );
+    }
+}
+
+/// Write a standard little-endian CHARMM DCD trajectory with orthorhombic unit cells.
+fn write_charmm_dcd(
+    path: &Path,
+    frames: &[Vec<[f64; 3]>],
+    boxes: &[[f64; 3]],
+) -> std::io::Result<()> {
+    assert_eq!(frames.len(), boxes.len());
+    assert!(!frames.is_empty());
+    let n_frames = frames.len();
+    let n_atoms = frames[0].len();
+
+    let mut w = BufWriter::new(File::create(path)?);
+
+    // Block 1: 84-byte CHARMM DCD header
+    w.write_all(&84i32.to_le_bytes())?;
+    w.write_all(b"CORD")?;
+    w.write_all(&(n_frames as i32).to_le_bytes())?; // n_frames
+    w.write_all(&1i32.to_le_bytes())?; // start_timestep
+    w.write_all(&1i32.to_le_bytes())?; // timestep_interval
+    w.write_all(&(n_frames as i32).to_le_bytes())?; // n_timesteps
+    for _ in 0..5 {
+        w.write_all(&0i32.to_le_bytes())?; // unused + n_fixed
+    }
+    w.write_all(&1.0f32.to_le_bytes())?; // timestep (AKMA)
+    w.write_all(&1i32.to_le_bytes())?; // has_unit_cell = 1
+    for _ in 0..8 {
+        w.write_all(&0i32.to_le_bytes())?; // padding
+    }
+    w.write_all(&24i32.to_le_bytes())?; // CHARMM version 24
+    w.write_all(&84i32.to_le_bytes())?;
+
+    // Block 2: Title block (1 × 80-byte title)
+    let title_block_size = 4i32 + 80i32;
+    w.write_all(&title_block_size.to_le_bytes())?;
+    w.write_all(&1i32.to_le_bytes())?;
+    let mut title = [b' '; 80];
+    let text = b"REMARKS rst-core cpptraj throughput benchmark";
+    title[..text.len()].copy_from_slice(text);
+    w.write_all(&title)?;
+    w.write_all(&title_block_size.to_le_bytes())?;
+
+    // Block 3: Number of atoms
+    w.write_all(&4i32.to_le_bytes())?;
+    w.write_all(&(n_atoms as i32).to_le_bytes())?;
+    w.write_all(&4i32.to_le_bytes())?;
+
+    let coord_block_bytes = (n_atoms * 4) as i32;
+    for (frame, box_dims) in frames.iter().zip(boxes.iter()) {
+        assert_eq!(frame.len(), n_atoms);
+        // Unit cell block: 6 × f64 = 48 bytes (a, gamma, b, beta, alpha, c)
+        w.write_all(&48i32.to_le_bytes())?;
+        for &val in &[box_dims[0], 90.0, box_dims[1], 90.0, 90.0, box_dims[2]] {
+            w.write_all(&val.to_le_bytes())?;
+        }
+        w.write_all(&48i32.to_le_bytes())?;
+
+        // X, Y, Z coordinate blocks (f32)
+        for dim in 0..3 {
+            w.write_all(&coord_block_bytes.to_le_bytes())?;
+            for pos in frame {
+                w.write_all(&(pos[dim] as f32).to_le_bytes())?;
+            }
+            w.write_all(&coord_block_bytes.to_le_bytes())?;
+        }
+    }
+    w.flush()
+}
+
+/// Build a periodic orthorhombic topology with `n_mols` linear 4-atom molecules
+/// (`4 * n_mols` total atoms).
+fn throughput_topology(n_mols: usize, box_dims: [f64; 3]) -> Topology {
+    let mut b = TopologyBuilder::new("cpptraj_throughput_sys");
+    b.set_lj_table(LjTable::from_rmin_half_epsilon(&[(1.7, 0.1)]));
+    let bt = b.add_bond_type(BondType { k: 300.0, r0: 1.5 });
+
+    for m in 0..n_mols {
+        b.add_residue("MOL");
+        let base = m * 4;
+        for k in 0..4 {
+            b.add_atom(Atom {
+                name: format!("C{}", k + 1),
+                amber_type: "CT".into(),
+                lj_type: 0,
+                charge: 0.0,
+                atomic_number: 6,
+                mass: 12.01,
+                radius: 1.7,
+                screen: 0.72,
+            });
+        }
+        b.add_bond(Bond {
+            i: base,
+            j: base + 1,
+            ty: bt,
+        });
+        b.add_bond(Bond {
+            i: base + 1,
+            j: base + 2,
+            ty: bt,
+        });
+        b.add_bond(Bond {
+            i: base + 2,
+            j: base + 3,
+            ty: bt,
+        });
+    }
+
+    b.set_box(Some(BoxInfo {
+        beta: 90.0,
+        dimensions: box_dims,
+        last_solute_residue: n_mols,
+        atoms_per_molecule: vec![4; n_mols],
+        first_solvent_molecule: n_mols + 1,
+        num_extra_points: 0,
+    }));
+
+    b.build().expect("build throughput topology")
+}
+
+/// Generate a deterministic periodic orthorhombic trajectory for `n_mols` 4-atom
+/// molecules with smooth drift across periodic boundaries.
+fn synthetic_throughput_trajectory(
+    n_frames: usize,
+    n_mols: usize,
+    box_dims: [f64; 3],
+) -> (Vec<Vec<[f64; 3]>>, Vec<[f64; 3]>) {
+    let mol_rel: [[f64; 3]; 4] = [
+        [0.00, 0.00, 0.00],
+        [1.45, 0.25, 0.10],
+        [2.75, 0.90, 0.45],
+        [4.05, 1.35, 1.05],
+    ];
+    let n_atoms = n_mols * 4;
+    let boxes = vec![box_dims; n_frames];
+    let mut frames = Vec::with_capacity(n_frames);
+
+    for t in 0..n_frames {
+        let tf = t as f64;
+        let mut frame = Vec::with_capacity(n_atoms);
+        for m in 0..n_mols {
+            let mf = m as f64;
+            let origin = [
+                (mf * 3.7 + 0.65 * tf).rem_euclid(box_dims[0]),
+                (mf * 5.3 - 0.55 * tf).rem_euclid(box_dims[1]),
+                (mf * 7.1 + 0.45 * tf).rem_euclid(box_dims[2]),
+            ];
+            for (k, rel) in mol_rel.iter().enumerate() {
+                let phase = 0.05 * tf + 0.13 * mf + 0.7 * (k as f64);
+                frame.push([
+                    origin[0] + rel[0] + 0.05 * phase.sin(),
+                    origin[1] + rel[1] + 0.05 * phase.cos(),
+                    origin[2] + rel[2] + 0.05 * (phase * 1.3).sin(),
+                ]);
+            }
+        }
+        frames.push(frame);
+    }
+
+    (frames, boxes)
+}
+
+#[test]
+fn parse_cpptraj_trajectory_process_ms_reads_ambertools_format() {
+    let sample = "\
+TIME: Total execution time: 0.2701 seconds.
+TIME:\t\tTrajectory Process : 0.1234 s ( 45.67%)
+TIME:\t\tAction Setup       : 0.0010 s (  0.37%)
+";
+    let ms = parse_cpptraj_trajectory_process_ms(sample).expect("parse Trajectory Process");
+    assert!((ms - 123.4).abs() < 1e-9, "expected 123.4 ms, got {ms}");
+    assert!(parse_cpptraj_trajectory_process_ms("no timing lines here").is_none());
+}
+
+#[test]
+fn cpptraj_throughput_benchmark() {
+    let Some(cpptraj_bin) = cpptraj() else {
+        return;
+    };
+
+    const N_FRAMES: usize = 500;
+    const N_MOLS: usize = 250;
+    const N_ATOMS: usize = N_MOLS * 4;
+    let box_dims = [45.0, 45.0, 45.0];
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let topo = throughput_topology(N_MOLS, box_dims);
+    write_prmtop(&topo, &dir.path().join("sys.prmtop")).expect("write prmtop");
+
+    let (frames, boxes) = synthetic_throughput_trajectory(N_FRAMES, N_MOLS, box_dims);
+    let dcd_path = dir.path().join("traj.dcd");
+    write_charmm_dcd(&dcd_path, &frames, &boxes).expect("write traj.dcd");
+
+    // 1. Kabsch alignment: 500 frames × 1,000 atoms
+    let reference = frames[0].clone();
+    let all_indices: Vec<usize> = (0..N_ATOMS).collect();
+    let t_rst_kabsch = Instant::now();
+    let aligned = kabsch_align(&frames, &reference, &all_indices);
+    let rst_kabsch_ms = t_rst_kabsch.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(aligned.len(), N_FRAMES);
+
+    let script_kabsch = "\
+parm sys.prmtop
+trajin traj.dcd
+rms first @*
+run
+";
+    let t_amber_kabsch = Instant::now();
+    let stdout_kabsch = run_cpptraj(&cpptraj_bin, dir.path(), script_kabsch);
+    let amber_kabsch_e2e_ms = t_amber_kabsch.elapsed().as_secs_f64() * 1000.0;
+    let amber_kabsch_kernel_ms = parse_cpptraj_trajectory_process_ms(&stdout_kabsch)
+        .expect("cpptraj stdout missing TIME: Trajectory Process for rms");
+
+    // 2. PBC unwrapping: 500 frames × 1,000 atoms
+    let t_rst_unwrap = Instant::now();
+    let unwrapped = unwrap_system(&frames, &boxes, None, Some(&topo)).expect("unwrap_system");
+    let rst_unwrap_ms = t_rst_unwrap.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(unwrapped.len(), N_FRAMES);
+
+    let script_unwrap = "\
+parm sys.prmtop
+trajin traj.dcd
+unwrap
+run
+";
+    let t_amber_unwrap = Instant::now();
+    let stdout_unwrap = run_cpptraj(&cpptraj_bin, dir.path(), script_unwrap);
+    let amber_unwrap_e2e_ms = t_amber_unwrap.elapsed().as_secs_f64() * 1000.0;
+    let amber_unwrap_kernel_ms = parse_cpptraj_trajectory_process_ms(&stdout_unwrap)
+        .expect("cpptraj stdout missing TIME: Trajectory Process for unwrap");
+
+    eprintln!(
+        "cpptraj throughput ({N_FRAMES} frames x {N_ATOMS} atoms): \
+         kabsch rst={rst_kabsch_ms:.2} ms vs cpptraj kernel={amber_kabsch_kernel_ms:.2} ms (e2e={amber_kabsch_e2e_ms:.2} ms) | \
+         unwrap rst={rst_unwrap_ms:.2} ms vs cpptraj kernel={amber_unwrap_kernel_ms:.2} ms (e2e={amber_unwrap_e2e_ms:.2} ms)"
+    );
+
+    if let Some(out_dir) = std::env::var_os("RST_VALIDATION_OUT") {
+        let out_dir = PathBuf::from(out_dir);
+        std::fs::create_dir_all(&out_dir).expect("create RST_VALIDATION_OUT directory");
+        let json = format!(
+            "{{\n\
+               \"kabsch\": {{\n\
+                 \"label\": \"Kabsch Alignment ({N_FRAMES} frames × 1,000 atoms)\",\n\
+                 \"n_frames\": {N_FRAMES},\n\
+                 \"n_atoms\": {N_ATOMS},\n\
+                 \"rst_kernel_ms\": {rst_kabsch_ms:.3},\n\
+                 \"amber_kernel_ms\": {amber_kabsch_kernel_ms:.3},\n\
+                 \"amber_e2e_ms\": {amber_kabsch_e2e_ms:.3}\n\
+               }},\n\
+               \"unwrap\": {{\n\
+                 \"label\": \"PBC Unwrapping ({N_FRAMES} frames × 1,000 atoms)\",\n\
+                 \"n_frames\": {N_FRAMES},\n\
+                 \"n_atoms\": {N_ATOMS},\n\
+                 \"rst_kernel_ms\": {rst_unwrap_ms:.3},\n\
+                 \"amber_kernel_ms\": {amber_unwrap_kernel_ms:.3},\n\
+                 \"amber_e2e_ms\": {amber_unwrap_e2e_ms:.3}\n\
+               }}\n\
+             }}\n"
+        );
+        std::fs::write(out_dir.join("timing_cpptraj_throughput.json"), json)
+            .expect("write timing_cpptraj_throughput.json");
     }
 }

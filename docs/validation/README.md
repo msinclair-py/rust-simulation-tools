@@ -36,20 +36,36 @@ Automated differential validation of `rust-simulation-tools` against pinned **Am
 
 ## Computational Efficiency
 
-End-to-end wall-clock times (`--release` in-memory Rust vs AmberTools 26.0 CLI executables):
+### Kernel Compute Time
+
+Apples-to-apples internal compute kernels (`--release` Rust, with Rayon multi-threading on GB/PB, vs AmberTools internal timers):
+
+| Workflow | AmberTools Internal Timer | `rust-simulation-tools` (ms) | AmberTools 26.0 (ms) | Speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| AM1-BCC Parameterization vs direct sqm (66 ligands, maxcyc=0) | direct `sqm` (`maxcyc=0`) | `234.65` | `1,755.58` | **7.5×** |
+| Minimization: ff19SB Peptide (106 atoms) | `sander` `Runmd Time` | `48.36` | `70.00` | **1.4×** |
+| GB + Born Radii (5,757 atoms, 4 runs; Rayon) | `sander` `Runmd Time` | `162.73` | `3,200.00` | **19.7×** |
+| MM-PBSA (3 complexes × 2 configs; Rayon) | `sander` `Runmd Time` | `3,559.81` | `4,900.00` | **1.4×** |
+| Per-Residue Decomp (3 complexes × 2 modes; Rayon) | `sander` `Runmd Time` | `7.08` | `650.00` | **91.7×** |
+| Kabsch Alignment (500 frames × 1,000 atoms) | `cpptraj` `Trajectory Process` | `1.23` | `3.40` | **2.8×** |
+| PBC Unwrapping (500 frames × 1,000 atoms) | `cpptraj` `Trajectory Process` | `2.46` | `3.40` | **1.4×** |
+
+### End-to-End Pipeline Time
+
+Full end-to-end wall-clock pipeline time (`--release` in-memory Rust vs AmberTools 26.0 CLI executables including startup and file I/O):
 
 | Workflow | `rust-simulation-tools` (ms) | AmberTools 26.0 (ms) | Speedup |
 | :--- | ---: | ---: | ---: |
-| AM1-BCC Parameterization (66 ligands, maxcyc=0) | `246.42` | `14,162.16` | **57.5×** |
-| AM1-BCC Parameterization (66 ligands, default) | `246.42` | `40,297.16` | **164×** |
-| Minimization: GAFF2 Ligand (21 atoms) | `2.71` | `116.00` | **42.8×** |
-| Minimization: ff19SB Peptide (106 atoms) | `49.54` | `236.54` | **4.8×** |
-| GB + Born Radii (5,757 atoms, 4 runs) | `153.22` | `3,511.59` | **22.9×** |
-| MM-GBSA (3 complexes × 4 configs) | `20.50` | `12,115.32` | **591×** |
-| MM-PBSA (3 complexes × 2 configs) | `3,554.74` | `9,032.51` | **2.5×** |
-| Per-Residue Decomp (3 complexes × 2 modes) | `7.07` | `7,151.03` | **1,012×** |
-| Kabsch Alignment (5 frames × 2 masks) | `0.26` | `506.45` | **1,955×** |
-| PBC Unwrapping (12 frames × 4 cases) | `0.04` | `951.07` | **25,705×** |
+| AM1-BCC Parameterization (66 ligands, maxcyc=0) | `234.65` | `12,837.94` | **54.7×** |
+| AM1-BCC Parameterization (66 ligands, default) | `234.65` | `38,603.08` | **165×** |
+| Minimization: GAFF2 Ligand (21 atoms) | `2.46` | `80.72` | **32.8×** |
+| Minimization: ff19SB Peptide (106 atoms) | `48.36` | `216.95` | **4.5×** |
+| GB + Born Radii (5,757 atoms, 4 runs) | `162.73` | `3,504.31` | **21.5×** |
+| MM-GBSA (3 complexes × 4 configs) | `22.21` | `12,246.24` | **551×** |
+| MM-PBSA (3 complexes × 2 configs) | `3,559.81` | `9,138.81` | **2.6×** |
+| Per-Residue Decomp (3 complexes × 2 modes) | `7.08` | `7,221.33` | **1,019×** |
+| Kabsch Alignment (500 frames × 1,000 atoms) | `1.23` | `111.39` | **90.9×** |
+| PBC Unwrapping (500 frames × 1,000 atoms) | `2.46` | `99.97` | **40.6×** |
 
 ### 6. Computational Efficiency Comparison
 

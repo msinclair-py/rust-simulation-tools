@@ -942,20 +942,61 @@ def plot_performance(in_dir: Path, out_dir: Path) -> dict[str, Any] | None:
     gb = load_json(in_dir / "timing_mmpbsa_gb.json")
     pb = load_json(in_dir / "timing_mmpbsa_pb.json")
     decomp = load_json(in_dir / "timing_mmpbsa_decomp.json")
+    cpptraj_tp = load_json(in_dir / "timing_cpptraj_throughput.json")
     kabsch = load_json(in_dir / "timing_cpptraj_kabsch.json")
     unwrap = load_json(in_dir / "timing_cpptraj_unwrap.json")
 
     if all(
         x is None
-        for x in (am1bcc, min_lig, min_pep, born, gb, pb, decomp, kabsch, unwrap)
+        for x in (
+            am1bcc,
+            min_lig,
+            min_pep,
+            born,
+            gb,
+            pb,
+            decomp,
+            cpptraj_tp,
+            kabsch,
+            unwrap,
+        )
     ):
         return None
 
-    workflows: list[dict[str, Any]] = []
+    kernel_workflows: list[dict[str, Any]] = []
+    e2e_workflows: list[dict[str, Any]] = []
 
-    def add_workflow(short_label: str, full_label: str, rst_ms: float, amber_ms: float) -> None:
+    def positive_float(val: Any) -> float | None:
+        if val is None:
+            return None
+        f = float(val)
+        return f if math.isfinite(f) and f > 0.0 else None
+
+    def add_kernel(
+        short_label: str,
+        full_label: str,
+        timer_source: str,
+        rst_ms: float,
+        amber_ms: Any,
+    ) -> None:
+        amb = positive_float(amber_ms)
+        if amb is None:
+            return
+        speedup = amb / rst_ms if rst_ms > 0.0 else float("inf")
+        kernel_workflows.append(
+            {
+                "short_label": short_label,
+                "label": full_label,
+                "timer_source": timer_source,
+                "rst_ms": float(rst_ms),
+                "amber_ms": amb,
+                "speedup": float(speedup),
+            }
+        )
+
+    def add_e2e(short_label: str, full_label: str, rst_ms: float, amber_ms: float) -> None:
         speedup = amber_ms / rst_ms if rst_ms > 0.0 else float("inf")
-        workflows.append(
+        e2e_workflows.append(
             {
                 "short_label": short_label,
                 "label": full_label,
@@ -967,256 +1008,294 @@ def plot_performance(in_dir: Path, out_dir: Path) -> dict[str, Any] | None:
 
     if am1bcc is not None:
         n_lig = len(am1bcc.get("ligands", []))
-        add_workflow(
-            f"AM1-BCC SP ({n_lig} ligands)",
+        sqm_ms = am1bcc.get("total_amber_sqm_ms", am1bcc.get("amber_sqm_ms"))
+        add_kernel(
+            f"AM1-BCC vs sqm ({n_lig} lig)",
+            f"AM1-BCC Parameterization vs direct sqm ({n_lig} ligands, maxcyc=0)",
+            "direct `sqm` (`maxcyc=0`)",
+            float(am1bcc["rst_ms"]),
+            sqm_ms,
+        )
+        add_e2e(
+            f"AM1-BCC SP ({n_lig} lig)",
             f"AM1-BCC Parameterization ({n_lig} ligands, maxcyc=0)",
             float(am1bcc["rst_ms"]),
             float(am1bcc["amber_sp_ms"]),
         )
-        add_workflow(
-            f"AM1-BCC Opt ({n_lig} ligands)",
+        add_e2e(
+            f"AM1-BCC Opt ({n_lig} lig)",
             f"AM1-BCC Parameterization ({n_lig} ligands, default)",
             float(am1bcc["rst_ms"]),
             float(am1bcc["amber_opt_ms"]),
         )
     if min_lig is not None:
-        add_workflow(
+        add_kernel(
+            "Minimization: Ligand (21 at)",
+            str(min_lig.get("label", "Minimization: GAFF2 Ligand (21 atoms)")),
+            "`sander` `Runmd Time`",
+            float(min_lig["rst_ms"]),
+            min_lig.get("amber_kernel_ms"),
+        )
+        add_e2e(
             "Minimization: Ligand (21 at)",
             str(min_lig.get("label", "Minimization: GAFF2 Ligand (21 atoms)")),
             float(min_lig["rst_ms"]),
             float(min_lig["amber_ms"]),
         )
     if min_pep is not None:
-        add_workflow(
+        add_kernel(
+            "Minimization: Peptide (106 at)",
+            str(min_pep.get("label", "Minimization: ff19SB Peptide (106 atoms)")),
+            "`sander` `Runmd Time`",
+            float(min_pep["rst_ms"]),
+            min_pep.get("amber_kernel_ms"),
+        )
+        add_e2e(
             "Minimization: Peptide (106 at)",
             str(min_pep.get("label", "Minimization: ff19SB Peptide (106 atoms)")),
             float(min_pep["rst_ms"]),
             float(min_pep["amber_ms"]),
         )
     if born is not None:
-        add_workflow(
-            "GB + Born Radii (5,757 at)",
+        add_kernel(
+            "GB + Born Radii (5.8k at, Rayon)",
+            "GB + Born Radii (5,757 atoms, 4 runs; Rayon)",
+            "`sander` `Runmd Time`",
+            float(born["rst_ms"]),
+            born.get("amber_kernel_ms"),
+        )
+        add_e2e(
+            "GB + Born Radii (5.8k at)",
             str(born.get("label", "GB + Born Radii (5,757 atoms, 4 runs)")),
             float(born["rst_ms"]),
             float(born["amber_ms"]),
         )
     if gb is not None:
-        add_workflow(
+        add_kernel(
+            "MM-GBSA (3 × 4, Rayon)",
+            "MM-GBSA (3 complexes × 4 configs; Rayon)",
+            "`sander` `Runmd Time`",
+            float(gb["rst_ms"]),
+            gb.get("amber_kernel_ms"),
+        )
+        add_e2e(
             "MM-GBSA (3 complexes × 4)",
             str(gb.get("label", "MM-GBSA (3 complexes × 4 configs)")),
             float(gb["rst_ms"]),
             float(gb["amber_ms"]),
         )
     if pb is not None:
-        add_workflow(
+        add_kernel(
+            "MM-PBSA (3 × 2, Rayon)",
+            "MM-PBSA (3 complexes × 2 configs; Rayon)",
+            "`sander` `Runmd Time`",
+            float(pb["rst_ms"]),
+            pb.get("amber_kernel_ms"),
+        )
+        add_e2e(
             "MM-PBSA (3 complexes × 2)",
             str(pb.get("label", "MM-PBSA (3 complexes × 2 configs)")),
             float(pb["rst_ms"]),
             float(pb["amber_ms"]),
         )
     if decomp is not None:
-        add_workflow(
+        add_kernel(
+            "Per-Residue Decomp (3 × 2, Rayon)",
+            "Per-Residue Decomp (3 complexes × 2 modes; Rayon)",
+            "`sander` `Runmd Time`",
+            float(decomp["rst_ms"]),
+            decomp.get("amber_kernel_ms"),
+        )
+        add_e2e(
             "Per-Residue Decomp (3 × 2)",
             str(decomp.get("label", "Per-Residue Decomp (3 complexes × 2 modes)")),
             float(decomp["rst_ms"]),
             float(decomp["amber_ms"]),
         )
-    if kabsch is not None:
-        add_workflow(
-            "Kabsch Align (5 fr × 2)",
-            str(kabsch.get("label", "Kabsch Alignment (5 frames × 2 masks)")),
-            float(kabsch["rst_ms"]),
-            float(kabsch["amber_ms"]),
-        )
-    if unwrap is not None:
-        add_workflow(
-            "PBC Unwrap (12 fr × 4)",
-            str(unwrap.get("label", "PBC Unwrapping (12 frames × 4 cases)")),
-            float(unwrap["rst_ms"]),
-            float(unwrap["amber_ms"]),
-        )
-
-    fig, (ax1, ax2) = plt.subplots(
-        1, 2, figsize=(13.5, 5.4), gridspec_kw={"width_ratios": [1.3, 1.0]}
-    )
-
-    # Panel (a): Grouped horizontal bar chart on log-scale x-axis
-    if workflows:
-        y = np.arange(len(workflows), dtype=float)
-        bar_h = 0.36
-        floor_ms = 1e-3
-        rst_vals = np.array([max(w["rst_ms"], floor_ms) for w in workflows], dtype=float)
-        amb_vals = np.array([max(w["amber_ms"], floor_ms) for w in workflows], dtype=float)
-
-        ax1.barh(
-            y - bar_h / 2,
-            rst_vals,
-            height=bar_h,
-            color=BLUE,
-            edgecolor="white",
-            linewidth=0.5,
-            label="rust-simulation-tools (--release, in-memory)",
-            zorder=3,
-        )
-        ax1.barh(
-            y + bar_h / 2,
-            amb_vals,
-            height=bar_h,
-            color=VERMILION,
-            edgecolor="white",
-            linewidth=0.5,
-            label="AmberTools 26.0 (CLI)",
-            zorder=3,
-        )
-
-        ax1.set_xscale("log")
-        min_v = float(min(np.min(rst_vals), np.min(amb_vals)))
-        max_v = float(max(np.max(rst_vals), np.max(amb_vals)))
-        ax1.set_xlim(min_v * 0.4, max_v * 18.0)
-
-        for idx, w in enumerate(workflows):
-            spd = w["speedup"]
-            badge = fmt_speedup(spd)
-            faster = math.isfinite(spd) and spd >= 1.0
-            fg = GREEN if faster else VERMILION
-            bg = "#ECFDF5" if faster else "#FFF7ED"
-            ec = "#A7F3D0" if faster else "#FED7AA"
-            x_anchor = max(rst_vals[idx], amb_vals[idx]) * 1.28
-            ax1.text(
-                x_anchor,
-                y[idx],
-                badge,
-                va="center",
-                ha="left",
-                fontsize=8.2,
-                fontweight="bold",
-                family="monospace",
-                color=fg,
-                bbox={
-                    "boxstyle": "round,pad=0.22",
-                    "facecolor": bg,
-                    "edgecolor": ec,
-                    "linewidth": 0.75,
-                },
-                zorder=5,
+    if cpptraj_tp is not None:
+        if "kabsch" in cpptraj_tp:
+            kb = cpptraj_tp["kabsch"]
+            add_kernel(
+                "Kabsch Align (500 fr × 1k at)",
+                str(kb.get("label", "Kabsch Alignment (500 frames × 1,000 atoms)")),
+                "`cpptraj` `Trajectory Process`",
+                float(kb["rst_kernel_ms"]),
+                kb.get("amber_kernel_ms"),
+            )
+            add_e2e(
+                "Kabsch Align (500 fr × 1k at)",
+                str(kb.get("label", "Kabsch Alignment (500 frames × 1,000 atoms)")),
+                float(kb["rst_kernel_ms"]),
+                float(kb["amber_e2e_ms"]),
+            )
+        if "unwrap" in cpptraj_tp:
+            uw = cpptraj_tp["unwrap"]
+            add_kernel(
+                "PBC Unwrap (500 fr × 1k at)",
+                str(uw.get("label", "PBC Unwrapping (500 frames × 1,000 atoms)")),
+                "`cpptraj` `Trajectory Process`",
+                float(uw["rst_kernel_ms"]),
+                uw.get("amber_kernel_ms"),
+            )
+            add_e2e(
+                "PBC Unwrap (500 fr × 1k at)",
+                str(uw.get("label", "PBC Unwrapping (500 frames × 1,000 atoms)")),
+                float(uw["rst_kernel_ms"]),
+                float(uw["amber_e2e_ms"]),
+            )
+    else:
+        if kabsch is not None:
+            add_e2e(
+                "Kabsch Align (5 fr × 2)",
+                str(kabsch.get("label", "Kabsch Alignment (5 frames × 2 masks)")),
+                float(kabsch["rst_ms"]),
+                float(kabsch["amber_ms"]),
+            )
+        if unwrap is not None:
+            add_e2e(
+                "PBC Unwrap (12 fr × 4)",
+                str(unwrap.get("label", "PBC Unwrapping (12 frames × 4 cases)")),
+                float(unwrap["rst_ms"]),
+                float(unwrap["amber_ms"]),
             )
 
-        ax1.set_yticks(y)
-        ax1.set_yticklabels([w["short_label"] for w in workflows], fontsize=8.7)
-        ax1.invert_yaxis()
-        ax1.legend(
-            loc="lower center",
-            bbox_to_anchor=(0.5, 1.01),
-            ncol=2,
-            fontsize=8.0,
-        )
-
-    ax1.set_xlabel("Wall-Clock Time (ms, log scale)")
-    ax1.set_title("(a) End-to-End Workflow Runtime Comparison", pad=28)
-    style_axes(ax1)
-
-    # Panel (b): Per-ligand AM1-BCC runtime vs atom count across the 66-ligand corpus
-    corpus_summary: dict[str, Any] = {}
-    if am1bcc is not None and am1bcc.get("ligands"):
-        rows = [
-            l
-            for l in am1bcc["ligands"]
-            if l.get("rst_ms") is not None
-            and l.get("amber_sp_ms") is not None
-            and l.get("amber_opt_ms") is not None
-            and int(l.get("n_atoms", 0)) > 0
-        ]
+    def draw_timing_panel(
+        ax: plt.Axes,
+        rows: list[dict[str, Any]],
+        rst_label: str,
+        amber_label: str,
+        title: str,
+        xlabel: str,
+    ) -> None:
         if rows:
-            n_atoms = np.asarray([int(r["n_atoms"]) for r in rows], dtype=float)
-            rst_t = np.asarray([max(float(r["rst_ms"]), 1e-3) for r in rows], dtype=float)
-            sp_t = np.asarray([max(float(r["amber_sp_ms"]), 1e-3) for r in rows], dtype=float)
-            opt_t = np.asarray([max(float(r["amber_opt_ms"]), 1e-3) for r in rows], dtype=float)
+            y = np.arange(len(rows), dtype=float)
+            bar_h = 0.36
+            floor_ms = 1e-2
+            rst_vals = np.array([max(w["rst_ms"], floor_ms) for w in rows], dtype=float)
+            amb_vals = np.array([max(w["amber_ms"], floor_ms) for w in rows], dtype=float)
 
-            ax2.scatter(
-                n_atoms,
-                opt_t,
-                s=28,
-                marker="^",
-                color=VERMILION,
-                alpha=0.78,
-                edgecolors="white",
-                linewidths=0.4,
-                label="antechamber default (SQM opt)",
+            ax.barh(
+                y - bar_h / 2,
+                rst_vals,
+                height=bar_h,
+                color=BLUE,
+                edgecolor="white",
+                linewidth=0.5,
+                label=rst_label,
                 zorder=3,
             )
-            ax2.scatter(
-                n_atoms,
-                sp_t,
-                s=26,
-                marker="s",
-                color=ORANGE,
-                alpha=0.80,
-                edgecolors="white",
-                linewidths=0.4,
-                label="antechamber maxcyc=0 (SP)",
-                zorder=4,
-            )
-            ax2.scatter(
-                n_atoms,
-                rst_t,
-                s=28,
-                marker="o",
-                color=BLUE,
-                alpha=0.85,
-                edgecolors="white",
-                linewidths=0.4,
-                label="rst-antechamber (--release)",
-                zorder=5,
+            ax.barh(
+                y + bar_h / 2,
+                amb_vals,
+                height=bar_h,
+                color=VERMILION,
+                edgecolor="white",
+                linewidth=0.5,
+                label=amber_label,
+                zorder=3,
             )
 
-            med_sp = float(np.median(sp_t / rst_t))
-            med_opt = float(np.median(opt_t / rst_t))
-            corpus_summary = {
-                "n_ligands": len(rows),
-                "median_speedup_sp": med_sp,
-                "median_speedup_opt": med_opt,
-                "total_rst_ms": float(am1bcc["rst_ms"]),
-                "total_amber_sp_ms": float(am1bcc["amber_sp_ms"]),
-                "total_amber_opt_ms": float(am1bcc["amber_opt_ms"]),
-            }
+            ax.set_xscale("log")
+            min_v = float(min(np.min(rst_vals), np.min(amb_vals)))
+            max_v = float(max(np.max(rst_vals), np.max(amb_vals)))
+            ax.set_xlim(min_v * 0.45, max_v * 24.0)
 
-            ax2.set_yscale("log")
-            add_callout(
-                ax2,
-                (
-                    f"N = {len(rows)} ligands\n"
-                    f"Median speedup:\n"
-                    f"  vs maxcyc=0: {fmt_speedup(med_sp)}\n"
-                    f"  vs default:  {fmt_speedup(med_opt)}"
-                ),
-                loc="upper left",
+            for idx, w in enumerate(rows):
+                spd = w["speedup"]
+                badge = fmt_speedup(spd)
+                faster = math.isfinite(spd) and spd >= 1.0
+                fg = GREEN if faster else VERMILION
+                bg = "#ECFDF5" if faster else "#FFF7ED"
+                ec = "#A7F3D0" if faster else "#FED7AA"
+                x_anchor = max(rst_vals[idx], amb_vals[idx]) * 1.32
+                ax.text(
+                    x_anchor,
+                    y[idx],
+                    badge,
+                    va="center",
+                    ha="left",
+                    fontsize=8.2,
+                    fontweight="bold",
+                    family="monospace",
+                    color=fg,
+                    bbox={
+                        "boxstyle": "round,pad=0.22",
+                        "facecolor": bg,
+                        "edgecolor": ec,
+                        "linewidth": 0.75,
+                    },
+                    zorder=5,
+                )
+
+            ax.set_yticks(y)
+            ax.set_yticklabels([w["short_label"] for w in rows], fontsize=8.6)
+            ax.invert_yaxis()
+            ax.legend(
+                loc="lower center",
+                bbox_to_anchor=(0.5, 1.01),
+                ncol=2,
+                fontsize=7.9,
             )
-            ax2.legend(loc="lower right", fontsize=8.2)
+        else:
+            ax.text(
+                0.5,
+                0.5,
+                "No measurable internal timer data",
+                transform=ax.transAxes,
+                ha="center",
+                va="center",
+                color=SLATE,
+                fontsize=9.5,
+            )
 
-    ax2.set_xlabel("Total Atom Count (N)")
-    ax2.set_ylabel("Wall-Clock Time per Ligand (ms, log scale)")
-    ax2.set_title("(b) AM1-BCC Scaling Across 66-Ligand Corpus")
-    style_axes(ax2)
+        ax.set_xlabel(xlabel)
+        ax.set_title(title, pad=28)
+        style_axes(ax)
 
-    fig.tight_layout(w_pad=2.4)
+    n_max = max(len(kernel_workflows), len(e2e_workflows), 5)
+    fig_h = max(5.2, 0.52 * n_max + 1.4)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.0, fig_h))
+
+    draw_timing_panel(
+        ax1,
+        kernel_workflows,
+        "rust-simulation-tools (--release)",
+        "AmberTools 26.0 (internal timer)",
+        "(a) Kernel Compute Time (Internal Timers)",
+        "Kernel Compute Time (ms, log scale)",
+    )
+    draw_timing_panel(
+        ax2,
+        e2e_workflows,
+        "rust-simulation-tools (in-memory)",
+        "AmberTools 26.0 (CLI wall-clock)",
+        "(b) End-to-End Pipeline Time (In-Memory vs CLI)",
+        "End-to-End Wall-Clock Time (ms, log scale)",
+    )
+
+    fig.tight_layout(w_pad=3.2)
     fig.text(
         0.5,
         -0.02,
-        "End-to-end wall-clock times (--release in-memory Rust vs AmberTools 26.0 CLI executables).",
+        (
+            "Panel (a) compares internal compute kernels (AmberTools sander Runmd / cpptraj Trajectory Process / "
+            "direct sqm vs Rust --release; GB/PB use Rayon multi-threading). "
+            "Panel (b) compares end-to-end wall-clock pipeline time including CLI startup and file I/O."
+        ),
         ha="center",
         va="top",
-        fontsize=8.8,
+        fontsize=8.3,
         style="italic",
         color=SLATE,
     )
     fig.savefig(
-        out_dir / "performance_comparison.svg", bbox_inches="tight", pad_inches=0.18
+        out_dir / "performance_comparison.svg", bbox_inches="tight", pad_inches=0.20
     )
     plt.close(fig)
 
     return {
-        "workflows": workflows,
-        "am1bcc_corpus": corpus_summary,
+        "kernel_workflows": kernel_workflows,
+        "e2e_workflows": e2e_workflows,
     }
 
 
@@ -1297,27 +1376,54 @@ def write_summary_readme(out_dir: Path, metrics: dict[str, Any]) -> None:
 
     perf_section = ""
     perf = metrics.get("performance")
-    if perf and perf.get("workflows"):
-        perf_rows = [
-            f"| {w['label']} "
-            f"| `{w['rst_ms']:,.2f}` "
-            f"| `{w['amber_ms']:,.2f}` "
-            f"| **{fmt_speedup(w['speedup'])}** |"
-            for w in perf["workflows"]
-        ]
-        perf_table = "\n".join(
-            [
-                "| Workflow | `rust-simulation-tools` (ms) | AmberTools 26.0 (ms) | Speedup |",
-                "| :--- | ---: | ---: | ---: |",
-                *perf_rows,
+    if perf and (perf.get("kernel_workflows") or perf.get("e2e_workflows")):
+        tables_md: list[str] = []
+        if perf.get("kernel_workflows"):
+            k_rows = [
+                f"| {w['label']} "
+                f"| {w['timer_source']} "
+                f"| `{w['rst_ms']:,.2f}` "
+                f"| `{w['amber_ms']:,.2f}` "
+                f"| **{fmt_speedup(w['speedup'])}** |"
+                for w in perf["kernel_workflows"]
             ]
-        )
+            k_table = "\n".join(
+                [
+                    "| Workflow | AmberTools Internal Timer | `rust-simulation-tools` (ms) | AmberTools 26.0 (ms) | Speedup |",
+                    "| :--- | :--- | ---: | ---: | ---: |",
+                    *k_rows,
+                ]
+            )
+            tables_md.append(
+                "### Kernel Compute Time\n\n"
+                "Apples-to-apples internal compute kernels (`--release` Rust, with Rayon multi-threading on GB/PB, vs AmberTools internal timers):\n\n"
+                f"{k_table}"
+            )
+        if perf.get("e2e_workflows"):
+            e_rows = [
+                f"| {w['label']} "
+                f"| `{w['rst_ms']:,.2f}` "
+                f"| `{w['amber_ms']:,.2f}` "
+                f"| **{fmt_speedup(w['speedup'])}** |"
+                for w in perf["e2e_workflows"]
+            ]
+            e_table = "\n".join(
+                [
+                    "| Workflow | `rust-simulation-tools` (ms) | AmberTools 26.0 (ms) | Speedup |",
+                    "| :--- | ---: | ---: | ---: |",
+                    *e_rows,
+                ]
+            )
+            tables_md.append(
+                "### End-to-End Pipeline Time\n\n"
+                "Full end-to-end wall-clock pipeline time (`--release` in-memory Rust vs AmberTools 26.0 CLI executables including startup and file I/O):\n\n"
+                f"{e_table}"
+            )
+        joined_tables = "\n\n".join(tables_md)
         perf_section = f"""
 ## Computational Efficiency
 
-End-to-end wall-clock times (`--release` in-memory Rust vs AmberTools 26.0 CLI executables):
-
-{perf_table}
+{joined_tables}
 
 ### 6. Computational Efficiency Comparison
 
