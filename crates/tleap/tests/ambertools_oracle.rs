@@ -25,21 +25,149 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// `sander` on PATH, or `None` (skip) unless AmberTools is required.
-fn sander() -> Option<PathBuf> {
+/// Look up an AmberTools binary on `PATH`, or `None` (skip) unless
+/// `RST_REQUIRE_AMBERTOOLS` is set.
+fn find_ambertool(name: &str) -> Option<PathBuf> {
     let found = std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
-            .map(|dir| dir.join("sander"))
+            .map(|dir| dir.join(name))
             .find(|p| p.is_file())
     });
     if found.is_none() {
         assert!(
             std::env::var_os("RST_REQUIRE_AMBERTOOLS").is_none(),
-            "RST_REQUIRE_AMBERTOOLS is set but sander is not on PATH"
+            "RST_REQUIRE_AMBERTOOLS is set but {name} is not on PATH"
         );
-        eprintln!("skipping: sander not on PATH (AmberTools not installed)");
+        eprintln!("skipping: {name} not on PATH (AmberTools not installed)");
     }
     found
+}
+
+/// `sander` on PATH, or `None` (skip) unless AmberTools is required.
+fn sander() -> Option<PathBuf> {
+    find_ambertool("sander")
+}
+
+/// Python interpreter from the AmberTools environment (co-located with `parmed`).
+fn parmed_python() -> Option<PathBuf> {
+    let parmed = find_ambertool("parmed")?;
+    let bin_dir = parmed.parent()?;
+    for candidate in ["python3", "python"] {
+        let py = bin_dir.join(candidate);
+        if py.is_file() {
+            return Some(py);
+        }
+    }
+    // Fall back to the shebang of the `parmed` wrapper script.
+    if let Ok(content) = std::fs::read_to_string(&parmed) {
+        if let Some(shebang) = content.lines().next().and_then(|l| l.strip_prefix("#!")) {
+            let py = PathBuf::from(shebang.trim());
+            if py.is_file() {
+                return Some(py);
+            }
+        }
+    }
+    panic!(
+        "found parmed at {} but no python3/python interpreter alongside it",
+        parmed.display()
+    );
+}
+
+const PARMED_DIFF_SCRIPT: &str = r#"
+import sys
+from parmed.amber import AmberParm
+
+ours_path, ref_path = sys.argv[1], sys.argv[2]
+ours = AmberParm(ours_path)
+ref = AmberParm(ref_path)
+
+diffs = []
+
+def compare_float_section(name, tol=1e-4):
+    a = ours.parm_data.get(name)
+    b = ref.parm_data.get(name)
+    if (a is None) != (b is None):
+        diffs.append(f"{name}: presence mismatch (ours={a is not None}, ref={b is not None})")
+        return
+    if a is None:
+        return
+    if len(a) != len(b):
+        diffs.append(f"{name}: length mismatch (ours={len(a)}, ref={len(b)})")
+        return
+    bad = [(i, x, y) for i, (x, y) in enumerate(zip(a, b)) if abs(x - y) > tol]
+    if bad:
+        sample = ", ".join(f"[{i}]: {x} vs {y}" for i, x, y in bad[:5])
+        diffs.append(f"{name}: {len(bad)} values differ (e.g. {sample})")
+
+def compare_int_section(name):
+    a = ours.parm_data.get(name)
+    b = ref.parm_data.get(name)
+    if (a is None) != (b is None):
+        diffs.append(f"{name}: presence mismatch (ours={a is not None}, ref={b is not None})")
+        return
+    if a is None:
+        return
+    if list(a) != list(b):
+        diffs.append(f"{name}: ours={list(a)[:10]} (len {len(a)}) != ref={list(b)[:10]} (len {len(b)})")
+
+compare_float_section("RADII")
+compare_float_section("SCREEN")
+compare_int_section("SOLVENT_POINTERS")
+compare_int_section("ATOMS_PER_MOLECULE")
+compare_float_section("BOX_DIMENSIONS")
+
+def canonical_bonds(bond_list):
+    return sorted((min(b.atom1.idx, b.atom2.idx), max(b.atom1.idx, b.atom2.idx)) for b in bond_list)
+
+if canonical_bonds(ours.bonds_inc_h) != canonical_bonds(ref.bonds_inc_h):
+    diffs.append(
+        f"BONDS_INC_HYDROGEN mismatch: ours={len(ours.bonds_inc_h)}, ref={len(ref.bonds_inc_h)}"
+    )
+if canonical_bonds(ours.bonds_without_h) != canonical_bonds(ref.bonds_without_h):
+    diffs.append(
+        f"BONDS_WITHOUT_HYDROGEN mismatch: ours={len(ours.bonds_without_h)}, ref={len(ref.bonds_without_h)}"
+    )
+
+def excluded_per_atom(parm):
+    counts = parm.parm_data["NUMBER_EXCLUDED_ATOMS"]
+    flat = parm.parm_data["EXCLUDED_ATOMS_LIST"]
+    per_atom = []
+    pos = 0
+    for n in counts:
+        chunk = flat[pos:pos + n]
+        pos += n
+        # AMBER writes a single 0 placeholder when an atom has no higher-index exclusions.
+        per_atom.append(sorted(x for x in chunk if x != 0))
+    return per_atom
+
+excl_ours = excluded_per_atom(ours)
+excl_ref = excluded_per_atom(ref)
+if excl_ours != excl_ref:
+    bad = [(i, a, b) for i, (a, b) in enumerate(zip(excl_ours, excl_ref)) if a != b]
+    sample = ", ".join(f"atom {i}: {a} vs {b}" for i, a, b in bad[:5])
+    diffs.append(f"EXCLUDED_ATOMS_LIST: {len(bad)} atoms differ (e.g. {sample})")
+
+if diffs:
+    print("\n".join(diffs), file=sys.stderr)
+    sys.exit(1)
+"#;
+
+/// Compare structural prmtop sections against the tleap reference using
+/// `parmed.amber.AmberParm`.
+fn assert_parmed_sections_match(ours: &Path, reference: &Path) {
+    let Some(py) = parmed_python() else { return };
+    let output = Command::new(&py)
+        .args(["-c", PARMED_DIFF_SCRIPT])
+        .arg(ours)
+        .arg(reference)
+        .output()
+        .expect("run parmed section diff");
+    assert!(
+        output.status.success(),
+        "parmed prmtop section diff failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }
 
 /// A fresh scratch directory for one test.
@@ -104,21 +232,64 @@ fn parse_energies(text: &str) -> Energies {
     energies
 }
 
-/// Atom names and residue labels, in order.
-fn identity(prmtop: &Path) -> (Vec<String>, Vec<String>) {
-    let top = parse_prmtop(prmtop).unwrap();
-    (top.atom_names().to_vec(), top.residue_labels().to_vec())
-}
-
 /// Parameterize `system` with `builder`, write prmtop and inpcrd into a scratch
 /// directory, and compare sander's energies (with the settings recorded in
 /// `reference.energies`) with the fixture's.
 fn assert_system_matches_reference(name: &str, builder: &SystemBuilder, system: &System) {
-    let Some(sander) = sander() else { return };
     let fx = fixture(name);
+    let topology = builder.parameterize(system, name).unwrap();
+    let ref_top = parse_prmtop(fx.join("reference.prmtop")).unwrap();
+    assert_eq!(
+        (
+            topology.atom_names().to_vec(),
+            topology.residue_labels().to_vec()
+        ),
+        (
+            ref_top.atom_names().to_vec(),
+            ref_top.residue_labels().to_vec()
+        ),
+        "atoms differ from the tleap reference: fixture out of sync, rerun regenerate.sh"
+    );
+    let max_q_diff = topology
+        .charges()
+        .iter()
+        .zip(ref_top.charges().iter())
+        .enumerate()
+        .max_by(|(_, (a1, b1)), (_, (a2, b2))| (*a1 - *b1).abs().total_cmp(&(*a2 - *b2).abs()));
+    if let Some((idx, (q_ours, q_ref))) = max_q_diff {
+        assert!(
+            (q_ours - q_ref).abs() <= 1e-6,
+            "{name}: charge mismatch at atom {idx} ({}): ours={q_ours}, ref={q_ref}",
+            topology.atom_names()[idx]
+        );
+    }
+    assert_eq!(
+        topology.atomic_numbers(),
+        ref_top.atomic_numbers(),
+        "{name}: atomic_numbers"
+    );
+    assert_eq!(
+        topology.amber_types(),
+        ref_top.amber_types(),
+        "{name}: amber_types"
+    );
+    for (i, (m1, m2)) in topology
+        .masses()
+        .iter()
+        .zip(ref_top.masses().iter())
+        .enumerate()
+    {
+        assert!(
+            (m1 - m2).abs() <= 1e-3,
+            "{name}: mass mismatch at {i} ({}): {m1} vs {m2}",
+            topology.atom_names()[i]
+        );
+    }
+    assert_eq!(topology.box_info(), ref_top.box_info(), "{name}: box_info");
+
+    let Some(sander) = sander() else { return };
     let dir = scratch(name);
 
-    let topology = builder.parameterize(system, name).unwrap();
     write_prmtop(&topology, &dir.join("ours.prmtop")).unwrap();
     write_inpcrd(
         &builder.generate_inpcrd(system, name),
@@ -126,11 +297,7 @@ fn assert_system_matches_reference(name: &str, builder: &SystemBuilder, system: 
     )
     .unwrap();
 
-    assert_eq!(
-        identity(&dir.join("ours.prmtop")),
-        identity(&fx.join("reference.prmtop")),
-        "atoms differ from the tleap reference: fixture out of sync, rerun regenerate.sh"
-    );
+    assert_parmed_sections_match(&dir.join("ours.prmtop"), &fx.join("reference.prmtop"));
 
     // The reference records the sander settings it was computed with.
     let reference_text = std::fs::read_to_string(fx.join("reference.energies")).unwrap();
@@ -194,4 +361,47 @@ fn gaff2_ligand_energies_match_sander() {
     builder.load_gaff2().unwrap();
     let system = builder.load_mol2(&fx.join("aspirin.mol2")).unwrap();
     assert_system_matches_reference("gaff2_ligand", &builder, &system);
+}
+
+#[test]
+fn ff19sb_all_residues_energies_match_sander() {
+    let fx = fixture("ff19sb_all_residues");
+    let mut builder = SystemBuilder::new();
+    builder.load_protein_ff19sb().unwrap();
+    let mut system = builder.load_pdb(&fx.join("all_residues.pdb")).unwrap();
+    // Connect the two CYX residues via their SG atoms (mirrors `bond p.7.SG p.9.SG`).
+    let cyx_sgs: Vec<usize> = system
+        .residues
+        .iter()
+        .filter(|r| r.name == "CYX")
+        .map(|r| {
+            r.atom_range
+                .clone()
+                .find(|&idx| system.atoms[idx].name == "SG")
+                .expect("CYX residue has SG atom")
+        })
+        .collect();
+    assert_eq!(cyx_sgs.len(), 2, "expected two CYX residues");
+    system.add_bond(cyx_sgs[0], cyx_sgs[1]);
+    assert_system_matches_reference("ff19sb_all_residues", &builder, &system);
+}
+
+#[test]
+fn protein_ligand_solvated_energies_match_sander() {
+    let fx = fixture("protein_ligand_solvated");
+    assert_pdb_matches_reference("protein_ligand_solvated", "complex.pdb", |b| {
+        b.load_protein_ff19sb().unwrap();
+        b.load_gaff2().unwrap();
+        b.load_water_opc().unwrap();
+        b.load_custom_lib(&fx.join("aspirin.lib")).unwrap();
+    });
+}
+
+#[test]
+fn membrane_protein_solvated_energies_match_sander() {
+    assert_pdb_matches_reference("membrane_protein_solvated", "system.pdb", |b| {
+        b.load_protein_ff19sb().unwrap();
+        b.load_lipid21().unwrap();
+        b.load_water_opc().unwrap();
+    });
 }

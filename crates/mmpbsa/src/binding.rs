@@ -7,7 +7,9 @@
 //! solvation for the complex, receptor, and ligand subsystems.
 
 use crate::decomposition::{decompose_from_inputs, DecompositionResult, FrameDecompositionInputs};
-use crate::gb_energy::{compute_gb_energy, GbEnergy, GbParams};
+use crate::gb_energy::{
+    compute_born_radii, compute_gb_energy, compute_gb_per_atom_from_radii, GbParams,
+};
 use crate::pb_energy::{compute_pb_energy, PbParams};
 use crate::sa_energy::{compute_sa_energy_with_model, SaEnergy, SaParams};
 use crate::subsystem::{
@@ -154,8 +156,9 @@ impl PreparedSubsystem {
         }
     }
 
-    fn compute_gb(&self, coords: &[[f64; 3]], gb_params: &GbParams) -> GbEnergy {
-        compute_gb_energy(&self.topology, coords, gb_params)
+    fn compute_gb_per_atom(&self, coords: &[[f64; 3]], gb_params: &GbParams) -> Vec<f64> {
+        let born_radii = compute_born_radii(&self.topology, coords, gb_params);
+        compute_gb_per_atom_from_radii(&self.topology, coords, gb_params, &born_radii)
     }
 
     fn compute_sa(&self, coords: &[[f64; 3]], sa_params: &SaParams) -> SaEnergy {
@@ -270,16 +273,15 @@ impl BindingModel {
             complex_top: &self.complex.topology,
             complex_mm: &self.complex.mm,
             complex_coords: &complex_coords,
-            complex_gb: self.complex.compute_gb(&complex_coords, gb_params),
-            receptor_gb: self.receptor.compute_gb(&rec_coords, gb_params),
-            ligand_gb: self.ligand.compute_gb(&lig_coords, gb_params),
+            complex_gb_per_atom: self.complex.compute_gb_per_atom(&complex_coords, gb_params),
+            receptor_gb_per_atom: self.receptor.compute_gb_per_atom(&rec_coords, gb_params),
+            ligand_gb_per_atom: self.ligand.compute_gb_per_atom(&lig_coords, gb_params),
             complex_sa: self.complex.compute_sa(&complex_coords, &self.sa_params),
             receptor_sa: self.receptor.compute_sa(&rec_coords, &self.sa_params),
             ligand_sa: self.ligand.compute_sa(&lig_coords, &self.sa_params),
             receptor: &self.layout.receptor,
             ligand: &self.layout.ligand,
             source_residue_labels: &self.source_residue_labels,
-            gb_params,
             sa_params: &self.sa_params,
             warnings: &self.layout.warnings,
         };

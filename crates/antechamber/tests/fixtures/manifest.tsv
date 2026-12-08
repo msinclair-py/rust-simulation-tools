@@ -1,0 +1,67 @@
+# name	tier	net_charge	category	notes
+methanol	smoke	0	alcohol	aliphatic alcohol
+benzene	smoke	0	aromatic	aromatic hydrocarbon
+pyridine	smoke	0	heterocycle	6-ring aromatic N-heterocycle
+thiophene	smoke	0	heterocycle	5-ring S-heterocycle
+chlorobenzene	smoke	0	halogen	aryl chloride
+bromobenzene	smoke	0	halogen	aryl bromide
+dmso	smoke	0	sulfur	dimethyl sulfoxide
+nitrobenzene	smoke	0	nitro	aromatic nitro group
+acetate	smoke	-1	charged	carboxylate anion (-1)
+methylammonium	smoke	1	charged	ammonium cation (+1)
+indole	nightly	0	heterocycle	fused 6+5 N-heterocycle
+imidazole	nightly	0	heterocycle	5-ring 2-N heterocycle
+triazole_123	nightly	0	heterocycle	1H-1,2,3-triazole
+triazole_124	nightly	0	heterocycle	1H-1,2,4-triazole
+furan	nightly	0	heterocycle	5-ring O-heterocycle
+pyrrole	nightly	0	heterocycle	5-ring N-heterocycle
+pyrimidine	nightly	0	heterocycle	6-ring 1,3-diazine
+pyrazine	nightly	0	heterocycle	6-ring 1,4-diazine
+oxazole	nightly	0	heterocycle	5-ring O,N-heterocycle
+thiazole	nightly	0	heterocycle	5-ring S,N-heterocycle
+quinoline	nightly	0	heterocycle	fused 6+6 N-heterocycle
+benzimidazole	nightly	0	heterocycle	fused 6+5 2-N heterocycle
+naphthalene	nightly	0	fused_ring	fused 6+6 aromatic
+biphenyl	nightly	0	fused_ring	linked biaryl
+norbornane	nightly	0	bridged_ring	bicyclo[2.2.1]heptane
+adamantane	nightly	0	bridged_ring	tricyclic cage
+cyclohexane	nightly	0	alicyclic	6-ring chair
+cyclopentane	nightly	0	alicyclic	5-ring
+benzofuran	nightly	0	fused_ring	fused 6+5 O-heterocycle
+benzothiophene	nightly	0	fused_ring	fused 6+5 S-heterocycle
+fluorobenzene	nightly	0	halogen	aryl fluoride
+iodobenzene	nightly	0	halogen	aryl iodide
+benzotrifluoride	nightly	0	halogen	trifluoromethylbenzene
+dichloroethane	nightly	0	halogen	1,2-dichloroethane
+fluoropyridine_2	nightly	0	halogen	2-fluoropyridine
+chloroaniline_4	nightly	0	halogen	4-chloroaniline
+bromophenol_4	nightly	0	halogen	4-bromophenol
+methanesulfonamide	nightly	0	sulfur	aliphatic sulfonamide
+benzenesulfonamide	nightly	0	sulfur	aryl sulfonamide
+dimethyl_sulfone	nightly	0	sulfur	sulfone
+ethanethiol	nightly	0	sulfur	thiol
+dimethyl_sulfide	nightly	0	sulfur	thioether
+trimethyl_phosphate	nightly	0	phosphorus	phosphate triester
+dimethyl_methylphosphonate	nightly	0	phosphorus	phosphonate
+nitromethane	nightly	0	nitro	aliphatic nitro
+nitrophenol_4	nightly	0	nitro	4-nitrophenol
+oxalate	nightly	-2	charged	dicarboxylate dianion (-2)
+methyl_phosphate_dianion	nightly	-2	charged	phosphate dianion (-2)
+benzoate	nightly	-1	charged	aryl carboxylate (-1)
+methanesulfonate	nightly	-1	charged	sulfonate anion (-1)
+pyridinium	nightly	1	charged	aromatic N+ cation (+1)
+imidazolium	nightly	1	charged	imidazolium cation (+1)
+guanidinium	nightly	1	charged	guanidinium cation (+1)
+ethylenediammonium	nightly	2	charged	dication (+2)
+pyridone_2	nightly	0	tautomer	2-pyridone lactam tautomer
+hydroxypyridine_2	nightly	0	tautomer	2-hydroxypyridine lactim tautomer
+acetic_acid	nightly	0	carboxylic_acid	carboxylic acid
+methylamine	nightly	0	amine	primary aliphatic amine
+aniline	nightly	0	amine	aromatic amine
+phenol	nightly	0	alcohol	aromatic alcohol
+acetamide	nightly	0	amide	primary amide
+n_methylacetamide	nightly	0	amide	secondary peptide amide
+urea	nightly	0	amide	urea diamide
+acetonitrile	nightly	0	nitrile	aliphatic nitrile (sp)
+aspirin	nightly	0	drug	acetylsalicylic acid
+acetaminophen	nightly	0	drug	paracetamol

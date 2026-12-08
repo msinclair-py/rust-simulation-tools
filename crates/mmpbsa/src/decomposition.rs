@@ -6,7 +6,7 @@
 //! molecule, plus its share of the SA non-polar term.
 
 use crate::binding::{BindingModel, BindingSpec, SolvationMethod};
-use crate::gb_energy::{GbEnergy, GbParams};
+use crate::gb_energy::GbParams;
 use crate::sa_energy::{SaEnergy, SaParams};
 use crate::subsystem::{CovalentCutWarning, PartnerSubsystem};
 use crate::MmpbsaError;
@@ -137,16 +137,15 @@ pub(crate) struct FrameDecompositionInputs<'a> {
     pub complex_top: &'a Topology,
     pub complex_mm: &'a MmModel,
     pub complex_coords: &'a [[f64; 3]],
-    pub complex_gb: GbEnergy,
-    pub receptor_gb: GbEnergy,
-    pub ligand_gb: GbEnergy,
+    pub complex_gb_per_atom: Vec<f64>,
+    pub receptor_gb_per_atom: Vec<f64>,
+    pub ligand_gb_per_atom: Vec<f64>,
     pub complex_sa: SaEnergy,
     pub receptor_sa: SaEnergy,
     pub ligand_sa: SaEnergy,
     pub receptor: &'a PartnerSubsystem,
     pub ligand: &'a PartnerSubsystem,
     pub source_residue_labels: &'a [String],
-    pub gb_params: &'a GbParams,
     pub sa_params: &'a SaParams,
     pub warnings: &'a [CovalentCutWarning],
 }
@@ -156,16 +155,15 @@ pub(crate) fn decompose_from_inputs(inputs: FrameDecompositionInputs<'_>) -> Dec
         complex_top,
         complex_mm: mm,
         complex_coords,
-        complex_gb,
-        receptor_gb: rec_gb,
-        ligand_gb: lig_gb,
+        complex_gb_per_atom,
+        receptor_gb_per_atom,
+        ligand_gb_per_atom,
         complex_sa,
         receptor_sa: rec_sa,
         ligand_sa: lig_sa,
         receptor,
         ligand,
         source_residue_labels,
-        gb_params,
         sa_params,
         warnings,
     } = inputs;
@@ -174,7 +172,6 @@ pub(crate) fn decompose_from_inputs(inputs: FrameDecompositionInputs<'_>) -> Dec
     let lig_sel = &ligand.sel;
 
     let atom_res = complex_top.atom_residue_indices();
-    let q = complex_top.charges();
 
     let mut rec_terms = vec![ResidueTerms::default(); complex_top.n_residues()];
     let mut lig_terms = vec![ResidueTerms::default(); complex_top.n_residues()];
@@ -202,35 +199,15 @@ pub(crate) fn decompose_from_inputs(inputs: FrameDecompositionInputs<'_>) -> Dec
         }
     }
 
-    let total_delta_gb = complex_gb.total - rec_gb.total - lig_gb.total;
-    let dielectric_factor =
-        -0.5 * (1.0 / gb_params.solute_dielectric - 1.0 / gb_params.solvent_dielectric);
-    let born_weights = |atoms: &[usize], sub_radii: &[f64]| -> Vec<f64> {
-        atoms
-            .iter()
-            .enumerate()
-            .map(|(local_i, &global_i)| {
-                let qi = q[global_i];
-                let self_complex = dielectric_factor * qi * qi / complex_gb.born_radii[global_i];
-                let self_isolated = dielectric_factor * qi * qi / sub_radii[local_i];
-                (self_complex - self_isolated).abs()
-            })
-            .collect()
+    // Exact per-atom GB decomposition: ΔE_GB(i) = E_GB,complex(i) - E_GB,isolated(i),
+    // where each atom receives its self-energy plus half of every pairwise GB interaction.
+    let distribute_gb = |atoms: &[usize], sub_gb: &[f64], terms: &mut [ResidueTerms]| {
+        for (local_i, &global_i) in atoms.iter().enumerate() {
+            terms[atom_res[global_i]].polar += complex_gb_per_atom[global_i] - sub_gb[local_i];
+        }
     };
-    let rec_gb_weights = born_weights(&rec_sel.atom_indices, &rec_gb.born_radii);
-    let lig_gb_weights = born_weights(&lig_sel.atom_indices, &lig_gb.born_radii);
-    let total_weight: f64 = rec_gb_weights.iter().sum::<f64>() + lig_gb_weights.iter().sum::<f64>();
-
-    if total_weight > 1e-20 {
-        let distribute_gb = |atoms: &[usize], weights: &[f64], terms: &mut [ResidueTerms]| {
-            for (local_i, &global_i) in atoms.iter().enumerate() {
-                terms[atom_res[global_i]].polar +=
-                    total_delta_gb * (weights[local_i] / total_weight);
-            }
-        };
-        distribute_gb(&rec_sel.atom_indices, &rec_gb_weights, &mut rec_terms);
-        distribute_gb(&lig_sel.atom_indices, &lig_gb_weights, &mut lig_terms);
-    }
+    distribute_gb(&rec_sel.atom_indices, &receptor_gb_per_atom, &mut rec_terms);
+    distribute_gb(&lig_sel.atom_indices, &ligand_gb_per_atom, &mut lig_terms);
 
     let distribute_sa = |atoms: &[usize], sub_sasa: &[f64], terms: &mut [ResidueTerms]| {
         for (local_i, &global_i) in atoms.iter().enumerate() {

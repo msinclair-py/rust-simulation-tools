@@ -64,7 +64,6 @@ impl PositionalRestraints {
     /// # Panics
     ///
     /// Panics if `atom_indices` and `reference_positions` differ in length.
-    #[cfg(test)]
     pub fn new(
         atom_indices: Vec<usize>,
         reference_positions: Vec<[f64; 3]>,

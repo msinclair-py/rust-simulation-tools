@@ -1,0 +1,77 @@
+name: AmberTools Nightly Validation
+
+on:
+  schedule:
+    # Run nightly at 04:00 UTC
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: "Optional tag ref to check out"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  ambertools-nightly:
+    name: AmberTools nightly / pre-release validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      RST_REQUIRE_AMBERTOOLS: "1"
+      RST_VALIDATION_OUT: /tmp/rst-validation-metrics
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag }}
+
+      - name: Install AmberTools
+        uses: ./.github/actions/setup-ambertools
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-nightly-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: MM reference energies and sander analytical force oracle
+        run: |
+          cargo test --release -p rst-mm --test mm_reference -- --nocapture
+          cargo test --release -p rst-minimize --test sander_oracle -- --nocapture
+
+      - name: Full antechamber/sqm ligand corpus (66 ligands)
+        run: cargo test --release -p rst-antechamber --test ambertools_oracle -- --ignored --nocapture
+
+      - name: Full parmchk2 fallback parameter corpus (15 ligands)
+        run: cargo test --release -p rst-tleap --test parmchk2_oracle -- --ignored --nocapture
+
+      - name: Short sander NVE/NPT MD stability smoke tests
+        run: cargo test --release -p rst-tleap --test ambertools_md_smoke -- --nocapture
+
+      - name: Multi-complex MMPBSA.py, decomposition, and Born radii validation
+        run: cargo test --release -p rst-mmpbsa --test ambertools_validation -- --nocapture
+
+      - name: Trajectory alignment and PBC unwrapping parity (cpptraj)
+        run: cargo test --release -p rst-core --test cpptraj_parity -- --nocapture
+
+      - name: Generate validation plots and summary report
+        run: python3 scripts/generate_validation_plots.py --input "$RST_VALIDATION_OUT" --output docs/validation
+
+      - name: Upload validation plots artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ambertools-validation-plots
+          path: docs/validation/

@@ -91,8 +91,8 @@ fn bond_order_to_code(order: &BondOrder) -> u8 {
         BondOrder::Double => 2,
         BondOrder::Triple => 3,
         BondOrder::Aromatic => 7,
-        BondOrder::Amide => 9,
-        BondOrder::Deloc => 10,
+        BondOrder::Amide => 1,
+        BondOrder::Deloc => 9,
     }
 }
 
