@@ -25,7 +25,7 @@ jobs:
         shell: bash -el {0}
     env:
       RST_REQUIRE_AMBERTOOLS: "1"
-      RST_VALIDATION_OUT: ${{ runner.temp }}/validation-metrics
+      RST_VALIDATION_OUT: /tmp/rst-validation-metrics
 
     steps:
       - uses: actions/checkout@v7
