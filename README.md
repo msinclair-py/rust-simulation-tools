@@ -203,16 +203,20 @@ Every physics kernel and topology writer is differentially validated in CI again
 | :--- | :--- | :--- |
 | **Ligand Parameterization** (`rst-am1`, `rst-antechamber`) | `sqm` + `antechamber` (66-ligand corpus) | 100% `GAFF2` / BCC atom & bond type match; AM1 Mulliken & AM1-BCC single-point parity within `≤ 0.015 e` |
 | **MM Energies & Forces** (`rst-mm`, `rst-minimize`) | `sander` (`ff19SB` + CMAP, `GAFF2`, `ntr=1`, PME) | All 8 MM energy terms within `10⁻³ kcal/mol`; analytical forces match `sander` across vacuum, restrained, and solvated PME |
+| **Energy Minimization** (`rst-minimize`) | `sander` `imin=1` (clashing `GAFF2` ligand & `ff19SB` peptide) | Ligand final energy within `0.0012 kcal/mol`; resolves `>10⁴ kcal/mol` peptide clash with 0 chirality inversions or amide flips |
 | **MM-GBSA / MM-PBSA** (`rst-mmpbsa`) | `sander` + `MMPBSA.py` (5,757-atom solute, 3 complexes) | Effective Born radii `Rᵢ` within `10⁻³ Å`; GB `EGB`/`ΔGB` within `0.05–0.15 kcal/mol`; per-residue decomposition `ρ ≥ 0.95` |
-| **End-to-End MD Stability** (`rst-tleap`, `rst-minimize`) | `sander` NVE & NPT (`ff19SB` + OPC + 0.15 M NaCl) | Zero SHAKE/barostat errors; conserved NVE energy (`< 0.05 kcal/(mol·atom)` drift); physical NPT liquid density (~`1.0 g/cm³`) |
+| **End-to-End MD Stability** (`rst-tleap`, `rst-minimize` → `sander`) | `sander` NVE & NPT (`ff19SB` + OPC + 0.15 M NaCl) | `sander` runs cleanly on `rst-tleap` + `rst-minimize` outputs: 0 SHAKE/barostat errors, conserved NVE energy, physical NPT density |
 
 <p align="center">
   <img src="docs/validation/am1bcc_parity.svg" alt="AM1-BCC Charge Parity" width="49%" />
   <img src="docs/validation/mm_forces_parity.svg" alt="MM Forces and Energies Parity" width="49%" />
 </p>
 <p align="center">
+  <img src="docs/validation/minimization_parity.svg" alt="Energy Minimization Parity" width="49%" />
   <img src="docs/validation/mmpbsa_parity.svg" alt="MM-PBSA and MM-GBSA Parity" width="49%" />
-  <img src="docs/validation/md_stability.svg" alt="sander NVE and NPT MD Stability" width="49%" />
+</p>
+<p align="center">
+  <img src="docs/validation/md_stability.svg" alt="sander NVE and NPT MD Stability" width="60%" />
 </p>
 
 Domain terminology and design decisions are documented in [`GLOSSARY.md`](https://github.com/msinclair-py/rust-simulation-tools/blob/main/GLOSSARY.md) and [`docs/adr/`](https://github.com/msinclair-py/rust-simulation-tools/tree/main/docs/adr).

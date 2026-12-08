@@ -807,6 +807,117 @@ def plot_md_stability(in_dir: Path, out_dir: Path) -> dict[str, Any] | None:
     return summary
 
 
+def plot_minimization(in_dir: Path, out_dir: Path) -> dict[str, Any] | None:
+    lig = load_json(in_dir / "minimization_gaff2_ligand.json")
+    pep = load_json(in_dir / "minimization_ff19sb_peptide.json")
+    if lig is None and pep is None:
+        return None
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.8))
+    summary: dict[str, Any] = {}
+
+    def draw_panel(
+        ax: plt.Axes,
+        data: dict[str, Any] | None,
+        title: str,
+        use_symlog: bool,
+        key: str,
+    ) -> None:
+        if not data:
+            return
+        rst_c = data.get("rst_curve", [])
+        amb_c = data.get("sander_curve", [])
+        rc = np.asarray([p["cycle"] for p in rst_c], dtype=float)
+        re = np.asarray([p["energy"] for p in rst_c], dtype=float)
+        sc = np.asarray([p["cycle"] for p in amb_c], dtype=float)
+        se = np.asarray([p["energy"] for p in amb_c], dtype=float)
+
+        ax.plot(
+            sc,
+            se,
+            color=VERMILION,
+            linewidth=2.1,
+            linestyle="--",
+            marker="s",
+            markersize=4.0,
+            markevery=max(1, len(sc) // 18),
+            markerfacecolor="white",
+            markeredgewidth=1.4,
+            label=f"sander imin=1 (final {data['sander_final_energy']:.2f})",
+            zorder=3,
+        )
+        ax.plot(
+            rc,
+            re,
+            color=BLUE,
+            linewidth=2.1,
+            marker="o",
+            markersize=4.5,
+            markerfacecolor="white",
+            markeredgewidth=1.4,
+            label=f"rst-minimize (final {data['rst_final_energy']:.2f})",
+            zorder=4,
+        )
+        ax.axhline(0.0, color=SLATE, linewidth=0.9, linestyle=":", alpha=0.6, zorder=1)
+        if use_symlog:
+            ax.set_yscale("symlog", linthresh=50.0, linscale=1.2)
+        ax.set_xlabel("Minimization Cycle")
+        ax.set_ylabel("Potential Energy (kcal/mol)")
+        ax.set_title(title)
+        ax.legend(loc="upper right")
+        style_axes(ax)
+
+        lines = [
+            f"Start E = {data['initial_energy']:,.2f} kcal/mol",
+            f"rst:    {data['rst_final_energy']:.4f} (RMS {data['rst_final_rms']:.4f})",
+            f"sander: {data['sander_final_energy']:.4f} (RMS {data['sander_final_rms']:.4f})",
+        ]
+        if data.get("n_chiral", 0) > 0:
+            lines.append(
+                f"Chirality: {data['chiral_inversions']}/{data['n_chiral']} inv, "
+                f"Amides: {data['amide_flips']}/{data['n_amides']} flips"
+            )
+        else:
+            gap = abs(float(data["rst_final_energy"]) - float(data["sander_final_energy"]))
+            lines.append(f"|ΔE_final| = {gap:.4f} kcal/mol")
+        add_callout(ax, "\n".join(lines), loc="lower right")
+
+        summary[key] = {
+            "initial_energy": float(data["initial_energy"]),
+            "rst_final_energy": float(data["rst_final_energy"]),
+            "sander_final_energy": float(data["sander_final_energy"]),
+            "rst_final_rms": float(data["rst_final_rms"]),
+            "sander_final_rms": float(data["sander_final_rms"]),
+            "n_chiral": int(data.get("n_chiral", 0)),
+            "chiral_inversions": int(data.get("chiral_inversions", 0)),
+            "n_amides": int(data.get("n_amides", 0)),
+            "amide_flips": int(data.get("amide_flips", 0)),
+        }
+
+    draw_panel(
+        ax1,
+        lig,
+        "(a) Clashing GAFF2 Ligand (Aspirin, 21 Atoms, Symlog)",
+        use_symlog=True,
+        key="ligand",
+    )
+    draw_panel(
+        ax2,
+        pep,
+        "(b) Clashing ff19SB Peptide (106 Atoms, Symlog)",
+        use_symlog=True,
+        key="peptide",
+    )
+
+    fig.tight_layout(w_pad=2.2)
+    fig.savefig(
+        out_dir / "minimization_parity.svg", bbox_inches="tight", pad_inches=0.15
+    )
+    plt.close(fig)
+
+    return summary
+
+
 def fmt_float(val: float | None, fmt: str = ".4f", fallback: str = "—") -> str:
     if val is None or (isinstance(val, float) and not math.isfinite(val)):
         return fallback
@@ -852,6 +963,23 @@ def write_summary_readme(out_dir: Path, metrics: dict[str, Any]) -> None:
             f"decomp min ρ = `{fmt_float(dec.get('min_spearman_rho'), '.3f')}` |"
         )
 
+    mn = metrics.get("minimization")
+    if mn:
+        lig_m = mn.get("ligand", {})
+        pep_m = mn.get("peptide", {})
+        lig_gap = (
+            abs(lig_m["rst_final_energy"] - lig_m["sander_final_energy"])
+            if "rst_final_energy" in lig_m
+            else None
+        )
+        rows.append(
+            f"| **Energy Minimization** (`rst-minimize`) "
+            f"| `sander` `imin=1` (clashing GAFF2 ligand & `ff19SB` peptide) "
+            f"| Ligand \\|ΔE_final\\| = `{fmt_float(lig_gap, '.4f')} kcal/mol`; "
+            f"peptide clash `{fmt_float(pep_m.get('initial_energy'), ',.0f')}` → `{fmt_float(pep_m.get('rst_final_energy'), '.2f')} kcal/mol` "
+            f"(0/{pep_m.get('n_chiral', 0)} chiral inv, 0/{pep_m.get('n_amides', 0)} amide flips) |"
+        )
+
     md = metrics.get("md_stability")
     if md:
         nve = md.get("nve", {})
@@ -889,11 +1017,15 @@ Automated differential validation of `rust-simulation-tools` against pinned **Am
 
 ![MM Forces and Energies Parity](./mm_forces_parity.svg)
 
-### 3. MM-GBSA / MM-PBSA Born Radii, Solvation & Per-Residue Decomposition
+### 3. Energy Minimization Parity (`rst-minimize` vs `sander` `imin=1`)
+
+![Energy Minimization Parity](./minimization_parity.svg)
+
+### 4. MM-GBSA / MM-PBSA Born Radii, Solvation & Per-Residue Decomposition
 
 ![MM-PBSA/GBSA Parity](./mmpbsa_parity.svg)
 
-### 4. End-to-End `sander` NVE & NPT MD Stability
+### 5. End-to-End `sander` NVE & NPT MD Stability
 
 ![MD Stability](./md_stability.svg)
 
@@ -955,6 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, fn in (
         ("am1bcc", plot_am1bcc),
         ("mm_forces", plot_mm_forces),
+        ("minimization", plot_minimization),
         ("mmpbsa", plot_mmpbsa),
         ("md_stability", plot_md_stability),
     ):

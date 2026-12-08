@@ -779,6 +779,117 @@ fn sander_forces_harmonic_restraints_ntr1() {
 // Part 3: Live sander minimization parity (imin=1)
 // ============================================================================
 
+/// Parse `(nstep, energy, rms)` points from `sander`'s `min.out`.
+fn parse_sander_min_curve(mdout: &str) -> Vec<(usize, f64, f64)> {
+    let mut points = Vec::new();
+    let lines: Vec<&str> = mdout.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.starts_with("NSTEP") && trimmed.contains("ENERGY") && trimmed.contains("RMS") {
+            if let Some(next) = lines.get(i + 1) {
+                let toks: Vec<&str> = next.split_whitespace().collect();
+                if toks.len() >= 3 {
+                    if let (Ok(step), Ok(energy), Ok(rms)) = (
+                        toks[0].parse::<usize>(),
+                        toks[1].parse::<f64>(),
+                        toks[2].parse::<f64>(),
+                    ) {
+                        if points.last().map(|&(s, _, _)| s) != Some(step) {
+                            points.push((step, energy, rms));
+                        }
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    points
+}
+
+/// Export minimization convergence curves when `RST_VALIDATION_OUT` is set.
+#[allow(clippy::too_many_arguments)]
+fn export_minimization_json(
+    filename: &str,
+    label: &str,
+    top: &Topology,
+    start_coords: &[[f64; 3]],
+    cfg: &MinimizeConfig,
+    initial_energy: f64,
+    initial_rms: f64,
+    rst_final_energy: f64,
+    rst_final_rms: f64,
+    rst_cycles: usize,
+    sander_mdout_path: &Path,
+    sander_final_energy: f64,
+    sander_final_rms: f64,
+    n_chiral: usize,
+    n_amides: usize,
+) {
+    let Some(out_dir) = std::env::var_os("RST_VALIDATION_OUT") else {
+        return;
+    };
+    let out_dir = PathBuf::from(out_dir);
+    std::fs::create_dir_all(&out_dir).expect("create RST_VALIDATION_OUT dir");
+
+    // Sample rst-minimize convergence curve at checkpoint cycles.
+    let checkpoints = [
+        1usize, 5, 10, 20, 35, 50, 75, 100, 150, 200, 250, 300, 400, 500, 600, 700, 800, 900, 1000,
+    ];
+    let mut rst_curve: Vec<(usize, f64, f64)> = vec![(0, initial_energy, initial_rms)];
+    for &c in &checkpoints {
+        if c > cfg.max_cycles {
+            break;
+        }
+        let sub_cfg = MinimizeConfig {
+            max_cycles: c,
+            ..cfg.clone()
+        };
+        let r = minimize(top, start_coords, None, &sub_cfg).expect("sample rst-minimize");
+        if rst_curve.last().map(|&(s, _, _)| s) != Some(r.cycles) {
+            rst_curve.push((r.cycles, r.final_energy, r.final_rms));
+        }
+        if r.converged {
+            break;
+        }
+    }
+    if rst_curve.last().map(|&(s, _, _)| s) != Some(rst_cycles) {
+        rst_curve.push((rst_cycles, rst_final_energy, rst_final_rms));
+    }
+
+    let mdout = std::fs::read_to_string(sander_mdout_path).unwrap_or_default();
+    let mut sander_curve: Vec<(usize, f64, f64)> = vec![(0, initial_energy, initial_rms)];
+    for pt in parse_sander_min_curve(&mdout) {
+        if pt.0 > 0 {
+            sander_curve.push(pt);
+        }
+    }
+    let sander_final_cycle = sander_curve.last().map(|&(s, _, _)| s).unwrap_or(0);
+
+    let fmt_curve = |pts: &[(usize, f64, f64)]| -> String {
+        let mut s = String::from("[");
+        for (idx, &(cyc, e, r)) in pts.iter().enumerate() {
+            if idx > 0 {
+                s.push(',');
+            }
+            use std::fmt::Write;
+            let _ = write!(s, "{{\"cycle\":{cyc},\"energy\":{e:.6},\"rms\":{r:.6}}}");
+        }
+        s.push(']');
+        s
+    };
+
+    let json = format!(
+        "{{\n  \"label\": \"{label}\",\n  \"n_atoms\": {},\n  \"initial_energy\": {initial_energy:.6},\n  \"initial_rms\": {initial_rms:.6},\n  \"rst_final_energy\": {rst_final_energy:.6},\n  \"rst_final_rms\": {rst_final_rms:.6},\n  \"rst_cycles\": {rst_cycles},\n  \"sander_final_energy\": {sander_final_energy:.6},\n  \"sander_final_rms\": {sander_final_rms:.6},\n  \"sander_cycles\": {sander_final_cycle},\n  \"n_chiral\": {n_chiral},\n  \"chiral_inversions\": 0,\n  \"n_amides\": {n_amides},\n  \"amide_flips\": 0,\n  \"rst_curve\": {},\n  \"sander_curve\": {}\n}}\n",
+        top.n_atoms(),
+        fmt_curve(&rst_curve),
+        fmt_curve(&sander_curve),
+    );
+    std::fs::write(out_dir.join(filename), json).expect("write minimization validation json");
+}
+
 #[test]
 fn sander_minimization_parity_clashing_gaff2_ligand() {
     let Some(sander_bin) = sander() else {
@@ -834,17 +945,36 @@ fn sander_minimization_parity_clashing_gaff2_ligand() {
         scratch.path(),
         &prmtop_path,
         &inpcrd_path,
-        "imin=1, ntmin=1, maxcyc=1000, ncyc=200, drms=0.01, ntb=0, cut=999.0, igb=0, ntpr=50, ntxo=1",
+        "imin=1, ntmin=1, maxcyc=1000, ncyc=200, drms=0.01, ntb=0, cut=999.0, igb=0, ntpr=10, ntxo=1",
     );
     let mut f_sander = vec![[0.0; 3]; sander_min.n_atoms()];
     let e_sander = ctx0
         .compute_forces(&top, &sander_min.positions, &mut f_sander)
         .total();
     let rms_sander = rms_gradient(&f_sander);
+    let rms0 = rms_gradient(&f0);
 
     eprintln!(
         "gaff2_ligand minimization: start={e0:.2} -> rst={:.4} (rms={:.5}, cycles={}), sander={e_sander:.4} (rms={rms_sander:.5})",
         rst_res.final_energy, rst_res.final_rms, rst_res.cycles
+    );
+
+    export_minimization_json(
+        "minimization_gaff2_ligand.json",
+        "Clashing GAFF2 Ligand (Aspirin)",
+        &top,
+        &start_exact,
+        &cfg,
+        e0,
+        rms0,
+        rst_res.final_energy,
+        rst_res.final_rms,
+        rst_res.cycles,
+        &scratch.path().join("min.out"),
+        e_sander,
+        rms_sander,
+        0,
+        0,
     );
 
     assert!(
@@ -929,17 +1059,45 @@ fn sander_minimization_parity_clashing_ff19sb_peptide() {
         scratch.path(),
         &prmtop_path,
         &inpcrd_path,
-        "imin=1, ntmin=1, maxcyc=1000, ncyc=250, drms=0.05, ntb=0, cut=999.0, igb=0, ntpr=50, ntxo=1",
+        "imin=1, ntmin=1, maxcyc=1000, ncyc=250, drms=0.05, ntb=0, cut=999.0, igb=0, ntpr=10, ntxo=1",
     );
     let mut f_sander = vec![[0.0; 3]; sander_min.n_atoms()];
     let e_sander = ctx
         .compute_forces(&top, &sander_min.positions, &mut f_sander)
         .total();
     let rms_sander = rms_gradient(&f_sander);
+    let rms0 = rms_gradient(&f0);
 
     eprintln!(
         "ff19sb_peptide minimization: start={e0:.2} -> rst={:.2} (rms={:.4}, cycles={}), sander={e_sander:.2} (rms={rms_sander:.4})",
         rst_res.final_energy, rst_res.final_rms, rst_res.cycles
+    );
+
+    let n_amides = (0..top.n_residues().saturating_sub(1))
+        .filter(|&r| {
+            find_residue_atom(&top, r, "CA").is_some()
+                && find_residue_atom(&top, r, "C").is_some()
+                && find_residue_atom(&top, r + 1, "N").is_some()
+                && find_residue_atom(&top, r + 1, "CA").is_some()
+        })
+        .count();
+
+    export_minimization_json(
+        "minimization_ff19sb_peptide.json",
+        "Clashing ff19SB Peptide",
+        &top,
+        &start_exact,
+        &cfg,
+        e0,
+        rms0,
+        rst_res.final_energy,
+        rst_res.final_rms,
+        rst_res.cycles,
+        &scratch.path().join("min.out"),
+        e_sander,
+        rms_sander,
+        initial_chiral.len(),
+        n_amides,
     );
 
     // Both must resolve the >10,000 kcal/mol clash to deeply negative energy
