@@ -35,8 +35,33 @@ jobs:
       - name: Install documentation dependencies
         run: uv sync --frozen --only-group docs --no-install-project
 
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-doc-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-doc-
+
+      # Exclude rst-bindings (PyO3 cdylib) so Rustdoc builds without libpython.
+      - name: Build workspace Rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          rm -rf target/doc
+          cargo doc --workspace --exclude rst-bindings --no-deps
+
       - name: Build site with Zensical (strict)
         run: uv run --no-sync zensical build --clean --strict
+
+      - name: Bundle Rustdoc under site/rust/
+        run: uv run --no-sync python scripts/bundle_rustdoc.py
 
       - name: Verify built documentation site
         run: uv run --no-sync python scripts/verify_docs_site.py

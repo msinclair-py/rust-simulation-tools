@@ -51,8 +51,8 @@ fn classify_header(line: &str) -> Option<Section> {
 
 /// Parse an AMBER frcmod file and return the contained force field parameters.
 ///
-/// The returned [`ParameterSet`] is intended to be merged into a base
-/// parameter set via [`ParameterSet::merge`].
+/// The returned [`ParameterSet`] is intended to be overlaid onto a base
+/// parameter set via [`ParameterSet::overlay`].
 ///
 /// # Errors
 ///

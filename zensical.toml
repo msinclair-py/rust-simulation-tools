@@ -20,6 +20,7 @@ nav = [
     { "Home" = "index.md" },
     { "Validation & Benchmarks" = "validation/README.md" },
     { "Concepts & Glossary" = "glossary.md" },
+    { "Rust API" = "https://msinclair-py.github.io/rust-simulation-tools/rust/" },
 ]
 
 extra_javascript = [

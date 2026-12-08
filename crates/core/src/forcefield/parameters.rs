@@ -135,7 +135,7 @@ pub struct LjParam {
 /// Equivalencing of atom types for non-bonded parameters.
 ///
 /// In parm `.dat` files, certain atom types are mapped to share the same
-/// van der Waals parameters. The first entry in [`types`] is the "master"
+/// van der Waals parameters. The first entry in [`Self::types`] is the "master"
 /// type whose LJ parameters are used.
 #[derive(Debug, Clone)]
 pub struct NbEquiv {
