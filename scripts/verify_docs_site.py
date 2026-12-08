@@ -77,6 +77,13 @@ EXPECTED_USER_GUIDES: dict[str, tuple[str, list[str]]] = {
     "system-building": ("api/system-building/", ["Å", "kcal/mol", "elementary charge"]),
     "ligand-parameterization": ("api/parameterization/", ["Å", "elementary charge"]),
     "minimization": ("api/minimization/", ["Å", "kcal/mol", "kcal/(mol·Å)"]),
+    "trajectories": ("api/trajectories/", ["Å"]),
+    "selections-sasa-fingerprints": (
+        "api/selections-sasa-fingerprints/",
+        ["Å", "Å²", "kcal/mol"],
+    ),
+    "mmpbsa": ("api/mmpbsa/", ["kcal/mol", "Å"]),
+    "ipsae": ("api/ipsae/", ["Å"]),
 }
 
 

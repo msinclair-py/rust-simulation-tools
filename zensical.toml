@@ -22,6 +22,10 @@ nav = [
         { "System Building & Parameterization" = "guides/system-building.md" },
         { "Ligand Parameterization" = "guides/ligand-parameterization.md" },
         { "Minimization & Molecular Mechanics" = "guides/minimization.md" },
+        { "Trajectory Analysis & Wrapping" = "guides/trajectories.md" },
+        { "Selections, SASA & Interaction Fingerprints" = "guides/selections-sasa-fingerprints.md" },
+        { "MM-PBSA/GBSA & Entropy" = "guides/mmpbsa.md" },
+        { "ipSAE Interface Scoring" = "guides/ipsae.md" },
     ] },
     { "Validation & Benchmarks" = "validation/README.md" },
     { "Python API Reference" = [
