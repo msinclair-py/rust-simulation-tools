@@ -33,9 +33,16 @@
 //! 4. **Poisson-Boltzmann (`EPB`, `ipb=2`)**:
 //!    - `rst-mmpbsa` uses a grid flood-fill molecular surface with harmonic
 //!      dielectric averaging, whereas `sander`/`PBSA` (`ipb=2`) uses a level-set
-//!      SES with `smoothopt=1` and `eneopt=2`. Subsystem `EPB` agrees within ~10%
-//!      (typically ~4–8%), and binding `ΔEPB` tracks sign and magnitude within
-//!      documented bounds.
+//!      SES with `smoothopt=1` and `eneopt=2`.
+//!    - Subsystem `EPB` agrees within 10% for complex/receptor and neutral/peptide
+//!      ligands, and within 22% for the small 14-atom charged benzoate ligand at
+//!      `h=0.5 Å` (~17.6% grid-discretization offset).
+//!    - Binding `ΔEPB` matches sign and magnitude within `2.0 kcal/mol` & `15%`
+//!      (protein-protein and neutral-ligand complexes) or `15.0 kcal/mol` & `35%`
+//!      (charged-ligand complex, dominated by the isolated benzoate grid offset).
+//!    - Total PB binding `ΔG` matches sign and magnitude within `3.5 kcal/mol`
+//!      (protein-protein and neutral-ligand) or `16.0 kcal/mol` (charged-ligand),
+//!      accounting for both `ΔEPB` and Shrake-Rupley vs PBSA cavity `ENPOLAR`.
 //!
 //! 5. **Per-residue decomposition (`idecomp=1/2`)**:
 //!    - Validated via Spearman rank correlation (ρ), Pearson R², and top-hotspot
@@ -100,20 +107,42 @@ fn complexes_dir() -> PathBuf {
 struct ComplexFixture {
     name: &'static str,
     n_receptor_residues: usize,
+    /// Maximum allowed relative error on isolated ligand `EPB`.
+    max_lig_pb_rel: f64,
+    /// Maximum allowed absolute error (kcal/mol) on binding `ΔEPB`.
+    max_dpb_abs: f64,
+    /// Maximum allowed relative error on binding `ΔEPB`.
+    max_dpb_rel: f64,
+    /// Maximum allowed absolute error (kcal/mol) on total PB binding `ΔG`.
+    max_dg_pb_abs: f64,
 }
 
 const COMPLEXES: &[ComplexFixture] = &[
     ComplexFixture {
         name: "protein_protein",
         n_receptor_residues: 7,
+        max_lig_pb_rel: 0.10,
+        max_dpb_abs: 2.0,
+        max_dpb_rel: 0.15,
+        max_dg_pb_abs: 3.5,
     },
     ComplexFixture {
         name: "neutral_ligand",
         n_receptor_residues: 8,
+        max_lig_pb_rel: 0.10,
+        max_dpb_abs: 2.0,
+        max_dpb_rel: 0.15,
+        max_dg_pb_abs: 3.5,
     },
     ComplexFixture {
         name: "charged_ligand",
         n_receptor_residues: 8,
+        // Small 14-atom benzoate ion at h=0.5 A exhibits ~17.6% (~14 kcal/mol)
+        // grid-discretization offset between flood-fill SES and AMBER level-set SES.
+        max_lig_pb_rel: 0.22,
+        max_dpb_abs: 15.0,
+        max_dpb_rel: 0.35,
+        max_dg_pb_abs: 16.0,
     },
 ];
 
@@ -595,12 +624,15 @@ fn multi_complex_mmpbsa_validation_against_mmpbsa_py() {
                 / amber.ligand["EPB"].abs().max(1.0);
             let dpb_diff = frame.delta_polar - amber.diff["EPB"];
             let dpb_rel = dpb_diff.abs() / amber.diff["EPB"].abs().max(1.0);
+            let dg_diff = frame.delta_total - amber.diff["DELTA TOTAL"];
+            let dg_rel = dg_diff.abs() / amber.diff["DELTA TOTAL"].abs().max(1.0);
 
             eprintln!(
                 "[{tag}] EPB com: rust={:.2} vs amber={:.2} ({:.1}%), \
                  rec: rust={:.2} vs amber={:.2} ({:.1}%), \
                  lig: rust={:.2} vs amber={:.2} ({:.1}%), \
-                 dPB: rust={:.2} vs amber={:.2} (diff={dpb_diff:+.2}, {:.1}%)",
+                 dPB: rust={:.2} vs amber={:.2} (diff={dpb_diff:+.2}, {:.1}%), \
+                 dG: rust={:.2} vs amber={:.2} (diff={dg_diff:+.2}, {:.1}%)",
                 frame.complex.polar,
                 amber.complex["EPB"],
                 com_rel * 100.0,
@@ -613,11 +645,14 @@ fn multi_complex_mmpbsa_validation_against_mmpbsa_py() {
                 frame.delta_polar,
                 amber.diff["EPB"],
                 dpb_rel * 100.0,
+                frame.delta_total,
+                amber.diff["DELTA TOTAL"],
+                dg_rel * 100.0,
             );
 
             // Grid flood-fill SES + harmonic dielectric vs AMBER level-set SES + smoothopt=1 + eneopt=2:
-            // Complex & receptor EPB agree within 10%; small charged ligands (14-atom benzoate at h=0.5 A)
-            // exhibit up to ~20% grid-discretization offset.
+            // Complex & receptor EPB agree within 10%; isolated ligand, ΔEPB, and total PB ΔG
+            // obey the per-fixture bounds documented in the file header and `COMPLEXES`.
             assert!(
                 com_rel < 0.10,
                 "{tag}: complex EPB relative error {:.1}% >= 10%",
@@ -629,15 +664,46 @@ fn multi_complex_mmpbsa_validation_against_mmpbsa_py() {
                 rec_rel * 100.0
             );
             assert!(
-                lig_rel < 0.22,
-                "{tag}: ligand EPB relative error {:.1}% >= 22%",
-                lig_rel * 100.0
+                lig_rel < fix.max_lig_pb_rel,
+                "{tag}: ligand EPB relative error {:.1}% >= {:.1}%",
+                lig_rel * 100.0,
+                fix.max_lig_pb_rel * 100.0
             );
             assert!(
                 frame.delta_polar.signum() == amber.diff["EPB"].signum(),
                 "{tag}: dPB sign mismatch (rust={}, amber={})",
                 frame.delta_polar,
                 amber.diff["EPB"]
+            );
+            assert!(
+                dpb_diff.abs() < fix.max_dpb_abs,
+                "{tag}: |dPB diff|={:.2} kcal/mol >= {:.2} kcal/mol (rust={:.2}, amber={:.2})",
+                dpb_diff.abs(),
+                fix.max_dpb_abs,
+                frame.delta_polar,
+                amber.diff["EPB"]
+            );
+            assert!(
+                dpb_rel < fix.max_dpb_rel,
+                "{tag}: dPB relative error {:.1}% >= {:.1}% (rust={:.2}, amber={:.2})",
+                dpb_rel * 100.0,
+                fix.max_dpb_rel * 100.0,
+                frame.delta_polar,
+                amber.diff["EPB"]
+            );
+            assert!(
+                frame.delta_total.signum() == amber.diff["DELTA TOTAL"].signum(),
+                "{tag}: total PB dG sign mismatch (rust={:.2}, amber={:.2})",
+                frame.delta_total,
+                amber.diff["DELTA TOTAL"]
+            );
+            assert!(
+                dg_diff.abs() < fix.max_dg_pb_abs,
+                "{tag}: |total PB dG diff|={:.2} kcal/mol >= {:.2} kcal/mol (rust={:.2}, amber={:.2})",
+                dg_diff.abs(),
+                fix.max_dg_pb_abs,
+                frame.delta_total,
+                amber.diff["DELTA TOTAL"]
             );
         }
     }
