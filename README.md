@@ -2,8 +2,11 @@
 
 [![CI/CD](https://github.com/msinclair-py/rust-simulation-tools/workflows/CI%2FCD/badge.svg)](https://github.com/msinclair-py/rust-simulation-tools/actions)
 [![PyPI version](https://img.shields.io/pypi/v/rust-simulation-tools)](https://pypi.org/project/rust-simulation-tools/)
+[![Documentation](https://img.shields.io/badge/docs-GitHub%20Pages-blue)](https://msinclair-py.github.io/rust-simulation-tools/)
 
 **AMBER system preparation, ligand parameterization, energy minimization, and trajectory analysis in native Rust — packaged for Python with zero external binary dependencies.**
+
+Read the full documentation at **[msinclair-py.github.io/rust-simulation-tools](https://msinclair-py.github.io/rust-simulation-tools/)**.
 
 Most Python molecular dynamics pipelines still stitch together Conda-installed Fortran/C binaries (`tleap`, `antechamber`, `sqm`, `MMPBSA.py`) via shell scripts and temporary files, alongside separate trajectory libraries that disagree on units. `rust-simulation-tools` internalizes that workflow into a single `pip`/`uv`-installable package: build simulation-ready AMBER topologies with `ff19SB`, `Lipid21`, `GAFF2`, and `OPC`, assign `AM1-BCC` ligand charges from scratch, run PME energy minimization, and analyze trajectories or MM-PBSA/GBSA binding free energies directly in memory.
 

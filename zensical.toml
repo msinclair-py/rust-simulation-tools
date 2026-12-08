@@ -1,0 +1,70 @@
+[project]
+site_name = "rust-simulation-tools"
+site_description = "AMBER system preparation, ligand parameterization, energy minimization, and trajectory analysis in native Rust — packaged for Python."
+site_url = "https://msinclair-py.github.io/rust-simulation-tools/"
+repo_url = "https://github.com/msinclair-py/rust-simulation-tools"
+repo_name = "msinclair-py/rust-simulation-tools"
+docs_dir = "docs"
+site_dir = "site"
+strict = true
+
+exclude_docs = """
+adr/
+agents/
+research/
+pb_optimization_plan.md
+.DS_Store
+"""
+
+nav = [
+    { "Home" = "index.md" },
+    { "Validation & Benchmarks" = "validation/README.md" },
+    { "Concepts & Glossary" = "glossary.md" },
+]
+
+extra_javascript = [
+    "javascripts/mathjax.js",
+    "https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js",
+]
+
+[project.theme]
+features = [
+    "navigation.tabs",
+    "navigation.sections",
+    "navigation.top",
+    "search.suggest",
+    "search.highlight",
+    "content.code.copy",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+primary = "indigo"
+accent = "deep orange"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+primary = "indigo"
+accent = "deep orange"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to light mode"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+def_list = {}
+footnotes = {}
+md_in_html = {}
+tables = {}
+toc = { permalink = true }
+"pymdownx.arithmatex" = { generic = true }
+"pymdownx.details" = {}
+"pymdownx.highlight" = { anchor_linenums = true }
+"pymdownx.inlinehilite" = {}
+"pymdownx.snippets" = { check_paths = true }
+"pymdownx.superfences" = {}
+"pymdownx.tabbed" = { alternate_style = true }
