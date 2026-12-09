@@ -4212,3 +4212,183 @@ def compute_ipsae_from_arrays(
         non-contiguous, or scoring inputs are inconsistent.
     """
     ...
+
+def compute_ipsae2(
+    structure_path: str,
+    pae_path: str,
+    *,
+    confidence_path: str | None = None,
+    groups: Sequence[Sequence[str]] | None = None,
+    pae_cutoff: float = 10.0,
+    contact_cutoff: float = 5.0,
+    fixed_d0: float = 2.0,
+    protein_min_d0: float = 2.0,
+    protein_fixed_d0: float | None = None,
+    all_pairs: bool = False,
+    include_legacy_metrics: bool = False,
+    pdockq_cutoff: float = 8.0,
+) -> list[dict[str, Any]]:
+    """Compute directional ipSAE2 interface scores from structure and predictor files.
+
+    Matches ``DunbrackLab/IPSAE2`` across proteins, DNA, RNA, small-molecule
+    ligands, ions, modified polymer residues, and optional virtual molecules.
+    Auto-detects AlphaFold 3, Boltz-1/2, ColabFold/AF2, Chai-1, and Protenix
+    file formats.
+
+    Parameters
+    ----------
+    structure_path : str
+        Path to a predicted complex structure (``.pdb``, ``.ent``, ``.cif``,
+        ``.mmcif``, or ``.gz`` compressed variants). mmCIF uses
+        ``label_asym_id``.
+    pae_path : str
+        Path to a PAE matrix file (``.json``, ``.json.gz``, ``.npz``, or
+        ``.npy``).
+    confidence_path : str | None, optional
+        Optional path to a summary confidence file (``.json``, ``.json.gz``,
+        or ``.npz``) for native pairwise ipTM and/or pLDDT. Defaults to
+        ``None`` (uses confidence fields embedded in ``pae_path`` when
+        present).
+    groups : Sequence[Sequence[str]] | None, optional
+        Optional disjoint virtual molecules specified as chain-ID sequences
+        (e.g., ``[["H", "L"]]``), auto-labeled with ``"+"`` (``"H+L"``).
+        Preserves individual chain pairs and appends grouped entity pairs.
+        Defaults to ``None``.
+    pae_cutoff : float, optional
+        Maximum PAE cutoff in Å for scored protein and nucleic-acid tokens.
+        Ligands and ions are never filtered by PAE cutoff. Defaults to
+        ``10.0``.
+    contact_cutoff : float, optional
+        Inclusive heavy-atom contact distance cutoff in Å. Pairs without
+        contacts are omitted unless ``all_pairs=True``. Defaults to ``5.0``.
+    fixed_d0 : float, optional
+        Fixed ``d0`` scaling parameter in Å for non-protein scored entities
+        (nucleic acids, ligands, ions). Defaults to ``2.0``.
+    protein_min_d0 : float, optional
+        Minimum ``d0`` floor in Å for length-dependent protein scaling.
+        Defaults to ``2.0``.
+    protein_fixed_d0 : float | None, optional
+        Optional fixed ``d0`` in Å overriding length-dependent protein
+        scaling. Defaults to ``None``.
+    all_pairs : bool, optional
+        If ``True``, report all unordered entity pairs even when not in
+        heavy-atom contact. Defaults to ``False``.
+    include_legacy_metrics : bool, optional
+        If ``True``, include ``"pDockQ"``, ``"pDockQ2"`` (protein–protein
+        pairs only, ``None`` otherwise), and ``"LIS"`` in each pair dict.
+        Defaults to ``False`` (keys omitted).
+    pdockq_cutoff : float, optional
+        Contact distance cutoff in Å used for ``pDockQ`` and ``pDockQ2`` when
+        ``include_legacy_metrics=True``. Defaults to ``8.0``.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        One dictionary per unordered chain or virtual-molecule pair with keys
+        ``"chn1"``, ``"chn2"``, ``"type1"``, ``"type2"``, ``"mol1"``,
+        ``"mol2"``, ``"iptm"``, ``"ipsae"``, ``"ipsae12"``, ``"ipsae21"``,
+        ``"ipsae_source"``, ``"align_token12"``, ``"align_token21"``,
+        ``"iPAE12"``, ``"iPAE21"``, ``"n0_12"``, ``"n0_21"``, ``"d0_12"``,
+        ``"d0_21"``, ``"n_scored_contact12"``, ``"n_scored_contact21"``,
+        ``"pae_cutoff12"``, ``"pae_cutoff21"``, ``"native_iptm12"``, and
+        ``"native_iptm21"`` (plus ``"pDockQ"``, ``"pDockQ2"``, ``"LIS"`` when
+        ``include_legacy_metrics=True``).
+
+    Raises
+    ------
+    ValueError
+        If files cannot be parsed, token counts do not match the PAE matrix,
+        or virtual molecule groups are invalid.
+    """
+    ...
+
+def compute_ipsae2_from_arrays(
+    coords: NDArray[np.float64],
+    chains: Sequence[str],
+    token_types: Sequence[str],
+    pae: NDArray[np.float64],
+    *,
+    resnames: Sequence[str] | None = None,
+    resnums: Sequence[str] | None = None,
+    atom_names: Sequence[str] | None = None,
+    frame_valid: Sequence[bool] | None = None,
+    plddt: NDArray[np.float64] | None = None,
+    native_iptm: Mapping[tuple[str, str], float] | None = None,
+    groups: Sequence[Sequence[str]] | None = None,
+    pae_cutoff: float = 10.0,
+    contact_cutoff: float = 5.0,
+    fixed_d0: float = 2.0,
+    protein_min_d0: float = 2.0,
+    protein_fixed_d0: float | None = None,
+    all_pairs: bool = False,
+    include_legacy_metrics: bool = False,
+    pdockq_cutoff: float = 8.0,
+) -> list[dict[str, Any]]:
+    """Compute directional ipSAE2 interface scores from in-memory token arrays.
+
+    Parameters
+    ----------
+    coords : NDArray[np.float64]
+        Token coordinates of shape ``(n_tokens, 3)`` in Å.
+    chains : Sequence[str]
+        Chain identifier for each token (length ``n_tokens``).
+    token_types : Sequence[str]
+        Molecule type for each token (``"prot"``/``"protein"``,
+        ``"nuc"``/``"dna"``/``"rna"``/``"nucleic_acid"``,
+        ``"lig"``/``"ligand"``, or ``"ion"``).
+    pae : NDArray[np.float64]
+        2D ``(n_tokens, n_tokens)`` or flattened 1D ``(n_tokens * n_tokens,)``
+        PAE matrix in Å.
+    resnames : Sequence[str] | None, optional
+        Optional residue/component names of length ``n_tokens``.
+    resnums : Sequence[str] | None, optional
+        Optional residue number labels of length ``n_tokens``.
+    atom_names : Sequence[str] | None, optional
+        Optional representative atom names of length ``n_tokens``.
+    frame_valid : Sequence[bool] | None, optional
+        Optional per-token alignment frame validity flags. Defaults to
+        ``True`` for all non-ion tokens.
+    plddt : NDArray[np.float64] | None, optional
+        Optional 1D per-token pLDDT array (``0–100`` or ``0–1``) used when
+        ``include_legacy_metrics=True``.
+    native_iptm : Mapping[tuple[str, str], float] | None, optional
+        Optional mapping ``{(chain_i, chain_j): iptm}`` of native pairwise
+        ipTM values.
+    groups : Sequence[Sequence[str]] | None, optional
+        Optional disjoint virtual molecules specified as chain-ID sequences
+        (e.g., ``[["H", "L"]]``).
+    pae_cutoff : float, optional
+        Maximum PAE cutoff in Å for scored protein and nucleic-acid tokens.
+        Defaults to ``10.0``.
+    contact_cutoff : float, optional
+        Inclusive contact distance cutoff in Å. Defaults to ``5.0``.
+    fixed_d0 : float, optional
+        Fixed ``d0`` scaling parameter in Å for non-protein scored entities.
+        Defaults to ``2.0``.
+    protein_min_d0 : float, optional
+        Minimum ``d0`` floor in Å for length-dependent protein scaling.
+        Defaults to ``2.0``.
+    protein_fixed_d0 : float | None, optional
+        Optional fixed ``d0`` in Å overriding length-dependent protein
+        scaling. Defaults to ``None``.
+    all_pairs : bool, optional
+        If ``True``, report all unordered entity pairs. Defaults to ``False``.
+    include_legacy_metrics : bool, optional
+        If ``True``, include ``"pDockQ"``, ``"pDockQ2"``, and ``"LIS"`` in
+        each pair dict. Defaults to ``False``.
+    pdockq_cutoff : float, optional
+        Contact distance cutoff in Å for ``pDockQ`` and ``pDockQ2``. Defaults
+        to ``8.0``.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        Per-pair ipSAE2 score dictionaries matching :func:`compute_ipsae2`.
+
+    Raises
+    ------
+    ValueError
+        If array shapes or metadata lengths are inconsistent, or groups are
+        invalid.
+    """
+    ...
