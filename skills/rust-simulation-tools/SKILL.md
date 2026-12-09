@@ -58,12 +58,12 @@ for frame in mdcrd:                             # (n_atoms, 3) Å; or mdcrd.read
     ...
 ```
 
-`AmberTopology` exposes `.n_atoms`, `.n_residues`, `.atom_names`,
+A Topology (`AmberTopology`) exposes `.n_atoms`, `.n_residues`, `.atom_names`,
 `.residue_labels`, `.charges()`, `.sigmas()`, `.epsilons()`, `.bonds()`,
 `.select(expr, coordinates=None)`, `.select_atoms(...)`,
 `.build_selection(residue_indices)`, and `.build_resmap()`. You can also obtain
-an `AmberTopology` directly in memory from `SystemBuilder.parameterize(system)`
-without writing a prmtop file.
+a Topology directly in memory from `SystemBuilder.parameterize(system)` without
+writing a prmtop file.
 
 ## Which skill to use
 

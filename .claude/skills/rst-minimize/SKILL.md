@@ -1,6 +1,6 @@
 ---
 name: rst-minimize
-description: Energy-minimize an AMBER system with rust_simulation_tools — steepest-descent + conjugate-gradient minimization (file-based or in-memory) with optional positional restraints, configurable cycles/cutoff/convergence, and energy breakdown. Use for energy minimization, structure relaxation, or restrained minimization.
+description: Energy-minimize an AMBER system with rust_simulation_tools (file-based or in-memory). Use for structure relaxation, restrained minimization, or inspecting minimized energy components.
 ---
 
 # Energy minimization
@@ -8,7 +8,7 @@ description: Energy-minimize an AMBER system with rust_simulation_tools — stee
 Minimizes a system using steepest descent for the first `sd_cycles` followed by
 conjugate gradient, returning relaxed coordinates (`result.positions`),
 convergence info, and a full energy-component breakdown. Works with either
-on-disk files or in-memory `AmberTopology` + NumPy arrays.
+on-disk files or an in-memory Topology + NumPy coordinate arrays.
 
 ## Basic usage (files or in-memory)
 

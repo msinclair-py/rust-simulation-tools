@@ -1,6 +1,6 @@
 ---
 name: rst-trajectory-analysis
-description: Analyze MD trajectories and topologies with rust_simulation_tools — VMD-style atom selections with property access, SASA (per-atom/per-residue/trajectory), Kabsch alignment, and PBC fragment unwrapping. Use for atom selections, SASA, RMSD alignment, or PBC unwrapping.
+description: Analyze MD trajectories and topologies with rust_simulation_tools. Use for VMD-style atom selections, SASA, Kabsch RMSD alignment, or PBC fragment unwrapping.
 ---
 
 # Trajectory & topology analysis

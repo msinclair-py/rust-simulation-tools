@@ -1,14 +1,14 @@
 ---
 name: rst-fingerprint
-description: Compute per-residue Lennard-Jones and electrostatic interaction fingerprints in kcal/mol with rust_simulation_tools' FingerprintSession or compute_fingerprints. Use for interaction fingerprints, per-residue target/binder interaction energies, streaming DCD fingerprints, or single-frame residue contact energies.
+description: Compute per-residue LJ and electrostatic interaction fingerprints with rust_simulation_tools' FingerprintSession. Use for target/binder contact energies, streaming DCD fingerprints, or single-frame residue interaction vectors.
 ---
 
 # Interaction fingerprints
 
 `FingerprintSession` computes per-residue Lennard-Jones (van der Waals) and
 electrostatic interaction energies (kcal/mol) between a **target** group and a
-**binder** group. It accepts either an in-memory `AmberTopology` or a prmtop
-path, and either streams a DCD trajectory or evaluates in-memory frames.
+**binder** group. It accepts either an in-memory Topology (`AmberTopology`) or a
+prmtop path, and either streams a DCD trajectory or evaluates in-memory frames.
 
 ## Streaming a DCD trajectory
 

@@ -1,6 +1,6 @@
 ---
 name: rst-mmpbsa
-description: Compute binding free energies with rust_simulation_tools' MM-PBSA / MM-GBSA implementation — trajectory-averaged ΔG with Generalized Born or Poisson-Boltzmann solvation, single-frame energies, per-residue decomposition, and entropy corrections. Use for binding free energy, MM-PBSA, MM-GBSA, solvation energy, per-residue decomposition, or interaction/quasi-harmonic entropy.
+description: Compute MM-PBSA / MM-GBSA binding free energies with rust_simulation_tools. Use for trajectory or single-frame ΔG_bind, GB/PB/SA solvation terms, per-residue decomposition, or interaction/quasi-harmonic entropy.
 ---
 
 # MM-PBSA / MM-GBSA binding free energy
@@ -44,7 +44,7 @@ result = rst.compute_binding_energy(
 result.mean_delta_total, result.std_delta_total, result.sem_delta_total   # kcal/mol
 result.mean_delta_mm, result.mean_delta_polar, result.mean_delta_sa       # polar works for both GB & PB
 result.frames                 # list[FrameEnergy] (each has .delta_mm, .delta_polar, .delta_sa, .delta_total)
-result.last_frame_coords()    # (n_atoms, 3) ndarray of the last evaluated frame
+result.last_frame_coords()    # (n_complex_atoms, 3) ndarray of the stripped complex for the last evaluated frame
 ```
 
 Single frame:

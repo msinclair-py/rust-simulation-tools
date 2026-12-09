@@ -1,6 +1,6 @@
 ---
 name: rst-build-system
-description: Build simulation-ready molecular systems with rust_simulation_tools' SystemBuilder — load force fields (ff19SB, Lipid21, GAFF2, OPC), read PDB/mmCIF/mol2/SDF structures, combine complexes, solvate, add salt/ions, parameterize in-memory, or write AMBER prmtop/inpcrd/PDB. Use for building a system, solvation, adding salt/ions, protein-ligand complexes, or writing prmtop/inpcrd.
+description: Build molecular systems with rust_simulation_tools' SystemBuilder. Use when loading force fields, reading structures, combining complexes, solvating, adding salt/ions, parameterizing in memory, or writing AMBER prmtop/inpcrd/PDB.
 ---
 
 # Building systems with SystemBuilder

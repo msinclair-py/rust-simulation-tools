@@ -1,6 +1,6 @@
 ---
 name: rst-parameterize-ligand
-description: Parameterize small-molecule ligands with rust_simulation_tools' built-in antechamber — assign GAFF2 atom types and AM1-BCC or Gasteiger partial charges, write a parameterized mol2, or compute raw AM1 Mulliken charges. Use for ligand parameterization, GAFF2 typing, AM1-BCC/Gasteiger charges, or raw AM1 charges.
+description: Parameterize small-molecule ligands with rust_simulation_tools' built-in antechamber. Use for GAFF2 atom typing, AM1-BCC or Gasteiger partial charges, writing parameterized mol2 files, or raw AM1 Mulliken charges.
 ---
 
 # Ligand parameterization (antechamber / AM1-BCC)
