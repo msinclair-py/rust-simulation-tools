@@ -231,3 +231,54 @@ fn positive_restraint_weight_with_invalid_out_of_range_or_empty_selection_errors
     let file_err = minimize_file(&top, &inpcrd, &bad_file_cfg, None).unwrap_err();
     assert!(matches!(file_err, MinimizeFileError::Minimize(_)));
 }
+
+#[test]
+fn cg_handles_extreme_steric_clash_forces_on_solvated_peptide() {
+    use std::path::Path;
+
+    use rst_core::amber::prmtop::parse_prmtop;
+    use rst_core::pdb::parse_pdb;
+
+    let dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../tleap/tests/fixtures/solvated_peptide");
+    let top = parse_prmtop(dir.join("reference.prmtop")).expect("parse reference.prmtop");
+    let pdb_text = std::fs::read_to_string(dir.join("solvated.pdb")).expect("read solvated.pdb");
+    let pdb = parse_pdb(&pdb_text).expect("parse solvated.pdb");
+    let coords: Vec<[f64; 3]> = pdb.atoms.iter().map(|a| a.position).collect();
+    let cell = pdb.unit_cell.expect("solvated.pdb has CRYST1");
+    let box_dims = [cell.a, cell.b, cell.c];
+
+    let cfg = MinimizeConfig {
+        max_cycles: 60,
+        sd_cycles: 30,
+        initial_step_size: 0.05,
+        cutoff: 8.0,
+        restraints: Some(SubsetSelection::Expr("backbone".into())),
+        restraint_weight: 500.0,
+        ..MinimizeConfig::default()
+    };
+
+    let res = minimize(&top, &coords, Some(box_dims), &cfg).expect("minimize solvated_peptide");
+    assert!(res.final_energy.is_finite());
+
+    let bb = select_full(&top, "backbone").unwrap();
+    let wat_o = select_full(&top, "water and name O").unwrap();
+    let max_bb_disp = bb
+        .indices
+        .iter()
+        .map(|&i| dist(res.positions[i], coords[i]))
+        .fold(0.0_f64, f64::max);
+    let max_wat_o_disp = wat_o
+        .indices
+        .iter()
+        .map(|&i| dist(res.positions[i], coords[i]))
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_bb_disp < 0.05,
+        "backbone moved too far: {max_bb_disp:.4} A"
+    );
+    assert!(
+        max_wat_o_disp > 0.3,
+        "water oxygens should relax freely: {max_wat_o_disp:.4} A"
+    );
+}

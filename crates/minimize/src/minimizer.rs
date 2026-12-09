@@ -133,7 +133,8 @@ fn cubic_interpolate(
 ) -> f64 {
     let mid = 0.5 * (lo + hi);
     let span = hi - lo;
-    if span.abs() < 1e-18
+    let scale = lo.abs().max(hi.abs()).max(f64::MIN_POSITIVE);
+    if span.abs() < 1e-15 * scale
         || !phi_lo.is_finite()
         || !phi_hi.is_finite()
         || !dphi_lo.is_finite()
@@ -229,7 +230,12 @@ fn wolfe_line_search(
     let mut phi_prev = energy0;
     let mut dphi_prev = dphi0;
 
-    let mut alpha = alpha_init.clamp(1e-12, alpha_max);
+    let alpha_min = (1e-12 * alpha_max).max(f64::MIN_POSITIVE);
+    let mut alpha = if alpha_init.is_finite() {
+        alpha_init.max(alpha_min).min(alpha_max)
+    } else {
+        alpha_min
+    };
 
     // Bracket endpoints if Phase A brackets a minimum: (lo, phi_lo, dphi_lo, hi, phi_hi, dphi_hi).
     let mut bracket: Option<(f64, f64, f64, f64, f64, f64)> = None;
@@ -285,7 +291,7 @@ fn wolfe_line_search(
     // --- Phase B: Zoom with safeguarded cubic Hermite interpolation ---
     if let Some((mut lo, mut phi_lo, mut dphi_lo, mut hi, mut phi_hi, mut dphi_hi)) = bracket {
         while evals < max_evals {
-            let scale = lo.abs().max(hi.abs()).max(1.0);
+            let scale = lo.abs().max(hi.abs()).max(f64::MIN_POSITIVE);
             if (hi - lo).abs() < 1e-14 * scale {
                 break;
             }
@@ -608,15 +614,21 @@ pub fn minimize(
 
         let dir_norm = forces_norm(&search_dir);
         let max_d = max_atom_norm(&search_dir);
-        if dir_norm < 1e-30 || max_d < 1e-30 {
+        if !dir_norm.is_finite() || !max_d.is_finite() || dir_norm < 1e-30 || max_d < 1e-30 {
             break;
         }
 
-        let alpha_init_max = MAX_INIT_ATOM_STEP / max_d;
-        let alpha_max = MAX_BRACKET_ATOM_STEP / max_d;
-        let alpha_init = match (prev_alpha, prev_dphi0) {
-            (Some(pa), Some(pd)) if pd < 0.0 => (pa * pd / dphi0).clamp(1e-10, alpha_init_max),
-            _ => (step_size / dir_norm).clamp(1e-10, alpha_init_max),
+        let alpha_init_max = (MAX_INIT_ATOM_STEP / max_d).max(f64::MIN_POSITIVE);
+        let alpha_max = (MAX_BRACKET_ATOM_STEP / max_d).max(alpha_init_max);
+        let alpha_init_min = (1e-12 * alpha_init_max).max(f64::MIN_POSITIVE);
+        let raw_alpha = match (prev_alpha, prev_dphi0) {
+            (Some(pa), Some(pd)) if pd < 0.0 => pa * pd / dphi0,
+            _ => step_size / dir_norm,
+        };
+        let alpha_init = if raw_alpha.is_finite() {
+            raw_alpha.max(alpha_init_min).min(alpha_init_max)
+        } else {
+            alpha_init_min
         };
 
         let remaining = total_cycles - cycle;
