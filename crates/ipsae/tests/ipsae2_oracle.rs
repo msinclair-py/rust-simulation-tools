@@ -578,3 +578,89 @@ _atom_site.auth_asym_id
     .unwrap_err();
     assert!(err.contains("finite"), "unexpected error: {}", err);
 }
+
+#[test]
+fn test_oracle_end_to_end_modified_residue_pdb_and_cif() {
+    // End-to-end file-based test matching DunbrackLab/IPSAE2's modified polymer residue
+    // rules: chain A has 1 canonical ALA (1 token); chain B has 1 canonical ALA (1 token)
+    // plus 1 modified TPO with 3 heavy atoms tokenized per atom (3 tokens -> 5 tokens total).
+    // Equal-weight residue counting gives n0_12 = 2 (not 4), mol2 = "AA_2".
+    let dir = TempDir::new().unwrap();
+    let pdb_content = "\
+ATOM      1 N    ALA A   1       0.000   0.000   0.000  1.00 90.00           N
+ATOM      2 CA   ALA A   1       1.000   0.000   0.000  1.00 90.00           C
+ATOM      3 C    ALA A   1       1.000   1.000   0.000  1.00 90.00           C
+ATOM      4 N    ALA B   1       3.000   0.000   0.000  1.00 90.00           N
+ATOM      5 CA   ALA B   1       4.000   0.000   0.000  1.00 90.00           C
+ATOM      6 C    ALA B   1       4.000   1.000   0.000  1.00 90.00           C
+HETATM    7 P    TPO B   2       2.500   0.000   0.000  1.00 90.00           P
+HETATM    8 O1P  TPO B   2       2.500   1.000   0.000  1.00 90.00           O
+HETATM    9 O2P  TPO B   2       2.500   0.000   1.000  1.00 90.00           O
+END
+";
+    let cif_content = "\
+data_ptm
+loop_
+_atom_site.group_PDB
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.type_symbol
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+ATOM N ALA A 1 N 0.0 0.0 0.0
+ATOM CA ALA A 1 C 1.0 0.0 0.0
+ATOM C ALA A 1 C 1.0 1.0 0.0
+ATOM N ALA B 1 N 3.0 0.0 0.0
+ATOM CA ALA B 1 C 4.0 0.0 0.0
+ATOM C ALA B 1 C 4.0 1.0 0.0
+HETATM P TPO B 2 P 2.5 0.0 0.0
+HETATM O1P TPO B 2 O 2.5 1.0 0.0
+HETATM O2P TPO B 2 O 2.5 0.0 1.0
+";
+    // Token order: [A:ALA1, B:ALA1, B:TPO2:P, B:TPO2:O1P, B:TPO2:O2P]
+    let pae_json = r#"{
+        "pae": [
+            [0.0, 2.0, 1.0, 3.0, 15.0],
+            [2.0, 0.0, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 0.0, 0.5, 0.5],
+            [3.0, 1.0, 0.5, 0.0, 0.5],
+            [15.0, 1.0, 0.5, 0.5, 0.0]
+        ],
+        "token_chain_ids": ["A", "B", "B", "B", "B"]
+    }"#;
+
+    let pdb_path = dir.path().join("ptm.pdb");
+    let cif_path = dir.path().join("ptm.cif");
+    let pae_path = dir.path().join("ptm_pae.json");
+    std::fs::write(&pdb_path, pdb_content).unwrap();
+    std::fs::write(&cif_path, cif_content).unwrap();
+    std::fs::write(&pae_path, pae_json).unwrap();
+
+    // For A -> B:
+    //   Unit B:ALA1 has PAE = 2.0 -> TM = 1/(1+(2/2)^2) = 0.5, mean PAE = 2.0
+    //   Unit B:TPO2 has passing atom PAEs [1.0, 3.0] (15.0 filtered by <= 10.0)
+    //     -> TM = mean(1/(1+0.25), 1/(1+2.25)) = (0.8 + 4/13)/2 = 0.5538461538461539
+    //     -> mean PAE = 2.0
+    //   Combined: n0_12 = 2, d0_12 = 2.0, ipsae12 = (0.5 + 0.5538461538461539)/2, iPAE12 = 2.0
+    let expected_tpo_tm = (1.0 / (1.0 + 0.25) + 1.0 / (1.0 + 2.25)) / 2.0;
+    let expected_ipsae12 = (0.5 + expected_tpo_tm) / 2.0;
+
+    for struct_path in [&pdb_path, &cif_path] {
+        let rows = compute_ipsae2(struct_path, &pae_path, None, &Ipsae2Params::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!((r.mol1.as_str(), r.mol2.as_str()), ("AA_1", "AA_2"));
+        assert_eq!(r.n0_12, Some(2));
+        assert_eq!(r.n_scored_contact12, Some(2));
+        assert!((r.d0_12.unwrap() - 2.0).abs() < 1e-6);
+        assert!((r.ipae12.unwrap() - 2.0).abs() < 1e-6);
+        assert!((r.ipsae12.unwrap() - expected_ipsae12).abs() < 1e-6);
+        // Direction 21 aligns on TPO:P (PAE=1.0 to A:ALA1) -> TM = 0.8
+        assert!((r.ipsae21.unwrap() - 0.8).abs() < 1e-6);
+        assert_eq!(r.ipsae_source, IpsaeSource::Ipsae21);
+        assert_eq!(r.align_token21.as_deref(), Some("TPO:2:P"));
+    }
+}

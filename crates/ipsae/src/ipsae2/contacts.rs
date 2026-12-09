@@ -5,20 +5,21 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::readers::AtomRecord;
+use super::structure_reader::AtomRecord;
+use super::tokens::UnitKey;
 
-/// Heavy-atom geometry for one chain or virtual entity.
+/// Heavy-atom geometry for one chain or virtual molecule.
 #[derive(Debug, Clone)]
 pub struct MoleculeGeometry {
     pub coords: Vec<[f64; 3]>,
-    pub unit_ids: Vec<String>,
+    pub unit_ids: Vec<UnitKey>,
     pub lo: [f64; 3],
     pub hi: [f64; 3],
 }
 
 impl MoleculeGeometry {
     /// Construct geometry from heavy-atom coordinates and matching unit keys.
-    pub fn from_coords(coords: Vec<[f64; 3]>, unit_ids: Vec<String>) -> Result<Self, String> {
+    pub fn from_coords(coords: Vec<[f64; 3]>, unit_ids: Vec<UnitKey>) -> Result<Self, String> {
         if coords.is_empty() {
             return Err("Molecule has no finite heavy-atom coordinates".to_string());
         }
@@ -45,7 +46,7 @@ impl MoleculeGeometry {
 
 /// Build per-chain heavy-atom geometry from parsed atoms (with `unit_key` assigned).
 pub fn prepare_geometry(atoms: &[AtomRecord]) -> Result<HashMap<String, MoleculeGeometry>, String> {
-    let mut grouped: HashMap<String, (Vec<[f64; 3]>, Vec<String>)> = HashMap::new();
+    let mut grouped: HashMap<String, (Vec<[f64; 3]>, Vec<UnitKey>)> = HashMap::new();
 
     for atom in atoms {
         let elem = atom.element.trim().to_ascii_uppercase();
@@ -76,7 +77,7 @@ pub fn contact_units(
     a: &MoleculeGeometry,
     b: &MoleculeGeometry,
     cutoff: f64,
-) -> (HashSet<String>, HashSet<String>) {
+) -> (HashSet<UnitKey>, HashSet<UnitKey>) {
     for k in 0..3 {
         if a.hi[k] + cutoff < b.lo[k] || b.hi[k] + cutoff < a.lo[k] {
             return (HashSet::new(), HashSet::new());
@@ -105,13 +106,13 @@ pub fn contact_units(
         return (HashSet::new(), HashSet::new());
     }
 
-    let set_a: HashSet<String> = a_hits
+    let set_a: HashSet<UnitKey> = a_hits
         .iter()
         .enumerate()
         .filter(|(_, &hit)| hit)
         .map(|(i, _)| a.unit_ids[i].clone())
         .collect();
-    let set_b: HashSet<String> = b_hits
+    let set_b: HashSet<UnitKey> = b_hits
         .iter()
         .enumerate()
         .filter(|(_, &hit)| hit)
@@ -121,13 +122,13 @@ pub fn contact_units(
     (set_a, set_b)
 }
 
-/// Contact unit sets between two disjoint virtual entities (lists of member chains).
-pub fn entity_contacts(
+/// Contact unit sets between two disjoint virtual molecules (lists of member chains).
+pub fn virtual_molecule_contacts(
     geometries: &HashMap<String, MoleculeGeometry>,
     left: &[String],
     right: &[String],
     cutoff: f64,
-) -> (HashSet<String>, HashSet<String>) {
+) -> (HashSet<UnitKey>, HashSet<UnitKey>) {
     let mut set_a = HashSet::new();
     let mut set_b = HashSet::new();
     for c1 in left {
@@ -152,13 +153,21 @@ mod tests {
 
     #[test]
     fn test_5a_inclusive_contact() {
-        let a = MoleculeGeometry::from_coords(vec![[0.0, 0.0, 0.0]], vec!["a".into()]).unwrap();
-        let b_in = MoleculeGeometry::from_coords(vec![[5.0, 0.0, 0.0]], vec!["b".into()]).unwrap();
+        let ka = UnitKey::AtomToken {
+            chain: "A".into(),
+            token_id: 1,
+        };
+        let kb = UnitKey::AtomToken {
+            chain: "B".into(),
+            token_id: 2,
+        };
+        let a = MoleculeGeometry::from_coords(vec![[0.0, 0.0, 0.0]], vec![ka.clone()]).unwrap();
+        let b_in = MoleculeGeometry::from_coords(vec![[5.0, 0.0, 0.0]], vec![kb.clone()]).unwrap();
         let b_out =
-            MoleculeGeometry::from_coords(vec![[5.01, 0.0, 0.0]], vec!["b".into()]).unwrap();
+            MoleculeGeometry::from_coords(vec![[5.01, 0.0, 0.0]], vec![kb.clone()]).unwrap();
 
         let (ca, cb) = contact_units(&a, &b_in, 5.0);
-        assert!(ca.contains("a") && cb.contains("b"));
+        assert!(ca.contains(&ka) && cb.contains(&kb));
 
         let (ca2, cb2) = contact_units(&a, &b_out, 5.0);
         assert!(ca2.is_empty() && cb2.is_empty());

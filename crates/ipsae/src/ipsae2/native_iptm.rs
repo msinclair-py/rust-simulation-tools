@@ -15,7 +15,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::npy::{read_npz_file, NpyArray};
-use super::readers::read_text_maybe_gz;
+use super::pae_reader::read_text_maybe_gz;
 
 pub const PAIR_IPTM_KEYS: &[&str] = &[
     "chain_pair_iptm",
@@ -245,20 +245,7 @@ fn extract_from_json(
             });
             if let Some(v) = scalar.filter(|v| v.is_finite()) {
                 return Ok(NativeConfidences {
-                    entries: vec![
-                        NativePairEntry {
-                            chain_i: chain_ids[0].clone(),
-                            chain_j: chain_ids[1].clone(),
-                            native_iptm: v,
-                            directional: false,
-                        },
-                        NativePairEntry {
-                            chain_i: chain_ids[1].clone(),
-                            chain_j: chain_ids[0].clone(),
-                            native_iptm: v,
-                            directional: false,
-                        },
-                    ],
+                    entries: dimer_scalar_entries(chain_ids, v),
                     plddt,
                 });
             }
@@ -269,6 +256,23 @@ fn extract_from_json(
         entries: Vec::new(),
         plddt,
     })
+}
+
+fn dimer_scalar_entries(chain_ids: &[String], val: f64) -> Vec<NativePairEntry> {
+    vec![
+        NativePairEntry {
+            chain_i: chain_ids[0].clone(),
+            chain_j: chain_ids[1].clone(),
+            native_iptm: val,
+            directional: false,
+        },
+        NativePairEntry {
+            chain_i: chain_ids[1].clone(),
+            chain_j: chain_ids[0].clone(),
+            native_iptm: val,
+            directional: false,
+        },
+    ]
 }
 
 fn extract_from_npz(
@@ -302,23 +306,9 @@ fn extract_from_npz(
         if let Some(arr) = arrays.get("iptm") {
             if arr.len() == 1 {
                 if let Ok(vals) = arr.as_f64_vec() {
-                    let v = vals[0];
-                    if v.is_finite() {
+                    if vals[0].is_finite() {
                         return Ok(NativeConfidences {
-                            entries: vec![
-                                NativePairEntry {
-                                    chain_i: chain_ids[0].clone(),
-                                    chain_j: chain_ids[1].clone(),
-                                    native_iptm: v,
-                                    directional: false,
-                                },
-                                NativePairEntry {
-                                    chain_i: chain_ids[1].clone(),
-                                    chain_j: chain_ids[0].clone(),
-                                    native_iptm: v,
-                                    directional: false,
-                                },
-                            ],
+                            entries: dimer_scalar_entries(chain_ids, vals[0]),
                             plddt,
                         });
                     }

@@ -7,8 +7,10 @@
 pub mod contacts;
 pub mod native_iptm;
 pub mod npy;
-pub mod readers;
+pub mod pae_reader;
 pub mod scoring;
+pub mod structure_reader;
+pub mod tokens;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -16,8 +18,10 @@ use std::str::FromStr;
 
 use contacts::{prepare_geometry, MoleculeGeometry};
 use native_iptm::{read_native_confidences, NativeConfidences};
-use readers::{classify_atoms, format_unit_key, infer_tokens, read_atoms, read_pae, TokenRecord};
+use pae_reader::read_pae;
 use scoring::calculate_scores;
+use structure_reader::read_atoms;
+use tokens::{classify_atoms, infer_tokens, TokenRecord, UnitKey};
 
 /// Molecular category in ipSAE2, ordered by alignment hierarchy (`prot < nuc < lig < ion`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -184,7 +188,7 @@ pub fn compute_ipsae2(
     confidence_path: Option<&Path>,
     params: &Ipsae2Params,
 ) -> Result<Vec<Ipsae2PairScore>, String> {
-    let pae_data = read_pae(pae_path, "pae")?;
+    let pae_data = read_pae(pae_path)?;
     let mut atoms = read_atoms(structure_path)?;
     classify_atoms(&mut atoms)?;
     let tokens = infer_tokens(&mut atoms, pae_data.n, &pae_data.metadata)?;
@@ -254,20 +258,8 @@ pub fn compute_ipsae2_from_arrays(
     if coords.iter().any(|c| !c.iter().all(|v| v.is_finite())) {
         return Err("coords must contain only finite coordinates".to_string());
     }
-    if chains.len() != n {
-        return Err(format!(
-            "chains length ({}) does not match coords length ({})",
-            chains.len(),
-            n
-        ));
-    }
-    if token_types.len() != n {
-        return Err(format!(
-            "token_types length ({}) does not match coords length ({})",
-            token_types.len(),
-            n
-        ));
-    }
+    check_len("chains", chains.len(), n)?;
+    check_len("token_types", token_types.len(), n)?;
     let expected_pae = n
         .checked_mul(n)
         .ok_or_else(|| format!("Number of tokens ({}) overflows PAE matrix size", n))?;
@@ -278,51 +270,11 @@ pub fn compute_ipsae2_from_arrays(
             expected_pae
         ));
     }
-    if let Some(rn) = options.resnames {
-        if rn.len() != n {
-            return Err(format!(
-                "resnames length ({}) does not match coords length ({})",
-                rn.len(),
-                n
-            ));
-        }
-    }
-    if let Some(rnum) = options.resnums {
-        if rnum.len() != n {
-            return Err(format!(
-                "resnums length ({}) does not match coords length ({})",
-                rnum.len(),
-                n
-            ));
-        }
-    }
-    if let Some(an) = options.atom_names {
-        if an.len() != n {
-            return Err(format!(
-                "atom_names length ({}) does not match coords length ({})",
-                an.len(),
-                n
-            ));
-        }
-    }
-    if let Some(fv) = options.frame_valid {
-        if fv.len() != n {
-            return Err(format!(
-                "frame_valid length ({}) does not match coords length ({})",
-                fv.len(),
-                n
-            ));
-        }
-    }
-    if let Some(p) = options.plddt {
-        if p.len() != n {
-            return Err(format!(
-                "plddt length ({}) does not match coords length ({})",
-                p.len(),
-                n
-            ));
-        }
-    }
+    check_opt_len("resnames", options.resnames, n)?;
+    check_opt_len("resnums", options.resnums, n)?;
+    check_opt_len("atom_names", options.atom_names, n)?;
+    check_opt_len("frame_valid", options.frame_valid, n)?;
+    check_opt_len("plddt", options.plddt, n)?;
 
     let parsed_types: Vec<MolType> = token_types
         .iter()
@@ -379,7 +331,7 @@ pub fn compute_ipsae2_from_arrays(
 
         let token_id = i + 1;
         let is_atom_token = matches!(mtype, MolType::Ligand | MolType::Ion);
-        let unit_key = format_unit_key(chain, &resnum, &resname, mtype, token_id);
+        let unit_key = UnitKey::for_token(chain, &resnum, &resname, mtype, token_id);
 
         tokens.push(TokenRecord {
             token_id,
@@ -397,7 +349,7 @@ pub fn compute_ipsae2_from_arrays(
     }
 
     // Build per-chain geometries from token coordinates.
-    let mut grouped_coords: HashMap<String, (Vec<[f64; 3]>, Vec<String>)> = HashMap::new();
+    let mut grouped_coords: HashMap<String, (Vec<[f64; 3]>, Vec<UnitKey>)> = HashMap::new();
     for tok in &tokens {
         let entry = grouped_coords
             .entry(tok.chain.clone())
@@ -416,4 +368,21 @@ pub fn compute_ipsae2_from_arrays(
         .unwrap_or_default();
 
     calculate_scores(pae, n, &tokens, &geometries, &native, options.plddt, params)
+}
+
+fn check_len(name: &str, len: usize, expected: usize) -> Result<(), String> {
+    if len != expected {
+        return Err(format!(
+            "{} length ({}) does not match coords length ({})",
+            name, len, expected
+        ));
+    }
+    Ok(())
+}
+
+fn check_opt_len<T>(name: &str, slice: Option<&[T]>, expected: usize) -> Result<(), String> {
+    if let Some(s) = slice {
+        check_len(name, s.len(), expected)?;
+    }
+    Ok(())
 }
