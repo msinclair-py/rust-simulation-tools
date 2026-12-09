@@ -126,7 +126,7 @@ pub fn compute_ipsae_scores(
     })
 }
 
-fn compute_distance_matrix(coords: &[[f64; 3]]) -> Vec<f64> {
+pub(crate) fn compute_distance_matrix(coords: &[[f64; 3]]) -> Vec<f64> {
     let n = coords.len();
     let mut dist = vec![0.0; n * n];
     for i in 0..n {
@@ -142,7 +142,7 @@ fn compute_distance_matrix(coords: &[[f64; 3]]) -> Vec<f64> {
     dist
 }
 
-fn compute_pdockq(
+pub(crate) fn compute_pdockq(
     mask1: &[usize],
     mask2: &[usize],
     dist: &[f64],
@@ -208,7 +208,13 @@ fn compute_pdockq(
     (pdockq, pdockq2)
 }
 
-fn compute_lis(mask1: &[usize], mask2: &[usize], pae: &[f64], n: usize, cutoff: f64) -> f64 {
+pub(crate) fn compute_lis(
+    mask1: &[usize],
+    mask2: &[usize],
+    pae: &[f64],
+    n: usize,
+    cutoff: f64,
+) -> f64 {
     let mut sum = 0.0;
     let mut count = 0usize;
 
