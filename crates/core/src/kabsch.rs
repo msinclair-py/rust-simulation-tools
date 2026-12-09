@@ -75,8 +75,8 @@ pub fn compute_kabsch_rotation(
 /// Align trajectory frames to a reference structure using Kabsch algorithm.
 ///
 /// # Arguments
-/// * `trajectory` - Frames of shape [n_frames][n_atoms] with [f64; 3] positions
-/// * `reference` - Reference coordinates [n_atoms]
+/// * `trajectory` - Frames of shape `[n_frames][n_atoms]` with `[f64; 3]` positions
+/// * `reference` - Reference coordinates `[n_atoms]`
 /// * `align_indices` - Atom indices to use for alignment
 ///
 /// # Returns

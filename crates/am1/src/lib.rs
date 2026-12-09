@@ -41,7 +41,7 @@ pub use scf::{Am1Result, ScfConfig};
 ///
 /// # Arguments
 /// * `atomic_numbers` - Atomic numbers for each atom.
-/// * `coords` - Cartesian coordinates in Angstroms, one [x,y,z] per atom.
+/// * `coords` - Cartesian coordinates in Angstroms, one `[x, y, z]` per atom.
 /// * `charge` - Net molecular charge.
 ///
 /// # Returns
@@ -68,7 +68,7 @@ pub fn compute_am1_charges(
 ///
 /// # Arguments
 /// * `atomic_numbers` - Atomic numbers for each atom.
-/// * `coords` - Cartesian coordinates in Angstroms, one [x,y,z] per atom.
+/// * `coords` - Cartesian coordinates in Angstroms, one `[x, y, z]` per atom.
 /// * `charge` - Net molecular charge.
 /// * `config` - Optional SCF configuration. Uses defaults if None.
 pub fn compute_am1(
