@@ -30,9 +30,11 @@ const WOLFE_C2: f64 = 0.1;
 /// Maximum force evaluations per CG line search.
 const MAX_LINE_SEARCH_EVALS: usize = 10;
 /// Maximum single-atom displacement (Å) for an initial CG line-search probe.
-const MAX_INIT_ATOM_STEP: f64 = 0.5;
+/// Kept well below O–H bond length (~0.96 Å) to prevent zero-LJ atoms (H, EPW)
+/// from tunneling through steric shells into 1/r Coulomb singularities.
+const MAX_INIT_ATOM_STEP: f64 = 0.1;
 /// Maximum single-atom displacement (Å) during line-search bracketing expansion.
-const MAX_BRACKET_ATOM_STEP: f64 = 2.0;
+const MAX_BRACKET_ATOM_STEP: f64 = 0.2;
 /// Fractional margin from bracket endpoints below which cubic interpolation falls back to bisection.
 const CUBIC_SAFEGUARD: f64 = 0.1;
 
