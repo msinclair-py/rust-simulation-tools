@@ -2122,7 +2122,7 @@ fn ipsae2_pair_to_dict<'py>(
     d.set_item("ipsae", pair.ipsae)?;
     d.set_item("ipsae12", pair.ipsae12)?;
     d.set_item("ipsae21", pair.ipsae21)?;
-    d.set_item("ipsae_source", &pair.ipsae_source)?;
+    d.set_item("ipsae_source", pair.ipsae_source.as_str())?;
     d.set_item("align_token12", &pair.align_token12)?;
     d.set_item("align_token21", &pair.align_token21)?;
     d.set_item("iPAE12", pair.ipae12)?;
@@ -2166,6 +2166,9 @@ fn ipsae2_pair_to_dict<'py>(
         groups=None,
         pae_cutoff=10.0,
         contact_cutoff=5.0,
+        fixed_d0=2.0,
+        protein_min_d0=2.0,
+        protein_fixed_d0=None,
         all_pairs=false,
         include_legacy_metrics=false,
         pdockq_cutoff=8.0,
@@ -2179,6 +2182,9 @@ fn compute_ipsae2_py<'py>(
     groups: Option<Vec<Vec<String>>>,
     pae_cutoff: f64,
     contact_cutoff: f64,
+    fixed_d0: f64,
+    protein_min_d0: f64,
+    protein_fixed_d0: Option<f64>,
     all_pairs: bool,
     include_legacy_metrics: bool,
     pdockq_cutoff: f64,
@@ -2186,11 +2192,13 @@ fn compute_ipsae2_py<'py>(
     let params = rst_ipsae::Ipsae2Params {
         pae_cutoff,
         contact_cutoff,
+        fixed_d0,
+        protein_min_d0,
+        protein_fixed_d0,
         all_pairs,
         groups: groups.unwrap_or_default(),
         include_legacy_metrics,
         pdockq_cutoff,
-        ..Default::default()
     };
     let rows = rst_ipsae::compute_ipsae2(
         std::path::Path::new(structure_path),
@@ -2227,6 +2235,9 @@ fn compute_ipsae2_py<'py>(
         groups=None,
         pae_cutoff=10.0,
         contact_cutoff=5.0,
+        fixed_d0=2.0,
+        protein_min_d0=2.0,
+        protein_fixed_d0=None,
         all_pairs=false,
         include_legacy_metrics=false,
         pdockq_cutoff=8.0,
@@ -2247,6 +2258,9 @@ fn compute_ipsae2_from_arrays_py<'py>(
     groups: Option<Vec<Vec<String>>>,
     pae_cutoff: f64,
     contact_cutoff: f64,
+    fixed_d0: f64,
+    protein_min_d0: f64,
+    protein_fixed_d0: Option<f64>,
     all_pairs: bool,
     include_legacy_metrics: bool,
     pdockq_cutoff: f64,
@@ -2309,11 +2323,13 @@ fn compute_ipsae2_from_arrays_py<'py>(
     let params = rst_ipsae::Ipsae2Params {
         pae_cutoff,
         contact_cutoff,
+        fixed_d0,
+        protein_min_d0,
+        protein_fixed_d0,
         all_pairs,
         groups: groups.unwrap_or_default(),
         include_legacy_metrics,
         pdockq_cutoff,
-        ..Default::default()
     };
 
     let rows = rst_ipsae::compute_ipsae2_from_arrays(

@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use super::contacts::{contact_units, entity_contacts, MoleculeGeometry};
 use super::native_iptm::NativeConfidences;
 use super::readers::TokenRecord;
-use super::{Ipsae2PairScore, Ipsae2Params, MolType, PaeCutoffApplied};
+use super::{Ipsae2PairScore, Ipsae2Params, IpsaeSource, MolType, PaeCutoffApplied};
 use crate::scoring::{compute_distance_matrix, compute_lis, compute_pdockq};
 
 const DNA_BASES: &[&str] = &["DA", "DC", "DG", "DT", "DI", "DU"];
@@ -25,6 +25,23 @@ pub fn protein_d0(n: usize, minimum: f64) -> f64 {
         return minimum;
     }
     (1.24 * ((n as f64) - 15.0).cbrt() - 1.8).max(minimum)
+}
+
+#[inline]
+fn compute_direction_d0(has_protein: bool, n_protein: usize, params: &Ipsae2Params) -> f64 {
+    if has_protein {
+        params
+            .protein_fixed_d0
+            .unwrap_or_else(|| protein_d0(n_protein, params.protein_min_d0))
+    } else {
+        params.fixed_d0
+    }
+}
+
+#[inline]
+fn tm_term(pae_val: f64, d0: f64) -> f64 {
+    let ratio = pae_val / d0;
+    1.0 / (1.0 + ratio * ratio)
 }
 
 /// Compact modeled-molecule description (`AA_N`, `DNA_N`, `RNA_N`, `NUC_N`, `NA_N`, or resnames).
@@ -90,6 +107,17 @@ pub struct DirectionResult {
     pub best_token: Option<String>,
 }
 
+#[inline]
+fn passes_pae_filter(val: f64, use_cutoff: bool, pae_cutoff: f64) -> Result<bool, String> {
+    if use_cutoff {
+        Ok(val.is_finite() && val <= pae_cutoff)
+    } else if val.is_finite() {
+        Ok(true)
+    } else {
+        Err("Nonfinite ligand/ion PAE: cannot score the whole molecule".to_string())
+    }
+}
+
 /// Compute directional ipSAE2 score: max over valid alignment frames, mean over scored units.
 #[allow(clippy::too_many_arguments)]
 pub fn score_direction(
@@ -99,11 +127,8 @@ pub fn score_direction(
     aligned_idx: &[usize],
     scored_idx: &[usize],
     scored_contact_units: &HashSet<String>,
-    pae_cutoff: f64,
-    fixed_d0: f64,
-    protein_min_d0: f64,
     include_chain: bool,
-    protein_fixed_d0: Option<f64>,
+    params: &Ipsae2Params,
 ) -> Result<DirectionResult, String> {
     let possible: Vec<usize> = aligned_idx
         .iter()
@@ -121,102 +146,136 @@ pub fn score_direction(
         .iter()
         .any(|&j| tokens[j].mol_type == MolType::Protein);
 
-    // Check whether all scored tokens have distinct unit_keys (fast path).
     let mut unique_keys = HashSet::with_capacity(scored_idx.len());
     let all_unique = scored_idx
         .iter()
         .all(|&j| unique_keys.insert(tokens[j].unit_key.as_str()));
 
     if all_unique {
-        let mut best_score = f64::NEG_INFINITY;
-        let mut best_pos = 0usize;
-        let mut best_d0 = fixed_d0;
-        let mut best_n0 = 0usize;
+        score_direction_unique(
+            pae,
+            n,
+            tokens,
+            &possible,
+            scored_idx,
+            scored_contact_units,
+            use_cutoff,
+            has_protein,
+            include_chain,
+            params,
+        )
+    } else {
+        score_direction_grouped(
+            pae,
+            n,
+            tokens,
+            &possible,
+            scored_idx,
+            scored_contact_units,
+            use_cutoff,
+            has_protein,
+            include_chain,
+            params,
+        )
+    }
+}
 
-        for (pos_idx, &i) in possible.iter().enumerate() {
-            let row_offset = i * n;
-            let mut count = 0usize;
-            let mut prot_count = 0usize;
+#[allow(clippy::too_many_arguments)]
+fn score_direction_unique(
+    pae: &[f64],
+    n: usize,
+    tokens: &[TokenRecord],
+    possible: &[usize],
+    scored_idx: &[usize],
+    scored_contact_units: &HashSet<String>,
+    use_cutoff: bool,
+    has_protein: bool,
+    include_chain: bool,
+    params: &Ipsae2Params,
+) -> Result<DirectionResult, String> {
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best_pos = 0usize;
+    let mut best_d0 = params.fixed_d0;
+    let mut best_n0 = 0usize;
 
+    for (pos_idx, &i) in possible.iter().enumerate() {
+        let row_offset = i * n;
+        let mut count = 0usize;
+        let mut prot_count = 0usize;
+
+        for &j in scored_idx {
+            if passes_pae_filter(pae[row_offset + j], use_cutoff, params.pae_cutoff)? {
+                count += 1;
+                if tokens[j].mol_type == MolType::Protein {
+                    prot_count += 1;
+                }
+            }
+        }
+
+        let d0 = compute_direction_d0(has_protein, prot_count, params);
+        let mean = if count > 0 {
+            let mut sum = 0.0;
             for &j in scored_idx {
                 let val = pae[row_offset + j];
-                if use_cutoff {
-                    if val.is_finite() && val <= pae_cutoff {
-                        count += 1;
-                        if tokens[j].mol_type == MolType::Protein {
-                            prot_count += 1;
-                        }
-                    }
-                } else {
-                    if !val.is_finite() {
-                        return Err(
-                            "Nonfinite ligand/ion PAE: cannot score the whole molecule".to_string()
-                        );
-                    }
-                    count += 1;
+                if !use_cutoff || (val.is_finite() && val <= params.pae_cutoff) {
+                    sum += tm_term(val, d0);
                 }
             }
-
-            let d0 = if has_protein {
-                protein_fixed_d0.unwrap_or_else(|| protein_d0(prot_count, protein_min_d0))
-            } else {
-                fixed_d0
-            };
-
-            let mean = if count > 0 {
-                let mut sum = 0.0;
-                for &j in scored_idx {
-                    let val = pae[row_offset + j];
-                    if !use_cutoff || (val.is_finite() && val <= pae_cutoff) {
-                        let ratio = val / d0;
-                        sum += 1.0 / (1.0 + ratio * ratio);
-                    }
-                }
-                sum / (count as f64)
-            } else {
-                0.0
-            };
-
-            if pos_idx == 0 || mean > best_score {
-                best_score = mean;
-                best_pos = pos_idx;
-                best_d0 = d0;
-                best_n0 = count;
-            }
-        }
-
-        let best_i = possible[best_pos];
-        let row_offset = best_i * n;
-        let mut ipae_sum = 0.0;
-        let mut ncontacts = 0usize;
-        for &j in scored_idx {
-            let val = pae[row_offset + j];
-            if !use_cutoff || (val.is_finite() && val <= pae_cutoff) {
-                ipae_sum += val;
-                if scored_contact_units.contains(&tokens[j].unit_key) {
-                    ncontacts += 1;
-                }
-            }
-        }
-        let ipae = if best_n0 > 0 {
-            Some(ipae_sum / (best_n0 as f64))
+            sum / (count as f64)
         } else {
-            None
+            0.0
         };
 
-        let tok = &tokens[best_i];
-        let label = format_align_token(tok, include_chain);
-        return Ok(DirectionResult {
-            score: Some(best_score),
-            ipae,
-            n0: Some(best_n0),
-            d0: Some(best_d0),
-            ncontact: Some(ncontacts),
-            best_token: Some(label),
-        });
+        if pos_idx == 0 || mean > best_score {
+            best_score = mean;
+            best_pos = pos_idx;
+            best_d0 = d0;
+            best_n0 = count;
+        }
     }
 
-    // Grouped-unit path (modified polymer residues with multiple atom tokens per residue).
+    let best_i = possible[best_pos];
+    let row_offset = best_i * n;
+    let mut ipae_sum = 0.0;
+    let mut ncontacts = 0usize;
+    for &j in scored_idx {
+        let val = pae[row_offset + j];
+        if !use_cutoff || (val.is_finite() && val <= params.pae_cutoff) {
+            ipae_sum += val;
+            if scored_contact_units.contains(&tokens[j].unit_key) {
+                ncontacts += 1;
+            }
+        }
+    }
+    let ipae = if best_n0 > 0 {
+        Some(ipae_sum / (best_n0 as f64))
+    } else {
+        None
+    };
+
+    Ok(DirectionResult {
+        score: Some(best_score),
+        ipae,
+        n0: Some(best_n0),
+        d0: Some(best_d0),
+        ncontact: Some(ncontacts),
+        best_token: Some(format_align_token(&tokens[best_i], include_chain)),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_direction_grouped(
+    pae: &[f64],
+    n: usize,
+    tokens: &[TokenRecord],
+    possible: &[usize],
+    scored_idx: &[usize],
+    scored_contact_units: &HashSet<String>,
+    use_cutoff: bool,
+    has_protein: bool,
+    include_chain: bool,
+    params: &Ipsae2Params,
+) -> Result<DirectionResult, String> {
     let mut unit_order: Vec<&str> = Vec::new();
     let mut unit_groups: HashMap<&str, (MolType, Vec<usize>)> = HashMap::new();
     for &j in scored_idx {
@@ -230,7 +289,7 @@ pub fn score_direction(
 
     let mut best: Option<DirectionResult> = None;
 
-    for &i in &possible {
+    for &i in possible {
         let row_offset = i * n;
         let mut selected: Vec<(&str, MolType, Vec<f64>)> = Vec::new();
 
@@ -239,16 +298,7 @@ pub fn score_direction(
             let mut vals = Vec::with_capacity(idxs.len());
             for &j in idxs {
                 let val = pae[row_offset + j];
-                if use_cutoff {
-                    if val.is_finite() && val <= pae_cutoff {
-                        vals.push(val);
-                    }
-                } else {
-                    if !val.is_finite() {
-                        return Err(
-                            "Nonfinite ligand/ion PAE: cannot score the whole molecule".to_string()
-                        );
-                    }
+                if passes_pae_filter(val, use_cutoff, params.pae_cutoff)? {
                     vals.push(val);
                 }
             }
@@ -258,28 +308,17 @@ pub fn score_direction(
         }
 
         let n0 = selected.len();
-        let d0 = if has_protein {
-            let n_prot = selected
-                .iter()
-                .filter(|(_, mt, _)| *mt == MolType::Protein)
-                .count();
-            protein_fixed_d0.unwrap_or_else(|| protein_d0(n_prot, protein_min_d0))
-        } else {
-            fixed_d0
-        };
+        let n_prot = selected
+            .iter()
+            .filter(|(_, mt, _)| *mt == MolType::Protein)
+            .count();
+        let d0 = compute_direction_d0(has_protein, n_prot, params);
 
         let mut score_sum = 0.0;
         let mut pae_sum = 0.0;
         let mut ncontacts = 0usize;
         for (key, _, vals) in &selected {
-            let unit_tm = vals
-                .iter()
-                .map(|&v| {
-                    let r = v / d0;
-                    1.0 / (1.0 + r * r)
-                })
-                .sum::<f64>()
-                / (vals.len() as f64);
+            let unit_tm = vals.iter().map(|&v| tm_term(v, d0)).sum::<f64>() / (vals.len() as f64);
             let unit_pae = vals.iter().sum::<f64>() / (vals.len() as f64);
             score_sum += unit_tm;
             pae_sum += unit_pae;
@@ -294,20 +333,18 @@ pub fn score_direction(
         } else {
             None
         };
-        let label = format_align_token(&tokens[i], include_chain);
         let rec = DirectionResult {
             score: Some(value),
             ipae,
             n0: Some(n0),
             d0: Some(d0),
             ncontact: Some(ncontacts),
-            best_token: Some(label),
+            best_token: Some(format_align_token(&tokens[i], include_chain)),
         };
-        let is_better = match &best {
-            None => true,
-            Some(prev) => rec.score.unwrap() > prev.score.unwrap(),
-        };
-        if is_better {
+        if best
+            .as_ref()
+            .is_none_or(|prev| rec.score.unwrap() > prev.score.unwrap())
+        {
             best = Some(rec);
         }
     }
@@ -413,6 +450,130 @@ pub fn normalize_plddt(raw: &[f64]) -> Vec<f64> {
     }
 }
 
+struct EntityPairSpec<'a> {
+    chn1: &'a str,
+    chn2: &'a str,
+    type1: &'a str,
+    type2: &'a str,
+    mol1: String,
+    mol2: String,
+    idx1: &'a [usize],
+    idx2: &'a [usize],
+    contacts1: &'a HashSet<String>,
+    contacts2: &'a HashSet<String>,
+    include_chain1: bool,
+    include_chain2: bool,
+    use_max_direction: bool,
+    t1_has_polymer: bool,
+    t2_has_polymer: bool,
+    is_protein_protein: bool,
+    native_scores: (Option<f64>, Option<f64>, Option<f64>),
+}
+
+fn score_entity_pair(
+    pae: &[f64],
+    n: usize,
+    tokens: &[TokenRecord],
+    spec: &EntityPairSpec<'_>,
+    legacy_ctx: Option<&(Vec<f64>, Vec<f64>)>,
+    params: &Ipsae2Params,
+) -> Result<Ipsae2PairScore, String> {
+    let a = score_direction(
+        pae,
+        n,
+        tokens,
+        spec.idx1,
+        spec.idx2,
+        spec.contacts2,
+        spec.include_chain1,
+        params,
+    )?;
+    let b = score_direction(
+        pae,
+        n,
+        tokens,
+        spec.idx2,
+        spec.idx1,
+        spec.contacts1,
+        spec.include_chain2,
+        params,
+    )?;
+
+    let (ipsae, source) = if spec.use_max_direction {
+        if let Some(bs) = b.score {
+            if a.score.is_none_or(|as_| bs > as_) {
+                (Some(bs), IpsaeSource::Ipsae21)
+            } else {
+                (a.score, IpsaeSource::Ipsae12)
+            }
+        } else {
+            (
+                a.score,
+                if a.score.is_some() {
+                    IpsaeSource::Ipsae12
+                } else {
+                    IpsaeSource::NotApplicable
+                },
+            )
+        }
+    } else {
+        (
+            a.score,
+            if a.score.is_some() {
+                IpsaeSource::Ipsae12
+            } else {
+                IpsaeSource::NotApplicable
+            },
+        )
+    };
+
+    let (iptm, native_iptm12, native_iptm21) = spec.native_scores;
+    let cutoff12 = cutoff_applied(a.score.is_some(), spec.t2_has_polymer, params.pae_cutoff);
+    let cutoff21 = cutoff_applied(b.score.is_some(), spec.t1_has_polymer, params.pae_cutoff);
+
+    let (pdockq, pdockq2, lis) = compute_optional_legacy(
+        legacy_ctx,
+        spec.idx1,
+        spec.idx2,
+        pae,
+        n,
+        spec.is_protein_protein,
+        source,
+        params,
+    );
+
+    Ok(Ipsae2PairScore {
+        chn1: spec.chn1.to_string(),
+        chn2: spec.chn2.to_string(),
+        type1: spec.type1.to_string(),
+        type2: spec.type2.to_string(),
+        mol1: spec.mol1.clone(),
+        mol2: spec.mol2.clone(),
+        iptm,
+        ipsae,
+        ipsae12: a.score,
+        ipsae21: b.score,
+        ipsae_source: source,
+        align_token12: a.best_token,
+        align_token21: b.best_token,
+        ipae12: a.ipae,
+        ipae21: b.ipae,
+        n0_12: a.n0,
+        n0_21: b.n0,
+        d0_12: a.d0,
+        d0_21: b.d0,
+        n_scored_contact12: a.ncontact,
+        n_scored_contact21: b.ncontact,
+        pae_cutoff12: cutoff12,
+        pae_cutoff21: cutoff21,
+        native_iptm12,
+        native_iptm21,
+        pdockq,
+        pdockq2,
+        lis,
+    })
+}
+
 /// Compute all ipSAE2 pair scores (individual chain pairs + optional virtual molecule pairs).
 pub fn calculate_scores(
     pae: &[f64],
@@ -432,7 +593,6 @@ pub fn calculate_scores(
         ));
     }
 
-    // Collect chains in coordinate-file order and their MolTypes.
     let mut molecule_order: Vec<String> = Vec::new();
     let mut molecule_type: HashMap<String, MolType> = HashMap::new();
     for t in tokens {
@@ -442,8 +602,7 @@ pub fn calculate_scores(
         }
     }
 
-    // Stable sort by TYPE_ORDER (prot=0, nuc=1, lig=2, ion=3).
-    let mut molecules = molecule_order.clone();
+    let mut molecules = molecule_order;
     molecules.sort_by_key(|c| molecule_type[c].order_rank());
 
     let token_idxs: HashMap<&str, Vec<usize>> = molecules
@@ -459,7 +618,6 @@ pub fn calculate_scores(
         })
         .collect();
 
-    // Optional legacy-metrics setup (distance matrix + normalized pLDDT).
     let legacy_ctx: Option<(Vec<f64>, Vec<f64>)> = if params.include_legacy_metrics {
         let coords: Vec<[f64; 3]> = tokens.iter().map(|t| t.coords).collect();
         let dist = compute_distance_matrix(&coords);
@@ -497,107 +655,39 @@ pub fn calculate_scores(
                 continue;
             }
 
-            let idx1 = &token_idxs[chain1.as_str()];
-            let idx2 = &token_idxs[chain2.as_str()];
-
-            let a = score_direction(
-                pae,
-                n,
-                tokens,
-                idx1,
-                idx2,
-                &c2,
-                params.pae_cutoff,
-                params.fixed_d0,
-                params.protein_min_d0,
-                false,
-                params.protein_fixed_d0,
-            )?;
-            let b = score_direction(
-                pae,
-                n,
-                tokens,
-                idx2,
-                idx1,
-                &c1,
-                params.pae_cutoff,
-                params.fixed_d0,
-                params.protein_min_d0,
-                false,
-                params.protein_fixed_d0,
-            )?;
-
-            let (ipsae, source) = if type1 == type2 {
-                if let Some(bs) = b.score {
-                    if a.score.is_none_or(|as_| bs > as_) {
-                        (Some(bs), "ipsae21")
-                    } else {
-                        (a.score, "ipsae12")
-                    }
-                } else {
-                    (a.score, if a.score.is_some() { "ipsae12" } else { "NA" })
-                }
-            } else {
-                (a.score, if a.score.is_some() { "ipsae12" } else { "NA" })
-            };
-
-            let (iptm, native_iptm12, native_iptm21) = native.lookup(chain1, chain2);
-            let cutoff12 = cutoff_applied(
-                a.score.is_some(),
-                matches!(type2, MolType::Protein | MolType::NucleicAcid),
-                params.pae_cutoff,
-            );
-            let cutoff21 = cutoff_applied(
-                b.score.is_some(),
-                matches!(type1, MolType::Protein | MolType::NucleicAcid),
-                params.pae_cutoff,
-            );
-
-            let (pdockq, pdockq2, lis) = compute_optional_legacy(
-                legacy_ctx.as_ref(),
-                idx1,
-                idx2,
-                pae,
-                n,
-                type1 == MolType::Protein && type2 == MolType::Protein,
-                source,
-                params,
-            );
-
-            rows.push(Ipsae2PairScore {
-                chn1: chain1.clone(),
-                chn2: chain2.clone(),
-                type1: type1.as_str().to_string(),
-                type2: type2.as_str().to_string(),
+            let spec = EntityPairSpec {
+                chn1: chain1,
+                chn2: chain2,
+                type1: type1.as_str(),
+                type2: type2.as_str(),
                 mol1: molecule_label(tokens, chain1, type1),
                 mol2: molecule_label(tokens, chain2, type2),
-                iptm,
-                ipsae,
-                ipsae12: a.score,
-                ipsae21: b.score,
-                ipsae_source: source.to_string(),
-                align_token12: a.best_token,
-                align_token21: b.best_token,
-                ipae12: a.ipae,
-                ipae21: b.ipae,
-                n0_12: a.n0,
-                n0_21: b.n0,
-                d0_12: a.d0,
-                d0_21: b.d0,
-                n_scored_contact12: a.ncontact,
-                n_scored_contact21: b.ncontact,
-                pae_cutoff12: cutoff12,
-                pae_cutoff21: cutoff21,
-                native_iptm12,
-                native_iptm21,
-                pdockq,
-                pdockq2,
-                lis,
-            });
+                idx1: &token_idxs[chain1.as_str()],
+                idx2: &token_idxs[chain2.as_str()],
+                contacts1: &c1,
+                contacts2: &c2,
+                include_chain1: false,
+                include_chain2: false,
+                use_max_direction: type1 == type2,
+                t1_has_polymer: matches!(type1, MolType::Protein | MolType::NucleicAcid),
+                t2_has_polymer: matches!(type2, MolType::Protein | MolType::NucleicAcid),
+                is_protein_protein: type1 == MolType::Protein && type2 == MolType::Protein,
+                native_scores: native.lookup(chain1, chain2),
+            };
+            rows.push(score_entity_pair(
+                pae,
+                n,
+                tokens,
+                &spec,
+                legacy_ctx.as_ref(),
+                params,
+            )?);
         }
     }
 
     // 2. Virtual molecule group pairs (appended, preserving original single-chain rows).
+    // Matching DunbrackLab/IPSAE2 (scores.py), the no-ion/ion rule applies only to
+    // original single-chain pairs; composite virtual entities may include any molecule types.
     if !params.groups.is_empty() {
         let entities = resolve_groups(tokens, &params.groups)?;
         let n_groups = params.groups.len();
@@ -650,98 +740,38 @@ pub fn calculate_scores(
                     continue;
                 }
 
-                let idx1 = &entity_idxs[ai];
-                let idx2 = &entity_idxs[bi];
-
-                let a = score_direction(
-                    pae,
-                    n,
-                    tokens,
-                    idx1,
-                    idx2,
-                    &c2,
-                    params.pae_cutoff,
-                    params.fixed_d0,
-                    params.protein_min_d0,
-                    m1.len() > 1,
-                    params.protein_fixed_d0,
-                )?;
-                let b = score_direction(
-                    pae,
-                    n,
-                    tokens,
-                    idx2,
-                    idx1,
-                    &c1,
-                    params.pae_cutoff,
-                    params.fixed_d0,
-                    params.protein_min_d0,
-                    m2.len() > 1,
-                    params.protein_fixed_d0,
-                )?;
-
-                let (ipsae, source) = if let Some(bs) = b.score {
-                    if a.score.is_none_or(|as_| bs > as_) {
-                        (Some(bs), "ipsae21")
-                    } else {
-                        (a.score, "ipsae12")
-                    }
-                } else {
-                    (a.score, if a.score.is_some() { "ipsae12" } else { "NA" })
-                };
-
-                let t1_has_poly = m1
-                    .iter()
-                    .any(|c| matches!(molecule_type[c], MolType::Protein | MolType::NucleicAcid));
-                let t2_has_poly = m2
-                    .iter()
-                    .any(|c| matches!(molecule_type[c], MolType::Protein | MolType::NucleicAcid));
-                let cutoff12 = cutoff_applied(a.score.is_some(), t2_has_poly, params.pae_cutoff);
-                let cutoff21 = cutoff_applied(b.score.is_some(), t1_has_poly, params.pae_cutoff);
-
-                let all_prot = m1.iter().all(|c| molecule_type[c] == MolType::Protein)
-                    && m2.iter().all(|c| molecule_type[c] == MolType::Protein);
-                let (pdockq, pdockq2, lis) = compute_optional_legacy(
-                    legacy_ctx.as_ref(),
-                    idx1,
-                    idx2,
-                    pae,
-                    n,
-                    all_prot,
-                    source,
-                    params,
-                );
-
-                rows.push(Ipsae2PairScore {
-                    chn1: name1.clone(),
-                    chn2: name2.clone(),
-                    type1: entity_type_labels[ai].clone(),
-                    type2: entity_type_labels[bi].clone(),
+                let spec = EntityPairSpec {
+                    chn1: name1,
+                    chn2: name2,
+                    type1: &entity_type_labels[ai],
+                    type2: &entity_type_labels[bi],
                     mol1: entity_mol_labels[ai].clone(),
                     mol2: entity_mol_labels[bi].clone(),
-                    iptm: None,
-                    ipsae,
-                    ipsae12: a.score,
-                    ipsae21: b.score,
-                    ipsae_source: source.to_string(),
-                    align_token12: a.best_token,
-                    align_token21: b.best_token,
-                    ipae12: a.ipae,
-                    ipae21: b.ipae,
-                    n0_12: a.n0,
-                    n0_21: b.n0,
-                    d0_12: a.d0,
-                    d0_21: b.d0,
-                    n_scored_contact12: a.ncontact,
-                    n_scored_contact21: b.ncontact,
-                    pae_cutoff12: cutoff12,
-                    pae_cutoff21: cutoff21,
-                    native_iptm12: None,
-                    native_iptm21: None,
-                    pdockq,
-                    pdockq2,
-                    lis,
-                });
+                    idx1: &entity_idxs[ai],
+                    idx2: &entity_idxs[bi],
+                    contacts1: &c1,
+                    contacts2: &c2,
+                    include_chain1: m1.len() > 1,
+                    include_chain2: m2.len() > 1,
+                    use_max_direction: true,
+                    t1_has_polymer: m1.iter().any(|c| {
+                        matches!(molecule_type[c], MolType::Protein | MolType::NucleicAcid)
+                    }),
+                    t2_has_polymer: m2.iter().any(|c| {
+                        matches!(molecule_type[c], MolType::Protein | MolType::NucleicAcid)
+                    }),
+                    is_protein_protein: m1.iter().all(|c| molecule_type[c] == MolType::Protein)
+                        && m2.iter().all(|c| molecule_type[c] == MolType::Protein),
+                    native_scores: (None, None, None),
+                };
+                rows.push(score_entity_pair(
+                    pae,
+                    n,
+                    tokens,
+                    &spec,
+                    legacy_ctx.as_ref(),
+                    params,
+                )?);
             }
         }
     }
@@ -767,17 +797,16 @@ fn compute_optional_legacy(
     pae: &[f64],
     n: usize,
     is_protein_protein: bool,
-    ipsae_source: &str,
+    ipsae_source: IpsaeSource,
     params: &Ipsae2Params,
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
     let Some((dist, plddt)) = legacy_ctx else {
         return (None, None, None);
     };
 
-    let (m1, m2) = if ipsae_source == "ipsae21" {
-        (idx2, idx1)
-    } else {
-        (idx1, idx2)
+    let (m1, m2) = match ipsae_source {
+        IpsaeSource::Ipsae21 => (idx2, idx1),
+        IpsaeSource::Ipsae12 | IpsaeSource::NotApplicable => (idx1, idx2),
     };
 
     let (pdockq, pdockq2) = if is_protein_protein {

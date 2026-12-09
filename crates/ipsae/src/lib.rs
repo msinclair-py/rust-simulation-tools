@@ -4,7 +4,7 @@ pub mod scoring;
 
 pub use ipsae2::{
     compute_ipsae2, compute_ipsae2_from_arrays, Ipsae2ArrayOptions, Ipsae2PairScore, Ipsae2Params,
-    MolType, PaeCutoffApplied,
+    IpsaeSource, MolType, PaeCutoffApplied,
 };
 
 use std::collections::HashMap;

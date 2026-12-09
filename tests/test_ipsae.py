@@ -273,3 +273,44 @@ def test_compute_ipsae2_from_arrays_2d_and_validation():
         compute_ipsae2_from_arrays(
             coords, ["A", "B"], ["prot", "prot", "prot"], pae_2d
         )
+
+    # Non-finite coordinates rejected cleanly
+    bad_coords = coords[:2].copy()
+    bad_coords[0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        compute_ipsae2_from_arrays(
+            bad_coords,
+            ["A", "B"],
+            ["prot", "prot"],
+            np.array([[0.0, 2.0], [2.0, 0.0]], dtype=np.float64),
+        )
+
+
+def test_compute_ipsae2_d0_scaling_and_overrides():
+    # 50 protein residues in chain A, 50 in chain B -> length-dependent d0 > 2.0 A
+    n_per_chain = 50
+    coords_a = np.column_stack([np.linspace(0.0, 2.0, n_per_chain), np.zeros(n_per_chain), np.zeros(n_per_chain)])
+    coords_b = np.column_stack([np.linspace(0.0, 2.0, n_per_chain), np.full(n_per_chain, 2.0), np.zeros(n_per_chain)])
+    coords = np.vstack([coords_a, coords_b])
+    chains = ["A"] * n_per_chain + ["B"] * n_per_chain
+    types = ["prot"] * (2 * n_per_chain)
+    pae = np.full((2 * n_per_chain, 2 * n_per_chain), 4.0, dtype=np.float64)
+
+    rows = compute_ipsae2_from_arrays(coords, chains, types, pae)
+    expected_d0 = 1.24 * np.cbrt(50.0 - 15.0) - 1.8
+    assert rows[0]["d0_12"] == pytest.approx(expected_d0, abs=1e-6)
+    assert rows[0]["ipsae"] == pytest.approx(1.0 / (1.0 + (4.0 / expected_d0) ** 2), abs=1e-6)
+
+    fixed = compute_ipsae2_from_arrays(coords, chains, types, pae, protein_fixed_d0=4.0)
+    assert fixed[0]["d0_12"] == pytest.approx(4.0)
+    assert fixed[0]["ipsae"] == pytest.approx(0.5, abs=1e-6)
+
+    small_rows = compute_ipsae2_from_arrays(
+        np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=np.float64),
+        ["A", "B"],
+        ["prot", "prot"],
+        np.array([[0.0, 2.0], [3.0, 0.0]], dtype=np.float64),
+        protein_min_d0=1.0,
+    )
+    assert small_rows[0]["d0_12"] == pytest.approx(1.0)
+    assert small_rows[0]["ipsae12"] == pytest.approx(0.2, abs=1e-6)

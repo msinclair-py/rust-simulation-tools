@@ -288,10 +288,32 @@ fn json_scalar_to_bool(v: &Value) -> Option<bool> {
     }
 }
 
-/// Read heavy atoms from a `.pdb`, `.ent`, `.cif`, or `.mmcif` file (optionally `.gz`).
-pub fn read_atoms(path: &Path) -> Result<Vec<AtomRecord>, String> {
+/// Canonical residue identity preserving chain, residue number (with insertion code), and name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ResidueKey {
+    chain: String,
+    resnum: String,
+    resname: String,
+}
+
+/// Format the canonical scored-unit key (equal-weighting polymer residues across atom tokens).
+pub(crate) fn format_unit_key(
+    chain: &str,
+    resnum: &str,
+    resname: &str,
+    mol_type: MolType,
+    token_id: usize,
+) -> String {
+    match mol_type {
+        MolType::Protein | MolType::NucleicAcid => format!("{}:res:{}:{}", chain, resnum, resname),
+        MolType::Ligand | MolType::Ion => format!("{}:token:{}", chain, token_id),
+    }
+}
+
+/// Read a UTF-8 text file, transparently decompressing `.gz` files.
+pub(crate) fn read_text_maybe_gz(path: &Path) -> Result<String, String> {
     let lower = path.to_string_lossy().to_ascii_lowercase();
-    let content = if lower.ends_with(".gz") {
+    if lower.ends_with(".gz") {
         let file = std::fs::File::open(path)
             .map_err(|e| format!("Failed to open '{}': {}", path.display(), e))?;
         let mut decoder = GzDecoder::new(file);
@@ -299,11 +321,17 @@ pub fn read_atoms(path: &Path) -> Result<Vec<AtomRecord>, String> {
         decoder
             .read_to_string(&mut s)
             .map_err(|e| format!("Failed to decompress '{}': {}", path.display(), e))?;
-        s
+        Ok(s)
     } else {
         std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read '{}': {}", path.display(), e))?
-    };
+            .map_err(|e| format!("Failed to read '{}': {}", path.display(), e))
+    }
+}
+
+/// Read heavy atoms from a `.pdb`, `.ent`, `.cif`, or `.mmcif` file (optionally `.gz`).
+pub fn read_atoms(path: &Path) -> Result<Vec<AtomRecord>, String> {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let content = read_text_maybe_gz(path)?;
 
     let stripped = lower.strip_suffix(".gz").unwrap_or(&lower);
     let mut atoms = if stripped.ends_with(".pdb") || stripped.ends_with(".ent") {
@@ -632,18 +660,18 @@ pub fn classify_atoms(atoms: &mut [AtomRecord]) -> Result<(), String> {
     // Collect distinct residues per chain in coordinate-file order.
     let mut chain_order: Vec<String> = Vec::new();
     let mut chain_residues: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    let mut seen_res: HashSet<(String, String, String)> = HashSet::new();
+    let mut seen_res: HashSet<ResidueKey> = HashSet::new();
 
     for atom in atoms.iter() {
         if !chain_residues.contains_key(&atom.chain) {
             chain_order.push(atom.chain.clone());
             chain_residues.insert(atom.chain.clone(), Vec::new());
         }
-        let key = (
-            atom.chain.clone(),
-            atom.resnum.clone(),
-            atom.resname.clone(),
-        );
+        let key = ResidueKey {
+            chain: atom.chain.clone(),
+            resnum: atom.resnum.clone(),
+            resname: atom.resname.clone(),
+        };
         if seen_res.insert(key) {
             chain_residues
                 .get_mut(&atom.chain)
@@ -729,7 +757,6 @@ enum ModMode {
 enum LigMode {
     Atom,
     Residue,
-    Chain,
     None,
 }
 
@@ -740,14 +767,14 @@ pub fn infer_tokens(
     metadata: &PaeMetadata,
 ) -> Result<Vec<TokenRecord>, String> {
     // Group atom indices by residue_key preserving first-appearance order.
-    let mut residue_order: Vec<(String, String, String)> = Vec::new();
-    let mut residue_atoms: HashMap<(String, String, String), Vec<usize>> = HashMap::new();
+    let mut residue_order: Vec<ResidueKey> = Vec::new();
+    let mut residue_atoms: HashMap<ResidueKey, Vec<usize>> = HashMap::new();
     for (idx, atom) in atoms.iter().enumerate() {
-        let key = (
-            atom.chain.clone(),
-            atom.resnum.clone(),
-            atom.resname.clone(),
-        );
+        let key = ResidueKey {
+            chain: atom.chain.clone(),
+            resnum: atom.resnum.clone(),
+            resname: atom.resname.clone(),
+        };
         if !residue_atoms.contains_key(&key) {
             residue_order.push(key.clone());
             residue_atoms.insert(key.clone(), Vec::new());
@@ -807,7 +834,7 @@ pub fn infer_tokens(
     let mut descriptions: Vec<String> = Vec::new();
 
     for m in [ModMode::Atom, ModMode::Residue] {
-        for l in [LigMode::Atom, LigMode::Residue, LigMode::Chain] {
+        for l in [LigMode::Atom, LigMode::Residue] {
             let estimated = n_canonical
                 + if m == ModMode::Atom {
                     mod_atoms
@@ -925,8 +952,8 @@ pub fn infer_tokens(
 
 fn build_token_candidates(
     atoms: &[AtomRecord],
-    residue_order: &[(String, String, String)],
-    residue_atoms: &HashMap<(String, String, String), Vec<usize>>,
+    residue_order: &[ResidueKey],
+    residue_atoms: &HashMap<ResidueKey, Vec<usize>>,
     mod_mode: ModMode,
     lig_mode: LigMode,
 ) -> (Vec<TokenRecord>, Vec<usize>) {
@@ -971,12 +998,7 @@ fn build_token_candidates(
             let token_id = records.len() + 1;
             let is_atom_token = chunk.len() == 1
                 && (atom_tokens || matches!(ctype, MolType::Ligand | MolType::Ion));
-            let unit_key = match ctype {
-                MolType::Protein | MolType::NucleicAcid => {
-                    format!("{}:res:{}:{}", rep.chain, rep.resnum, rep.resname)
-                }
-                MolType::Ligand | MolType::Ion => format!("{}:token:{}", rep.chain, token_id),
-            };
+            let unit_key = format_unit_key(&rep.chain, &rep.resnum, &rep.resname, ctype, token_id);
             records.push(TokenRecord {
                 token_id,
                 chain: rep.chain.clone(),
@@ -1002,7 +1024,7 @@ fn build_token_candidates(
 fn compute_frame_validity(
     atoms: &[AtomRecord],
     tokens: &[TokenRecord],
-    residue_atoms: &HashMap<(String, String, String), Vec<usize>>,
+    residue_atoms: &HashMap<ResidueKey, Vec<usize>>,
     metadata: &PaeMetadata,
 ) -> Vec<bool> {
     if let Some(ref mask) = metadata.token_has_frame {
@@ -1021,7 +1043,11 @@ fn compute_frame_validity(
             if tok.mol_type == MolType::Ion {
                 return false;
             }
-            let key = (tok.chain.clone(), tok.resnum.clone(), tok.resname.clone());
+            let key = ResidueKey {
+                chain: tok.chain.clone(),
+                resnum: tok.resnum.clone(),
+                resname: tok.resname.clone(),
+            };
             let Some(idxs) = residue_atoms.get(&key) else {
                 return false;
             };

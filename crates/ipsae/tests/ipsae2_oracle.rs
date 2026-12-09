@@ -5,8 +5,10 @@ use std::io::Write;
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use rst_ipsae::ipsae2::scoring::protein_d0;
 use rst_ipsae::{
-    compute_ipsae2, compute_ipsae2_from_arrays, Ipsae2ArrayOptions, Ipsae2Params, PaeCutoffApplied,
+    compute_ipsae2, compute_ipsae2_from_arrays, Ipsae2ArrayOptions, Ipsae2Params, IpsaeSource,
+    PaeCutoffApplied,
 };
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
@@ -124,7 +126,7 @@ fn test_oracle_known_pdb_json_native_symmetric() {
     assert_eq!(ac.mol2, "ATP");
     let expected_ac = (0.8 + 0.5 + (1.0 / (1.0 + 1.5_f64.powi(2)))) / 3.0;
     assert!((ac.ipsae.unwrap() - expected_ac).abs() < 1e-6);
-    assert_eq!(ac.ipsae_source, "ipsae12");
+    assert_eq!(ac.ipsae_source, IpsaeSource::Ipsae12);
     assert_eq!(ac.n0_12, Some(3));
     assert_eq!(ac.n_scored_contact12, Some(3));
     assert!((ac.ipae12.unwrap() - 2.0).abs() < 1e-6);
@@ -433,4 +435,146 @@ fn test_oracle_token_mismatch_and_group_validation_errors() {
         };
         assert!(compute_ipsae2(&pdb, &pae, None, &params).is_err());
     }
+}
+
+#[test]
+fn test_oracle_multi_residue_protein_d0_above_floor_and_dna_duplex() {
+    let dir = TempDir::new().unwrap();
+    let num_protein = 50usize;
+    let num_dna = 6usize;
+
+    let mut cif_rows = Vec::new();
+    let mut serial = 0usize;
+    let mut push_atom =
+        |chain: &str, seq: usize, res: &str, atom: &str, el: &str, xyz: [f64; 3]| {
+            serial += 1;
+            let quoted = if atom.contains('\'') {
+                format!("\"{}\"", atom)
+            } else {
+                atom.to_string()
+            };
+            cif_rows.push(format!(
+                "ATOM {} {} {} . {} {} {} {:.3} {:.3} {:.3} {} {}",
+                serial, el, quoted, res, chain, seq, xyz[0], xyz[1], xyz[2], seq, chain
+            ));
+        };
+
+    for i in 1..=num_protein {
+        let x = (i as f64) * 0.08;
+        push_atom("A", i, "ALA", "N", "N", [x, 0.0, 0.0]);
+        push_atom("A", i, "ALA", "CA", "C", [x + 0.5, 0.0, 0.0]);
+        push_atom("A", i, "ALA", "C", "C", [x + 0.5, 0.7, 0.0]);
+    }
+    let dna_res = ["DA", "DT", "DC", "DG", "DA", "DT"];
+    for (chain, y) in [("B", 2.0), ("C", 3.0)] {
+        for i in 1..=num_dna {
+            let x = (i as f64) * 0.2;
+            push_atom(chain, i, dna_res[i - 1], "C1'", "C", [x, y, 0.0]);
+            push_atom(chain, i, dna_res[i - 1], "C3'", "C", [x + 0.6, y, 0.0]);
+            push_atom(
+                chain,
+                i,
+                dna_res[i - 1],
+                "C4'",
+                "C",
+                [x + 0.6, y + 0.7, 0.0],
+            );
+        }
+    }
+
+    let cif_path = dir.path().join("protein_dna_duplex.cif");
+    let header = "\
+data_test
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.auth_seq_id
+_atom_site.auth_asym_id
+";
+    std::fs::write(&cif_path, format!("{}{}\n", header, cif_rows.join("\n"))).unwrap();
+
+    let n = num_protein + 2 * num_dna;
+    let mut pae = vec![vec![1.0_f64; n]; n];
+    for p in 0..num_protein {
+        for db in num_protein..(num_protein + num_dna) {
+            pae[p][db] = 2.0;
+            pae[db][p] = 4.0;
+        }
+        for dc in (num_protein + num_dna)..n {
+            pae[p][dc] = 6.0;
+            pae[dc][p] = 8.0;
+        }
+        pae[p][n - 1] = 12.0; // filtered in A -> B+C direction
+    }
+    let mut chain_ids = vec!["A"; num_protein];
+    chain_ids.extend(vec!["B"; num_dna]);
+    chain_ids.extend(vec!["C"; num_dna]);
+    let pae_path = dir.path().join("duplex_pae.json");
+    std::fs::write(
+        &pae_path,
+        serde_json::json!({ "pae": pae, "token_chain_ids": chain_ids }).to_string(),
+    )
+    .unwrap();
+
+    let expected_d0_50 = protein_d0(num_protein, 2.0);
+    assert!(expected_d0_50 > 2.25 && expected_d0_50 < 2.26);
+
+    let params = Ipsae2Params {
+        groups: vec![vec!["B".into(), "C".into()]],
+        ..Default::default()
+    };
+    let rows = compute_ipsae2(&cif_path, &pae_path, None, &params).unwrap();
+    let row = rows.last().unwrap();
+    assert_eq!((row.chn1.as_str(), row.chn2.as_str()), ("B+C", "A"));
+    assert_eq!(
+        (row.type1.as_str(), row.type2.as_str()),
+        ("nuc+nuc", "prot")
+    );
+    assert_eq!(
+        (row.mol1.as_str(), row.mol2.as_str()),
+        ("DNA_6+DNA_6", "AA_50")
+    );
+    assert_eq!((row.n0_12, row.n0_21), (Some(50), Some(11)));
+    // Direction 12 scores 50 protein residues -> length-dependent d0 > 2.0 Å
+    assert!((row.d0_12.unwrap() - expected_d0_50).abs() < 1e-6);
+    assert!((row.d0_21.unwrap() - 2.0).abs() < 1e-6);
+    let exp_12 = 1.0 / (1.0 + (4.0 / expected_d0_50).powi(2));
+    let exp_21 =
+        (6.0 * (1.0 / (1.0 + 1.0_f64.powi(2))) + 5.0 * (1.0 / (1.0 + 3.0_f64.powi(2)))) / 11.0;
+    assert!((row.ipsae12.unwrap() - exp_12).abs() < 1e-6);
+    assert!((row.ipsae21.unwrap() - exp_21).abs() < 1e-6);
+    assert!((row.ipsae.unwrap() - exp_12.max(exp_21)).abs() < 1e-6);
+
+    // Mixed protein+DNA group A+B scored against C: protein d0 counts only the 50 protein residues
+    let mixed_params = Ipsae2Params {
+        groups: vec![vec!["A".into(), "B".into()]],
+        ..Default::default()
+    };
+    let mixed = compute_ipsae2(&cif_path, &pae_path, None, &mixed_params).unwrap();
+    let mrow = mixed.last().unwrap();
+    assert_eq!((mrow.chn1.as_str(), mrow.chn2.as_str()), ("A+B", "C"));
+    assert_eq!(mrow.n0_21, Some(num_protein + num_dna));
+    assert!((mrow.d0_21.unwrap() - expected_d0_50).abs() < 1e-6);
+
+    // Non-finite coordinate rejection in array API
+    let bad_coords = vec![[f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]];
+    let err = compute_ipsae2_from_arrays(
+        &bad_coords,
+        &["A".into(), "B".into()],
+        &["prot".into(), "prot".into()],
+        &[0.0, 2.0, 2.0, 0.0],
+        &Ipsae2ArrayOptions::default(),
+        &Ipsae2Params::default(),
+    )
+    .unwrap_err();
+    assert!(err.contains("finite"), "unexpected error: {}", err);
 }

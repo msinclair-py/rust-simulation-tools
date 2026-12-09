@@ -10,13 +10,12 @@
 //! - AlphaFold 2 / ColabFold: scalar `iptm` (applied only to 2-chain dimers)
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 
-use flate2::read::GzDecoder;
 use serde_json::Value;
 
 use super::npy::{read_npz_file, NpyArray};
+use super::readers::read_text_maybe_gz;
 
 pub const PAIR_IPTM_KEYS: &[&str] = &[
     "chain_pair_iptm",
@@ -147,20 +146,7 @@ pub fn read_native_confidences(
 }
 
 pub(crate) fn read_json_object(path: &Path) -> Result<serde_json::Map<String, Value>, String> {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    let content = if lower.ends_with(".gz") {
-        let file = std::fs::File::open(path)
-            .map_err(|e| format!("Failed to open '{}': {}", path.display(), e))?;
-        let mut decoder = GzDecoder::new(file);
-        let mut s = String::new();
-        decoder
-            .read_to_string(&mut s)
-            .map_err(|e| format!("Failed to decompress '{}': {}", path.display(), e))?;
-        s
-    } else {
-        std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read '{}': {}", path.display(), e))?
-    };
+    let content = read_text_maybe_gz(path)?;
 
     let val: Value = serde_json::from_str(&content)
         .map_err(|e| format!("Failed to parse JSON '{}': {}", path.display(), e))?;

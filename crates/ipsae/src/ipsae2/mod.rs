@@ -16,7 +16,7 @@ use std::str::FromStr;
 
 use contacts::{prepare_geometry, MoleculeGeometry};
 use native_iptm::{read_native_confidences, NativeConfidences};
-use readers::{classify_atoms, infer_tokens, read_atoms, read_pae, TokenRecord};
+use readers::{classify_atoms, format_unit_key, infer_tokens, read_atoms, read_pae, TokenRecord};
 use scoring::calculate_scores;
 
 /// Molecular category in ipSAE2, ordered by alignment hierarchy (`prot < nuc < lig < ion`).
@@ -64,6 +64,28 @@ impl FromStr for MolType {
                 "Unrecognized molecule type '{}'; expected 'prot'/'protein', 'nuc'/'dna'/'rna'/'nucleic_acid', 'lig'/'ligand', or 'ion'",
                 s
             )),
+        }
+    }
+}
+
+/// Selected direction for the resolved `ipsae` value of an entity pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpsaeSource {
+    /// Alignment on entity 1, scoring entity 2 (`"ipsae12"`).
+    Ipsae12,
+    /// Alignment on entity 2, scoring entity 1 (`"ipsae21"`).
+    Ipsae21,
+    /// Neither direction had valid alignment frames (`"NA"`).
+    NotApplicable,
+}
+
+impl IpsaeSource {
+    /// Canonical string label matching `DunbrackLab/IPSAE2` (`"ipsae12"`, `"ipsae21"`, `"NA"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IpsaeSource::Ipsae12 => "ipsae12",
+            IpsaeSource::Ipsae21 => "ipsae21",
+            IpsaeSource::NotApplicable => "NA",
         }
     }
 }
@@ -131,7 +153,7 @@ pub struct Ipsae2PairScore {
     pub ipsae: Option<f64>,
     pub ipsae12: Option<f64>,
     pub ipsae21: Option<f64>,
-    pub ipsae_source: String,
+    pub ipsae_source: IpsaeSource,
     pub align_token12: Option<String>,
     pub align_token21: Option<String>,
     pub ipae12: Option<f64>,
@@ -228,6 +250,9 @@ pub fn compute_ipsae2_from_arrays(
     let n = coords.len();
     if n == 0 {
         return Err("coords must be nonempty".to_string());
+    }
+    if coords.iter().any(|c| !c.iter().all(|v| v.is_finite())) {
+        return Err("coords must contain only finite coordinates".to_string());
     }
     if chains.len() != n {
         return Err(format!(
@@ -354,12 +379,7 @@ pub fn compute_ipsae2_from_arrays(
 
         let token_id = i + 1;
         let is_atom_token = matches!(mtype, MolType::Ligand | MolType::Ion);
-        let unit_key = match mtype {
-            MolType::Protein | MolType::NucleicAcid => {
-                format!("{}:res:{}:{}", chain, resnum, resname)
-            }
-            MolType::Ligand | MolType::Ion => format!("{}:token:{}", chain, token_id),
-        };
+        let unit_key = format_unit_key(chain, &resnum, &resname, mtype, token_id);
 
         tokens.push(TokenRecord {
             token_id,
