@@ -119,6 +119,136 @@ fn max_atom_norm(v: &[[f64; 3]]) -> f64 {
         .fold(0.0_f64, f64::max)
 }
 
+/// 4-point water virtual site (e.g., OPC / TIP4P `EPW`) constrained to the
+/// O–H1–H2 bisector at fixed distance `r0` from `o`.
+struct WaterExtraPoint {
+    ep: usize,
+    o: usize,
+    h1: usize,
+    h2: usize,
+    r0: f64,
+}
+
+/// Detect 4-point water extra points (`atomic_number == 0`, `mass == 0.0`)
+/// bonded to an oxygen with two hydrogen neighbors.
+fn find_water_extra_points(topology: &Topology) -> Vec<WaterExtraPoint> {
+    let z = topology.atomic_numbers();
+    let masses = topology.masses();
+    let bond_types = topology.bond_types();
+    let n_atoms = topology.n_atoms();
+
+    let has_ep = (0..n_atoms).any(|i| z[i] == 0 && masses[i] == 0.0);
+    if !has_ep {
+        return Vec::new();
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_atoms];
+    for b in topology.bonds() {
+        adj[b.i].push(b.j);
+        adj[b.j].push(b.i);
+    }
+
+    let mut eps = Vec::new();
+    for b in topology.bonds() {
+        let (o, ep) = if z[b.j] == 0 && masses[b.j] == 0.0 {
+            (b.i, b.j)
+        } else if z[b.i] == 0 && masses[b.i] == 0.0 {
+            (b.j, b.i)
+        } else {
+            continue;
+        };
+        let r0 = bond_types[b.ty].r0;
+        let hs: Vec<usize> = adj[o]
+            .iter()
+            .copied()
+            .filter(|&nb| nb != ep && z[nb] == 1)
+            .collect();
+        if hs.len() == 2 && r0 > 0.0 {
+            eps.push(WaterExtraPoint {
+                ep,
+                o,
+                h1: hs[0],
+                h2: hs[1],
+                r0,
+            });
+        }
+    }
+    eps
+}
+
+/// Project every 4-point water extra point onto its exact O–H1–H2 bisector frame:
+/// `r_ep = r_o + r0 * b / |b|` where `b = (r_h1 - r_o) + (r_h2 - r_o)`.
+fn project_water_extra_points(eps: &[WaterExtraPoint], positions: &mut [[f64; 3]]) {
+    for w in eps {
+        let o = positions[w.o];
+        let h1 = positions[w.h1];
+        let h2 = positions[w.h2];
+        let bx = (h1[0] - o[0]) + (h2[0] - o[0]);
+        let by = (h1[1] - o[1]) + (h2[1] - o[1]);
+        let bz = (h1[2] - o[2]) + (h2[2] - o[2]);
+        let norm = (bx * bx + by * by + bz * bz).sqrt();
+        if norm > 1e-12 {
+            let s = w.r0 / norm;
+            positions[w.ep] = [o[0] + bx * s, o[1] + by * s, o[2] + bz * s];
+        }
+    }
+}
+
+/// Redistribute forces on 4-point water extra points onto their parent `(O, H1, H2)`
+/// atoms via the exact chain rule of `project_water_extra_points`, then zero `F_ep`.
+fn redistribute_extra_point_forces(
+    eps: &[WaterExtraPoint],
+    positions: &[[f64; 3]],
+    forces: &mut [[f64; 3]],
+) {
+    for w in eps {
+        let f_ep = forces[w.ep];
+        let o = positions[w.o];
+        let h1 = positions[w.h1];
+        let h2 = positions[w.h2];
+        let bx = (h1[0] - o[0]) + (h2[0] - o[0]);
+        let by = (h1[1] - o[1]) + (h2[1] - o[1]);
+        let bz = (h1[2] - o[2]) + (h2[2] - o[2]);
+        let norm = (bx * bx + by * by + bz * bz).sqrt();
+        if norm > 1e-12 {
+            let inv_norm = 1.0 / norm;
+            let bhat = [bx * inv_norm, by * inv_norm, bz * inv_norm];
+            let f_dot_bhat = f_ep[0] * bhat[0] + f_ep[1] * bhat[1] + f_ep[2] * bhat[2];
+            let scale = w.r0 * inv_norm;
+            let g = [
+                scale * (f_ep[0] - f_dot_bhat * bhat[0]),
+                scale * (f_ep[1] - f_dot_bhat * bhat[1]),
+                scale * (f_ep[2] - f_dot_bhat * bhat[2]),
+            ];
+            for d in 0..3 {
+                forces[w.h1][d] += g[d];
+                forces[w.h2][d] += g[d];
+                forces[w.o][d] += f_ep[d] - 2.0 * g[d];
+            }
+        }
+        forces[w.ep] = [0.0; 3];
+    }
+}
+
+/// Evaluate forces after projecting any 4-point water extra points onto their
+/// bisector frames, and redistribute extra-point forces onto `(O, H1, H2)`.
+fn eval_projected_forces(
+    topology: &Topology,
+    ctx: &mut ForceContext,
+    eps: &[WaterExtraPoint],
+    positions: &mut [[f64; 3]],
+    forces: &mut [[f64; 3]],
+) -> EnergyComponents {
+    if !eps.is_empty() {
+        project_water_extra_points(eps, positions);
+    }
+    let comp = ctx.compute_forces(topology, positions, forces);
+    if !eps.is_empty() {
+        redistribute_extra_point_forces(eps, positions, forces);
+    }
+    comp
+}
+
 /// Safeguarded cubic Hermite interpolation minimum between `(lo, phi_lo, dphi_lo)`
 /// and `(hi, phi_hi, dphi_hi)` (Nocedal & Wright eq. 3.59).
 ///
@@ -193,6 +323,7 @@ struct LineSearchResult {
 fn wolfe_line_search(
     topology: &Topology,
     ctx: &mut ForceContext,
+    extra_points: &[WaterExtraPoint],
     coords: &[[f64; 3]],
     search_dir: &[[f64; 3]],
     energy0: f64,
@@ -222,7 +353,7 @@ fn wolfe_line_search(
             t_pos[i][1] = coords[i][1] + alpha * search_dir[i][1];
             t_pos[i][2] = coords[i][2] + alpha * search_dir[i][2];
         }
-        let comp = ctx.compute_forces(topology, t_pos, t_frc);
+        let comp = eval_projected_forces(topology, ctx, extra_points, t_pos, t_frc);
         let phi = comp.total();
         let dphi = -forces_dot(t_frc, search_dir);
         (phi, dphi, comp)
@@ -421,7 +552,11 @@ pub fn minimize(
     };
 
     // --- Create force context ---
+    let extra_points = find_water_extra_points(topology);
     let mut coords = positions.to_vec();
+    if !extra_points.is_empty() {
+        project_water_extra_points(&extra_points, &mut coords);
+    }
     let mut ctx =
         ForceContext::with_restraints(topology, &coords, box_dims, config.cutoff, restraints);
 
@@ -441,7 +576,8 @@ pub fn minimize(
     let mut cg_initialized = false;
 
     // --- Initial force evaluation ---
-    energy_components = ctx.compute_forces(topology, &coords, &mut forces);
+    energy_components =
+        eval_projected_forces(topology, &mut ctx, &extra_points, &mut coords, &mut forces);
     energy = energy_components.total();
     rms = compute_rms_gradient(&forces);
 
@@ -484,7 +620,13 @@ pub fn minimize(
         }
 
         // Evaluate energy at new positions.
-        let new_components = ctx.compute_forces(topology, &new_positions, &mut new_forces);
+        let new_components = eval_projected_forces(
+            topology,
+            &mut ctx,
+            &extra_points,
+            &mut new_positions,
+            &mut new_forces,
+        );
         let new_energy = new_components.total();
 
         if new_energy < energy {
@@ -537,7 +679,8 @@ pub fn minimize(
     // Phase 2: Conjugate Gradient (Polak-Ribiere+ with Strong Wolfe line search)
     // ====================================================================
     // Re-evaluate forces at current positions to ensure consistency.
-    energy_components = ctx.compute_forces(topology, &coords, &mut forces);
+    energy_components =
+        eval_projected_forces(topology, &mut ctx, &extra_points, &mut coords, &mut forces);
     energy = energy_components.total();
 
     let mut best_positions = vec![[0.0f64; 3]; n_atoms];
@@ -638,6 +781,7 @@ pub fn minimize(
         let ls = wolfe_line_search(
             topology,
             &mut ctx,
+            &extra_points,
             &coords,
             &search_dir,
             energy,
@@ -811,5 +955,63 @@ mod tests {
         // Extreme steep wall keeps result strictly inside [lo + 10%, hi - 10%].
         let a_wall = cubic_interpolate(0.0, -10.0, -1.0, 1.0, 1e12, 1e14);
         assert!((0.1..=0.9).contains(&a_wall), "wall safeguard got {a_wall}");
+    }
+
+    #[test]
+    fn extra_point_force_redistribution_matches_finite_difference_gradient() {
+        let ep = WaterExtraPoint {
+            ep: 3,
+            o: 0,
+            h1: 1,
+            h2: 2,
+            r0: 0.1594,
+        };
+        let eps = [ep];
+        let mut pos = [
+            [0.1, -0.2, 0.3],
+            [0.85, 0.38, 0.41],
+            [-0.51, 0.42, 0.52],
+            [0.0, 0.0, 0.0],
+        ];
+        project_water_extra_points(&eps, &mut pos);
+
+        // Linear test potential E(r_ep) = -f_ep . r_ep so analytical force on EP is f_ep.
+        let f_ep = [3.7, -2.1, 1.4];
+        let mut forces = [[0.0; 3]; 4];
+        forces[3] = f_ep;
+        redistribute_extra_point_forces(&eps, &pos, &mut forces);
+
+        // EP force must be zeroed and total force conserved.
+        assert_eq!(forces[3], [0.0; 3]);
+        for d in 0..3 {
+            let sum = forces[0][d] + forces[1][d] + forces[2][d];
+            assert!(
+                (sum - f_ep[d]).abs() < 1e-12,
+                "dim {d}: {sum} vs {}",
+                f_ep[d]
+            );
+        }
+
+        // Central finite difference for every coordinate of O, H1, H2.
+        let h = 1e-6;
+        let eval_e = |p: &[[f64; 3]; 4]| -> f64 {
+            let mut q = *p;
+            project_water_extra_points(&eps, &mut q);
+            -(f_ep[0] * q[3][0] + f_ep[1] * q[3][1] + f_ep[2] * q[3][2])
+        };
+        for atom in 0..3 {
+            for d in 0..3 {
+                let mut p_plus = pos;
+                let mut p_minus = pos;
+                p_plus[atom][d] += h;
+                p_minus[atom][d] -= h;
+                let fd_force = -(eval_e(&p_plus) - eval_e(&p_minus)) / (2.0 * h);
+                assert!(
+                    (forces[atom][d] - fd_force).abs() < 1e-8,
+                    "atom {atom} dim {d}: analytic={} fd={fd_force}",
+                    forces[atom][d]
+                );
+            }
+        }
     }
 }

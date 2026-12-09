@@ -195,8 +195,8 @@ jobs:
 
       - name: rst-mm + rst-minimize energy, force, and minimization oracle
         run: |
-          cargo test -p rst-mm --test mm_reference -- --nocapture
-          cargo test -p rst-minimize --test pme_reference --test sander_oracle -- --nocapture
+          cargo test --release -p rst-mm --test mm_reference -- --nocapture
+          cargo test --release -p rst-minimize --test pme_reference --test sander_oracle -- --nocapture
 
       - name: antechamber/sqm + parmchk2 ligand smoke oracle
         run: |

@@ -55,6 +55,24 @@ fn sander() -> Option<PathBuf> {
     found
 }
 
+/// Look up `tleap` on `PATH`, or return `None` (skip) unless
+/// `RST_REQUIRE_AMBERTOOLS` is set.
+fn tleap() -> Option<PathBuf> {
+    let found = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join("tleap"))
+            .find(|p| p.is_file())
+    });
+    if found.is_none() {
+        assert!(
+            std::env::var_os("RST_REQUIRE_AMBERTOOLS").is_none(),
+            "RST_REQUIRE_AMBERTOOLS is set but tleap is not on PATH"
+        );
+        eprintln!("skipping: tleap not on PATH (AmberTools not installed)");
+    }
+    found
+}
+
 /// Scratch directory cleaned up automatically when dropped.
 struct ScratchDir(PathBuf);
 
@@ -1249,4 +1267,217 @@ fn sander_minimization_parity_clashing_ff19sb_peptide() {
             }
         }
     }
+}
+
+/// Helper: solvate Ubiquitin (`1ubq.pdb`, 76 residues, ff19SB) with `tleap` in the
+/// requested water model (`tip3p`/`TIP3PBOX` or `opc`/`OPCBOX`) and run a 100-cycle
+/// PME minimization parity check against `sander` (`imin=1, ntmin=1`).
+fn run_ubiquitin_solvated_parity(water_leaprc: &str, water_box: &str, label: &str) {
+    let Some(sander_bin) = sander() else {
+        return;
+    };
+    let Some(tleap_bin) = tleap() else {
+        return;
+    };
+
+    let pdb_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/1ubq.pdb");
+    let scratch = ScratchDir::new(&format!("ubq_{water_leaprc}"));
+    let prmtop_path = scratch.path().join("ubq.prmtop");
+    let inpcrd_path = scratch.path().join("ubq.inpcrd");
+    let leap_in = scratch.path().join("tleap.in");
+    std::fs::write(
+        &leap_in,
+        format!(
+            "source leaprc.protein.ff19SB\n\
+             source leaprc.water.{water_leaprc}\n\
+             p = loadpdb {}\n\
+             solvatebox p {water_box} 8.0\n\
+             saveamberparm p {} {}\n\
+             quit\n",
+            pdb_path.display(),
+            prmtop_path.display(),
+            inpcrd_path.display(),
+        ),
+    )
+    .expect("write tleap.in");
+
+    let leap_out = Command::new(&tleap_bin)
+        .current_dir(scratch.path())
+        .args(["-f"])
+        .arg(&leap_in)
+        .output()
+        .expect("spawn tleap");
+    assert!(
+        leap_out.status.success() && prmtop_path.is_file() && inpcrd_path.is_file(),
+        "tleap failed for {label}: {}",
+        String::from_utf8_lossy(&leap_out.stderr)
+    );
+
+    let top = parse_prmtop(&prmtop_path).expect("parse ubq prmtop");
+    let crd = parse_inpcrd(&inpcrd_path).expect("parse ubq inpcrd");
+    let box_dims = crd.box_dimensions.expect("solvated ubiquitin has box");
+    let mut start_coords = crd.positions.clone();
+    project_water_extra_points(&top, &mut start_coords);
+
+    let initial_chiral: Vec<(usize, f64)> = (0..top.n_residues())
+        .filter_map(|r| {
+            let n = find_residue_atom(&top, r, "N")?;
+            let ca = find_residue_atom(&top, r, "CA")?;
+            let c = find_residue_atom(&top, r, "C")?;
+            let cb = find_residue_atom(&top, r, "CB")?;
+            Some((
+                r,
+                chiral_volume(
+                    start_coords[n],
+                    start_coords[ca],
+                    start_coords[c],
+                    start_coords[cb],
+                ),
+            ))
+        })
+        .collect();
+    assert_eq!(initial_chiral.len(), 70, "1UBQ has 70 chiral L-amino acids");
+
+    let initial_amides: Vec<(usize, bool)> = (0..top.n_residues().saturating_sub(1))
+        .filter_map(|r| {
+            let ca1 = find_residue_atom(&top, r, "CA")?;
+            let c1 = find_residue_atom(&top, r, "C")?;
+            let n2 = find_residue_atom(&top, r + 1, "N")?;
+            let ca2 = find_residue_atom(&top, r + 1, "CA")?;
+            let omega = dihedral_deg(
+                start_coords[ca1],
+                start_coords[c1],
+                start_coords[n2],
+                start_coords[ca2],
+            );
+            Some((r, omega.abs() > 140.0))
+        })
+        .collect();
+    assert_eq!(initial_amides.len(), 75, "1UBQ has 75 peptide bonds");
+
+    let mut ctx = ForceContext::new(&top, &start_coords, Some(box_dims), 8.0);
+    let mut f0 = vec![[0.0; 3]; start_coords.len()];
+    let e0 = ctx.compute_forces(&top, &start_coords, &mut f0).total();
+    let rms0 = rms_gradient(&f0);
+
+    let cfg = MinimizeConfig {
+        max_cycles: 100,
+        sd_cycles: 25,
+        convergence_rms: 0.05,
+        cutoff: 8.0,
+        ..MinimizeConfig::default()
+    };
+    let rst_res = minimize(&top, &crd.positions, Some(box_dims), &cfg).expect("rst-minimize");
+
+    let sander_min = run_sander_minimize(
+        &sander_bin,
+        scratch.path(),
+        &prmtop_path,
+        &inpcrd_path,
+        "imin=1, ntmin=1, maxcyc=100, ncyc=25, drms=0.05, ntb=1, cut=8.0, ntpr=25, ntxo=1",
+    );
+    let mut sander_coords = sander_min.positions;
+    project_water_extra_points(&top, &mut sander_coords);
+    let mut f_sander = vec![[0.0; 3]; sander_coords.len()];
+    let e_sander = ctx
+        .compute_forces(&top, &sander_coords, &mut f_sander)
+        .total();
+
+    eprintln!(
+        "{label} ({} atoms): start E={e0:.2} (rms={rms0:.2}) -> rst E={:.2} (rms={:.4}, cyc={}), sander E={e_sander:.2}",
+        top.n_atoms(),
+        rst_res.final_energy,
+        rst_res.final_rms,
+        rst_res.cycles
+    );
+
+    assert!(
+        rst_res.final_energy.is_finite(),
+        "{label}: non-finite energy"
+    );
+    assert!(
+        rst_res.final_energy < e0 - 5_000.0,
+        "{label}: expected >5000 kcal/mol energy drop, got {e0:.2} -> {:.2}",
+        rst_res.final_energy
+    );
+    assert!(
+        rst_res.final_energy > -200_000.0,
+        "{label}: energy collapsed unphysically to {:.2}",
+        rst_res.final_energy
+    );
+    assert!(
+        rst_res.final_rms < 5.0 && rst_res.final_rms < rms0 * 0.25,
+        "{label}: final RMS too high ({:.4} vs start {rms0:.2})",
+        rst_res.final_rms
+    );
+    assert!(
+        rst_res.final_energy <= e_sander + 500.0,
+        "{label}: rst energy ({:.2}) lagged sander ({e_sander:.2}) by >500 kcal/mol",
+        rst_res.final_energy
+    );
+
+    // Zero chirality inversions across all 70 L-amino acids.
+    for &(r, init_vol) in &initial_chiral {
+        let n = find_residue_atom(&top, r, "N").unwrap();
+        let ca = find_residue_atom(&top, r, "CA").unwrap();
+        let c = find_residue_atom(&top, r, "C").unwrap();
+        let cb = find_residue_atom(&top, r, "CB").unwrap();
+        let vol = chiral_volume(
+            rst_res.positions[n],
+            rst_res.positions[ca],
+            rst_res.positions[c],
+            rst_res.positions[cb],
+        );
+        assert!(
+            vol.signum() == init_vol.signum() && vol.abs() > 0.5,
+            "{label}: chirality inversion at residue {r}: initial={init_vol:.3}, final={vol:.3}"
+        );
+    }
+
+    // Zero cis/trans amide flips across all 75 peptide bonds.
+    for &(r, was_trans) in &initial_amides {
+        let ca1 = find_residue_atom(&top, r, "CA").unwrap();
+        let c1 = find_residue_atom(&top, r, "C").unwrap();
+        let n2 = find_residue_atom(&top, r + 1, "N").unwrap();
+        let ca2 = find_residue_atom(&top, r + 1, "CA").unwrap();
+        let omega = dihedral_deg(
+            rst_res.positions[ca1],
+            rst_res.positions[c1],
+            rst_res.positions[n2],
+            rst_res.positions[ca2],
+        );
+        assert_eq!(
+            omega.abs() > 140.0,
+            was_trans,
+            "{label}: amide flip at peptide bond {r}->{}: omega={omega:.1} deg",
+            r + 1
+        );
+    }
+
+    // For 4-point water (OPC), verify every EPW stayed locked to its bisector frame.
+    let mut projected = rst_res.positions.clone();
+    project_water_extra_points(&top, &mut projected);
+    let max_ep_drift = rst_res
+        .positions
+        .iter()
+        .zip(projected.iter())
+        .map(|(a, b)| {
+            let d = sub(*a, *b);
+            dot(d, d).sqrt()
+        })
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_ep_drift < 1e-10,
+        "{label}: 4-point water EPW drifted from bisector frame by {max_ep_drift:.3e} A"
+    );
+}
+
+#[test]
+fn sander_minimization_parity_ubiquitin_tip3p() {
+    run_ubiquitin_solvated_parity("tip3p", "TIP3PBOX", "ubiquitin_tip3p");
+}
+
+#[test]
+fn sander_minimization_parity_ubiquitin_opc() {
+    run_ubiquitin_solvated_parity("opc", "OPCBOX", "ubiquitin_opc");
 }
