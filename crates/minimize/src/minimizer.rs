@@ -23,6 +23,19 @@ use crate::restraints::PositionalRestraints;
 /// Maximum deviation (in degrees) from 90° allowed for orthorhombic PME boxes.
 pub(crate) const ORTHORHOMBIC_ANGLE_TOL_DEG: f64 = 1e-3;
 
+/// Armijo sufficient-decrease constant for Strong Wolfe line search.
+const WOLFE_C1: f64 = 1e-4;
+/// Strong curvature constant for Polak-Ribière+ CG (Nocedal & Wright Ch. 5: c2 < 0.5).
+const WOLFE_C2: f64 = 0.1;
+/// Maximum force evaluations per CG line search.
+const MAX_LINE_SEARCH_EVALS: usize = 10;
+/// Maximum single-atom displacement (Å) for an initial CG line-search probe.
+const MAX_INIT_ATOM_STEP: f64 = 0.5;
+/// Maximum single-atom displacement (Å) during line-search bracketing expansion.
+const MAX_BRACKET_ATOM_STEP: f64 = 2.0;
+/// Fractional margin from bracket endpoints below which cubic interpolation falls back to bisection.
+const CUBIC_SAFEGUARD: f64 = 0.1;
+
 /// Verify that all periodic box angles are within [`ORTHORHOMBIC_ANGLE_TOL_DEG`] of 90°.
 pub(crate) fn validate_orthorhombic_angles(angles: [f64; 3]) -> Result<(), String> {
     for (label, angle) in [
@@ -95,6 +108,236 @@ fn forces_dot(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
 /// Compute the norm of a force/vector array.
 fn forces_norm(f: &[[f64; 3]]) -> f64 {
     forces_dot(f, f).sqrt()
+}
+
+/// Compute the maximum single-atom Euclidean norm in a 3N vector.
+fn max_atom_norm(v: &[[f64; 3]]) -> f64 {
+    v.iter()
+        .map(|a| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt())
+        .fold(0.0_f64, f64::max)
+}
+
+/// Safeguarded cubic Hermite interpolation minimum between `(lo, phi_lo, dphi_lo)`
+/// and `(hi, phi_hi, dphi_hi)` (Nocedal & Wright eq. 3.59).
+///
+/// Falls back to bisection if the cubic discriminant is invalid or the
+/// minimizer falls within [`CUBIC_SAFEGUARD`] of either endpoint (protecting
+/// against steep `1/r^12` steric walls).
+fn cubic_interpolate(
+    lo: f64,
+    phi_lo: f64,
+    dphi_lo: f64,
+    hi: f64,
+    phi_hi: f64,
+    dphi_hi: f64,
+) -> f64 {
+    let mid = 0.5 * (lo + hi);
+    let span = hi - lo;
+    if span.abs() < 1e-18
+        || !phi_lo.is_finite()
+        || !phi_hi.is_finite()
+        || !dphi_lo.is_finite()
+        || !dphi_hi.is_finite()
+    {
+        return mid;
+    }
+
+    let d1 = dphi_lo + dphi_hi - 3.0 * (phi_lo - phi_hi) / (lo - hi);
+    let disc = d1 * d1 - dphi_lo * dphi_hi;
+    if !disc.is_finite() || disc < 0.0 {
+        return mid;
+    }
+
+    let d2 = span.signum() * disc.sqrt();
+    let denom = dphi_hi - dphi_lo + 2.0 * d2;
+    if denom.abs() < 1e-30 {
+        return mid;
+    }
+
+    let alpha = hi - span * (dphi_hi + d2 - d1) / denom;
+    let margin = CUBIC_SAFEGUARD * span.abs();
+    let min_bound = lo.min(hi) + margin;
+    let max_bound = lo.max(hi) - margin;
+    if !alpha.is_finite() || alpha < min_bound || alpha > max_bound {
+        mid
+    } else {
+        alpha
+    }
+}
+
+/// Outcome of a Strong Wolfe line search.
+struct LineSearchResult {
+    /// Accepted step length along `search_dir` (0.0 if no downhill point found).
+    alpha: f64,
+    /// Energy at the accepted step (or initial energy if not accepted).
+    energy: f64,
+    /// Energy components at the accepted step.
+    components: EnergyComponents,
+    /// Number of force evaluations consumed.
+    evals: usize,
+    /// Whether a strictly downhill step was accepted (`positions` and `forces` updated).
+    accepted: bool,
+}
+
+/// Strong Wolfe line search with cubic Hermite interpolation (Nocedal & Wright
+/// Algorithms 3.5 & 3.6).
+///
+/// Evaluates `phi(alpha) = E(coords + alpha * search_dir)` and
+/// `phi'(alpha) = -F(coords + alpha * search_dir) . search_dir`.
+/// On acceptance, writes the winning coordinates and forces into `best_positions`
+/// and `best_forces`.
+#[allow(clippy::too_many_arguments)]
+fn wolfe_line_search(
+    topology: &Topology,
+    ctx: &mut ForceContext,
+    coords: &[[f64; 3]],
+    search_dir: &[[f64; 3]],
+    energy0: f64,
+    dphi0: f64,
+    alpha_init: f64,
+    alpha_max: f64,
+    max_evals: usize,
+    trial_positions: &mut [[f64; 3]],
+    trial_forces: &mut [[f64; 3]],
+    best_positions: &mut [[f64; 3]],
+    best_forces: &mut [[f64; 3]],
+) -> LineSearchResult {
+    let n_atoms = coords.len();
+    let mut evals = 0usize;
+
+    let mut best_alpha = 0.0_f64;
+    let mut best_energy = energy0;
+    let mut best_components = EnergyComponents::default();
+
+    let eval_at = |alpha: f64,
+                   ctx: &mut ForceContext,
+                   t_pos: &mut [[f64; 3]],
+                   t_frc: &mut [[f64; 3]]|
+     -> (f64, f64, EnergyComponents) {
+        for i in 0..n_atoms {
+            t_pos[i][0] = coords[i][0] + alpha * search_dir[i][0];
+            t_pos[i][1] = coords[i][1] + alpha * search_dir[i][1];
+            t_pos[i][2] = coords[i][2] + alpha * search_dir[i][2];
+        }
+        let comp = ctx.compute_forces(topology, t_pos, t_frc);
+        let phi = comp.total();
+        let dphi = -forces_dot(t_frc, search_dir);
+        (phi, dphi, comp)
+    };
+
+    let mut alpha_prev = 0.0_f64;
+    let mut phi_prev = energy0;
+    let mut dphi_prev = dphi0;
+
+    let mut alpha = alpha_init.clamp(1e-12, alpha_max);
+
+    // Bracket endpoints if Phase A brackets a minimum: (lo, phi_lo, dphi_lo, hi, phi_hi, dphi_hi).
+    let mut bracket: Option<(f64, f64, f64, f64, f64, f64)> = None;
+
+    // --- Phase A: Bracketing ---
+    while evals < max_evals {
+        let (phi, dphi, comp) = eval_at(alpha, ctx, trial_positions, trial_forces);
+        evals += 1;
+
+        if phi.is_finite() && phi < best_energy {
+            best_alpha = alpha;
+            best_energy = phi;
+            best_components = comp.clone();
+            best_positions[..n_atoms].copy_from_slice(&trial_positions[..n_atoms]);
+            best_forces[..n_atoms].copy_from_slice(&trial_forces[..n_atoms]);
+        }
+
+        if !phi.is_finite()
+            || phi > energy0 + WOLFE_C1 * alpha * dphi0
+            || (evals > 1 && phi >= phi_prev)
+        {
+            bracket = Some((alpha_prev, phi_prev, dphi_prev, alpha, phi, dphi));
+            break;
+        }
+
+        if dphi.abs() <= -WOLFE_C2 * dphi0 {
+            best_positions[..n_atoms].copy_from_slice(&trial_positions[..n_atoms]);
+            best_forces[..n_atoms].copy_from_slice(&trial_forces[..n_atoms]);
+            return LineSearchResult {
+                alpha,
+                energy: phi,
+                components: comp,
+                evals,
+                accepted: true,
+            };
+        }
+
+        if dphi >= 0.0 {
+            bracket = Some((alpha, phi, dphi, alpha_prev, phi_prev, dphi_prev));
+            break;
+        }
+
+        if alpha >= alpha_max {
+            break;
+        }
+
+        alpha_prev = alpha;
+        phi_prev = phi;
+        dphi_prev = dphi;
+        alpha = (2.0 * alpha).min(alpha_max);
+    }
+
+    // --- Phase B: Zoom with safeguarded cubic Hermite interpolation ---
+    if let Some((mut lo, mut phi_lo, mut dphi_lo, mut hi, mut phi_hi, mut dphi_hi)) = bracket {
+        while evals < max_evals {
+            let scale = lo.abs().max(hi.abs()).max(1.0);
+            if (hi - lo).abs() < 1e-14 * scale {
+                break;
+            }
+
+            let alpha_j = cubic_interpolate(lo, phi_lo, dphi_lo, hi, phi_hi, dphi_hi);
+            let (phi_j, dphi_j, comp_j) = eval_at(alpha_j, ctx, trial_positions, trial_forces);
+            evals += 1;
+
+            if phi_j.is_finite() && phi_j < best_energy {
+                best_alpha = alpha_j;
+                best_energy = phi_j;
+                best_components = comp_j.clone();
+                best_positions[..n_atoms].copy_from_slice(&trial_positions[..n_atoms]);
+                best_forces[..n_atoms].copy_from_slice(&trial_forces[..n_atoms]);
+            }
+
+            if !phi_j.is_finite() || phi_j > energy0 + WOLFE_C1 * alpha_j * dphi0 || phi_j >= phi_lo
+            {
+                hi = alpha_j;
+                phi_hi = phi_j;
+                dphi_hi = dphi_j;
+            } else {
+                if dphi_j.abs() <= -WOLFE_C2 * dphi0 {
+                    best_positions[..n_atoms].copy_from_slice(&trial_positions[..n_atoms]);
+                    best_forces[..n_atoms].copy_from_slice(&trial_forces[..n_atoms]);
+                    return LineSearchResult {
+                        alpha: alpha_j,
+                        energy: phi_j,
+                        components: comp_j,
+                        evals,
+                        accepted: true,
+                    };
+                }
+                if dphi_j * (hi - lo) >= 0.0 {
+                    hi = lo;
+                    phi_hi = phi_lo;
+                    dphi_hi = dphi_lo;
+                }
+                lo = alpha_j;
+                phi_lo = phi_j;
+                dphi_lo = dphi_j;
+            }
+        }
+    }
+
+    LineSearchResult {
+        alpha: best_alpha,
+        energy: best_energy,
+        components: best_components,
+        evals,
+        accepted: best_alpha > 0.0 && best_energy < energy0,
+    }
 }
 
 // ============================================================================
@@ -283,11 +526,17 @@ pub fn minimize(
     }
 
     // ====================================================================
-    // Phase 2: Conjugate Gradient (Polak-Ribiere)
+    // Phase 2: Conjugate Gradient (Polak-Ribiere+ with Strong Wolfe line search)
     // ====================================================================
     // Re-evaluate forces at current positions to ensure consistency.
     energy_components = ctx.compute_forces(topology, &coords, &mut forces);
     energy = energy_components.total();
+
+    let mut best_positions = vec![[0.0f64; 3]; n_atoms];
+    let mut best_forces = vec![[0.0f64; 3]; n_atoms];
+    let mut prev_alpha: Option<f64> = None;
+    let mut prev_dphi0: Option<f64> = None;
+    let mut last_log_bucket = cycle / 100;
 
     while cycle < total_cycles {
         rms = compute_rms_gradient(&forces);
@@ -307,74 +556,110 @@ pub fn minimize(
             });
         }
 
+        let mut used_cg = false;
         if !cg_initialized {
-            // First CG iteration: search direction = forces (= -gradient).
+            // First CG iteration (or after restart): steepest-descent direction.
             search_dir[..n_atoms].copy_from_slice(&forces[..n_atoms]);
-            prev_forces[..n_atoms].copy_from_slice(&forces[..n_atoms]);
             cg_initialized = true;
         } else {
-            // Polak-Ribiere beta:
-            // beta = dot(f, f - f_prev) / dot(f_prev, f_prev)
+            // Polak-Ribiere+ beta:
+            // beta = max(0, dot(f, f - f_prev) / dot(f_prev, f_prev))
             let prev_dot = forces_dot(&prev_forces, &prev_forces);
 
             let beta = if prev_dot.abs() < 1e-30 {
                 0.0
             } else {
-                // Compute dot(forces, forces - prev_forces).
                 let mut numerator = 0.0;
                 for i in 0..n_atoms {
                     for d in 0..3 {
                         numerator += forces[i][d] * (forces[i][d] - prev_forces[i][d]);
                     }
                 }
-                (numerator / prev_dot).max(0.0) // Restart if negative.
+                (numerator / prev_dot).max(0.0)
             };
 
-            // Update search direction: s = f + beta * s_old.
-            for i in 0..n_atoms {
-                search_dir[i][0] = forces[i][0] + beta * search_dir[i][0];
-                search_dir[i][1] = forces[i][1] + beta * search_dir[i][1];
-                search_dir[i][2] = forces[i][2] + beta * search_dir[i][2];
+            if beta > 0.0 {
+                for i in 0..n_atoms {
+                    search_dir[i][0] = forces[i][0] + beta * search_dir[i][0];
+                    search_dir[i][1] = forces[i][1] + beta * search_dir[i][1];
+                    search_dir[i][2] = forces[i][2] + beta * search_dir[i][2];
+                }
+                used_cg = true;
+            } else {
+                search_dir[..n_atoms].copy_from_slice(&forces[..n_atoms]);
             }
-
-            // Save current forces as prev.
-            prev_forces[..n_atoms].copy_from_slice(&forces[..n_atoms]);
         }
 
-        // Line search along the search direction.
+        // Directional derivative phi'(0) = -F . d must be strictly negative.
+        let mut dphi0 = -forces_dot(&forces, &search_dir);
+        if dphi0 >= 0.0 {
+            if used_cg {
+                // Non-descent conjugate direction: restart along steepest descent.
+                search_dir[..n_atoms].copy_from_slice(&forces[..n_atoms]);
+                dphi0 = -forces_dot(&forces, &search_dir);
+                used_cg = false;
+                prev_alpha = None;
+                prev_dphi0 = None;
+            }
+            if dphi0 >= 0.0 {
+                break;
+            }
+        }
+
         let dir_norm = forces_norm(&search_dir);
-        if dir_norm < 1e-30 {
+        let max_d = max_atom_norm(&search_dir);
+        if dir_norm < 1e-30 || max_d < 1e-30 {
             break;
         }
 
-        let scale = step_size / dir_norm;
-        for i in 0..n_atoms {
-            new_positions[i][0] = coords[i][0] + scale * search_dir[i][0];
-            new_positions[i][1] = coords[i][1] + scale * search_dir[i][1];
-            new_positions[i][2] = coords[i][2] + scale * search_dir[i][2];
-        }
+        let alpha_init_max = MAX_INIT_ATOM_STEP / max_d;
+        let alpha_max = MAX_BRACKET_ATOM_STEP / max_d;
+        let alpha_init = match (prev_alpha, prev_dphi0) {
+            (Some(pa), Some(pd)) if pd < 0.0 => (pa * pd / dphi0).clamp(1e-10, alpha_init_max),
+            _ => (step_size / dir_norm).clamp(1e-10, alpha_init_max),
+        };
 
-        // Evaluate at new positions.
-        let new_components = ctx.compute_forces(topology, &new_positions, &mut new_forces);
-        let new_energy = new_components.total();
+        let remaining = total_cycles - cycle;
+        let max_evals = MAX_LINE_SEARCH_EVALS.min(remaining);
+        let ls = wolfe_line_search(
+            topology,
+            &mut ctx,
+            &coords,
+            &search_dir,
+            energy,
+            dphi0,
+            alpha_init,
+            alpha_max,
+            max_evals,
+            &mut new_positions,
+            &mut new_forces,
+            &mut best_positions,
+            &mut best_forces,
+        );
+        cycle += ls.evals;
 
-        if new_energy < energy {
-            // Accept step.
-            coords[..n_atoms].copy_from_slice(&new_positions[..n_atoms]);
-            forces[..n_atoms].copy_from_slice(&new_forces[..n_atoms]);
-            energy = new_energy;
-            energy_components = new_components;
-            step_size *= 1.2;
-        } else {
-            // Backtrack: halve step and try again next cycle.
-            step_size *= 0.5;
-            // Reset CG to restart (losing conjugacy after rejection).
+        if ls.accepted {
+            prev_forces[..n_atoms].copy_from_slice(&forces[..n_atoms]);
+            coords[..n_atoms].copy_from_slice(&best_positions[..n_atoms]);
+            forces[..n_atoms].copy_from_slice(&best_forces[..n_atoms]);
+            energy = ls.energy;
+            energy_components = ls.components;
+            prev_alpha = Some(ls.alpha);
+            prev_dphi0 = Some(dphi0);
+            step_size = (ls.alpha * dir_norm).clamp(1e-8, 1.0);
+        } else if used_cg {
+            // CG direction stalled; restart from steepest descent on next step.
             cg_initialized = false;
+            prev_alpha = None;
+            prev_dphi0 = None;
+            step_size *= 0.5;
+        } else {
+            // Even steepest descent could not reduce energy further (precision floor).
+            break;
         }
 
-        cycle += 1;
-
-        if cycle % 100 == 0 {
+        if cycle / 100 > last_log_bucket {
+            last_log_bucket = cycle / 100;
             rms = compute_rms_gradient(&forces);
             info!(
                 "  CG  {:>6}: energy = {:>14.4}  RMS = {:>12.6}  step = {:.6}",
@@ -478,5 +763,39 @@ mod tests {
         assert!((result.final_energy - (-100.0)).abs() < 1e-10);
         assert_eq!(result.cycles, 500);
         assert!(result.converged);
+    }
+
+    #[test]
+    fn cubic_interpolate_exact_quadratic_both_orientations() {
+        // phi(a) = (a - 1)^2, phi'(a) = 2(a - 1), exact minimizer at a = 1.0.
+        let phi = |a: f64| (a - 1.0).powi(2);
+        let dphi = |a: f64| 2.0 * (a - 1.0);
+
+        let a_fwd = cubic_interpolate(0.0, phi(0.0), dphi(0.0), 3.0, phi(3.0), dphi(3.0));
+        assert!((a_fwd - 1.0).abs() < 1e-12, "forward got {a_fwd}");
+
+        let a_rev = cubic_interpolate(3.0, phi(3.0), dphi(3.0), 0.0, phi(0.0), dphi(0.0));
+        assert!((a_rev - 1.0).abs() < 1e-12, "reversed got {a_rev}");
+    }
+
+    #[test]
+    fn cubic_interpolate_exact_cubic() {
+        // phi(a) = a^3 - 3a^2 + 2 -> phi'(a) = 3a^2 - 6a, local min at a = 2.0.
+        let phi = |a: f64| a.powi(3) - 3.0 * a.powi(2) + 2.0;
+        let dphi = |a: f64| 3.0 * a.powi(2) - 6.0 * a;
+
+        let a = cubic_interpolate(0.5, phi(0.5), dphi(0.5), 3.5, phi(3.5), dphi(3.5));
+        assert!((a - 2.0).abs() < 1e-12, "cubic min got {a}");
+    }
+
+    #[test]
+    fn cubic_interpolate_safeguards_nonfinite_and_wall() {
+        // Non-finite high endpoint (e.g., 1/r^12 clash) falls back to midpoint.
+        let a_inf = cubic_interpolate(0.0, -10.0, -5.0, 2.0, f64::INFINITY, f64::INFINITY);
+        assert!((a_inf - 1.0).abs() < 1e-12);
+
+        // Extreme steep wall keeps result strictly inside [lo + 10%, hi - 10%].
+        let a_wall = cubic_interpolate(0.0, -10.0, -1.0, 1.0, 1e12, 1e14);
+        assert!((0.1..=0.9).contains(&a_wall), "wall safeguard got {a_wall}");
     }
 }

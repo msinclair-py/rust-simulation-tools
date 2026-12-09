@@ -9,7 +9,7 @@ Automated differential validation of `rust-simulation-tools` against pinned **Am
 | **AM1-BCC Charges** (`rst-am1` / `rst-antechamber`) | `sqm` + `antechamber` (66 ligands, 798 atoms) | R² = `0.999997`, RMSE = `0.0005 e`, max \|Δq\| = `0.0101 e`, type mismatches = `0/0/0` |
 | **MM Energies & Forces** (`rst-mm` / `rst-minimize`) | `sander` (7 fixtures, vacuum + `ntr=1` + PME) | Max \|ΔE\| = `4.97e-05 kcal/mol`; vacuum force R² = `1.000000` (RMSE `1.51e-05`); PME force R² = `1.000000` |
 | **MM-GBSA / MM-PBSA** (`rst-mmpbsa`) | `sander` + `MMPBSA.py` (5,757-atom Born radii, 3 complexes) | Born Rᵢ max \|ΔR\| = `5.15e-05 Å`; GB R² = `1.000000` (RMSE `0.003 kcal/mol`); decomp min ρ = `1.000` |
-| **Energy Minimization** (`rst-minimize`) | `sander` `imin=1` (clashing GAFF2 ligand & `ff19SB` peptide) | Ligand \|ΔE_final\| = `0.0012 kcal/mol`; peptide clash `11,406` → `-31.06 kcal/mol` (0/6 chiral inv, 0/5 amide flips) |
+| **Energy Minimization** (`rst-minimize`) | `sander` `imin=1` (clashing GAFF2 ligand & `ff19SB` peptide) | Ligand \|ΔE_final\| = `0.0021 kcal/mol`; peptide clash `11,406` → `-64.30 kcal/mol` (0/6 chiral inv, 0/5 amide flips) |
 | **MD Stability Smoke** (`rst-tleap` → `rst-minimize` → `sander`) | `sander` NVE & NPT (`ff19SB` + OPC + 0.15 M NaCl) | NVE drift = `6.12e-05 kcal/(mol·atom)`; NPT final ρ = `0.9209 g/cm³`; 0 SHAKE errors |
 
 ## Parity & Stability Figures
