@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.4.1](https://github.com/msinclair-py/rust-simulation-tools/compare/v0.4.0...v0.4.1) (2026-12-10)
+
+
+### Features
+
+* **ipsae:** implement directional ipSAE2 scoring and predictor parsers ([#93](https://github.com/msinclair-py/rust-simulation-tools/issues/93)) ([bfda3ff](https://github.com/msinclair-py/rust-simulation-tools/commit/bfda3fff45293f8e543a41b08d33d5494818119e))
+
+
+### Performance Improvements
+
+* **minimize:** use Strong Wolfe cubic-interpolation line search in CG ([#94](https://github.com/msinclair-py/rust-simulation-tools/issues/94)) ([91a8d05](https://github.com/msinclair-py/rust-simulation-tools/commit/91a8d05b98d2a052b1aa83edf68f172ffa35a956))
+
+
+### Documentation
+
+* **skills:** update skills for current API and add rst-fingerprint ([#95](https://github.com/msinclair-py/rust-simulation-tools/issues/95)) ([8f21e8c](https://github.com/msinclair-py/rust-simulation-tools/commit/8f21e8c24b56237a228b1885137df515277839c6))
+
+
+### Miscellaneous Chores
+
+* release 0.4.1 ([83e68d3](https://github.com/msinclair-py/rust-simulation-tools/commit/83e68d3634fa360e73200a998f9b3d35cc78bbdd))
+
 ## [0.4.0](https://github.com/msinclair-py/rust-simulation-tools/compare/v0.3.0...v0.4.0) (2026-12-08)
 
 
