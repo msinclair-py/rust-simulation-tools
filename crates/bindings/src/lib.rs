@@ -8,7 +8,8 @@ mod wrapping;
 
 use ndarray::{Array2, Array3};
 use numpy::{
-    PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, ToPyArray,
+    PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+    PyReadonlyArrayDyn, ToPyArray,
 };
 use pyo3::exceptions::{PyIOError, PyRuntimeWarning, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -2105,6 +2106,249 @@ fn compute_ipsae_from_arrays_py<'py>(
     ipsae_result_to_dict(py, &result)
 }
 
+fn ipsae2_pair_to_dict<'py>(
+    py: Python<'py>,
+    pair: &rst_ipsae::Ipsae2PairScore,
+    include_legacy_metrics: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("chn1", &pair.chn1)?;
+    d.set_item("chn2", &pair.chn2)?;
+    d.set_item("type1", &pair.type1)?;
+    d.set_item("type2", &pair.type2)?;
+    d.set_item("mol1", &pair.mol1)?;
+    d.set_item("mol2", &pair.mol2)?;
+    d.set_item("iptm", pair.iptm)?;
+    d.set_item("ipsae", pair.ipsae)?;
+    d.set_item("ipsae12", pair.ipsae12)?;
+    d.set_item("ipsae21", pair.ipsae21)?;
+    d.set_item("ipsae_source", pair.ipsae_source.as_str())?;
+    d.set_item("align_token12", &pair.align_token12)?;
+    d.set_item("align_token21", &pair.align_token21)?;
+    d.set_item("iPAE12", pair.ipae12)?;
+    d.set_item("iPAE21", pair.ipae21)?;
+    d.set_item("n0_12", pair.n0_12)?;
+    d.set_item("n0_21", pair.n0_21)?;
+    d.set_item("d0_12", pair.d0_12)?;
+    d.set_item("d0_21", pair.d0_21)?;
+    d.set_item("n_scored_contact12", pair.n_scored_contact12)?;
+    d.set_item("n_scored_contact21", pair.n_scored_contact21)?;
+    match pair.pae_cutoff12 {
+        rst_ipsae::PaeCutoffApplied::Value(v) => d.set_item("pae_cutoff12", v)?,
+        rst_ipsae::PaeCutoffApplied::None => d.set_item("pae_cutoff12", "none")?,
+        rst_ipsae::PaeCutoffApplied::NotApplicable => d.set_item("pae_cutoff12", "NA")?,
+    }
+    match pair.pae_cutoff21 {
+        rst_ipsae::PaeCutoffApplied::Value(v) => d.set_item("pae_cutoff21", v)?,
+        rst_ipsae::PaeCutoffApplied::None => d.set_item("pae_cutoff21", "none")?,
+        rst_ipsae::PaeCutoffApplied::NotApplicable => d.set_item("pae_cutoff21", "NA")?,
+    }
+    d.set_item("native_iptm12", pair.native_iptm12)?;
+    d.set_item("native_iptm21", pair.native_iptm21)?;
+    if include_legacy_metrics {
+        d.set_item("pDockQ", pair.pdockq)?;
+        d.set_item("pDockQ2", pair.pdockq2)?;
+        d.set_item("LIS", pair.lis)?;
+    }
+    Ok(d)
+}
+
+/// Compute directional ipSAE2 interface scores from structure and predictor PAE/confidence files.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(
+    name = "compute_ipsae2",
+    signature = (
+        structure_path,
+        pae_path,
+        *,
+        confidence_path=None,
+        groups=None,
+        pae_cutoff=10.0,
+        contact_cutoff=5.0,
+        fixed_d0=2.0,
+        protein_min_d0=2.0,
+        protein_fixed_d0=None,
+        all_pairs=false,
+        include_legacy_metrics=false,
+        pdockq_cutoff=8.0,
+    )
+)]
+fn compute_ipsae2_py<'py>(
+    py: Python<'py>,
+    structure_path: &str,
+    pae_path: &str,
+    confidence_path: Option<&str>,
+    groups: Option<Vec<Vec<String>>>,
+    pae_cutoff: f64,
+    contact_cutoff: f64,
+    fixed_d0: f64,
+    protein_min_d0: f64,
+    protein_fixed_d0: Option<f64>,
+    all_pairs: bool,
+    include_legacy_metrics: bool,
+    pdockq_cutoff: f64,
+) -> PyResult<Bound<'py, PyList>> {
+    let params = rst_ipsae::Ipsae2Params {
+        pae_cutoff,
+        contact_cutoff,
+        fixed_d0,
+        protein_min_d0,
+        protein_fixed_d0,
+        all_pairs,
+        groups: groups.unwrap_or_default(),
+        include_legacy_metrics,
+        pdockq_cutoff,
+    };
+    let rows = rst_ipsae::compute_ipsae2(
+        std::path::Path::new(structure_path),
+        std::path::Path::new(pae_path),
+        confidence_path.map(std::path::Path::new),
+        &params,
+    )
+    .map_err(PyValueError::new_err)?;
+
+    let dicts: Vec<Bound<'py, PyDict>> = rows
+        .iter()
+        .map(|p| ipsae2_pair_to_dict(py, p, include_legacy_metrics))
+        .collect::<PyResult<_>>()?;
+    PyList::new(py, &dicts)
+}
+
+/// Compute directional ipSAE2 interface scores from in-memory token arrays.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(
+    name = "compute_ipsae2_from_arrays",
+    signature = (
+        coords,
+        chains,
+        token_types,
+        pae,
+        *,
+        resnames=None,
+        resnums=None,
+        atom_names=None,
+        frame_valid=None,
+        plddt=None,
+        native_iptm=None,
+        groups=None,
+        pae_cutoff=10.0,
+        contact_cutoff=5.0,
+        fixed_d0=2.0,
+        protein_min_d0=2.0,
+        protein_fixed_d0=None,
+        all_pairs=false,
+        include_legacy_metrics=false,
+        pdockq_cutoff=8.0,
+    )
+)]
+fn compute_ipsae2_from_arrays_py<'py>(
+    py: Python<'py>,
+    coords: PyReadonlyArray2<'py, f64>,
+    chains: Vec<String>,
+    token_types: Vec<String>,
+    pae: PyReadonlyArrayDyn<'py, f64>,
+    resnames: Option<Vec<String>>,
+    resnums: Option<Vec<String>>,
+    atom_names: Option<Vec<String>>,
+    frame_valid: Option<Vec<bool>>,
+    plddt: Option<PyReadonlyArray1<'py, f64>>,
+    native_iptm: Option<std::collections::HashMap<(String, String), f64>>,
+    groups: Option<Vec<Vec<String>>>,
+    pae_cutoff: f64,
+    contact_cutoff: f64,
+    fixed_d0: f64,
+    protein_min_d0: f64,
+    protein_fixed_d0: Option<f64>,
+    all_pairs: bool,
+    include_legacy_metrics: bool,
+    pdockq_cutoff: f64,
+) -> PyResult<Bound<'py, PyList>> {
+    let coords_arr = coords.as_array();
+    if coords_arr.shape()[1] != 3 {
+        return Err(PyValueError::new_err(format!(
+            "coords must have shape (N, 3), got ({}, {})",
+            coords_arr.shape()[0],
+            coords_arr.shape()[1]
+        )));
+    }
+    let n = coords_arr.shape()[0];
+    let mut coord_vec = Vec::with_capacity(n);
+    for i in 0..n {
+        coord_vec.push([coords_arr[[i, 0]], coords_arr[[i, 1]], coords_arr[[i, 2]]]);
+    }
+
+    let pae_arr = pae.as_array();
+    let pae_vec: Vec<f64> = match pae_arr.ndim() {
+        1 => pae_arr.iter().copied().collect(),
+        2 => {
+            if pae_arr.shape()[0] != n || pae_arr.shape()[1] != n {
+                return Err(PyValueError::new_err(format!(
+                    "2D pae must have shape ({0}, {0}), got ({1}, {2})",
+                    n,
+                    pae_arr.shape()[0],
+                    pae_arr.shape()[1]
+                )));
+            }
+            let mut v = Vec::with_capacity(n * n);
+            for i in 0..n {
+                for j in 0..n {
+                    v.push(pae_arr[[i, j]]);
+                }
+            }
+            v
+        }
+        d => {
+            return Err(PyValueError::new_err(format!(
+                "pae must be a 1D (N*N,) or 2D (N, N) array, got {}D",
+                d
+            )));
+        }
+    };
+
+    let plddt_slice = match &plddt {
+        Some(arr) => Some(arr.as_slice().map_err(PyValueError::new_err)?),
+        None => None,
+    };
+
+    let options = rst_ipsae::Ipsae2ArrayOptions {
+        resnames: resnames.as_deref(),
+        resnums: resnums.as_deref(),
+        atom_names: atom_names.as_deref(),
+        frame_valid: frame_valid.as_deref(),
+        plddt: plddt_slice,
+        native_iptm: native_iptm.as_ref(),
+    };
+    let params = rst_ipsae::Ipsae2Params {
+        pae_cutoff,
+        contact_cutoff,
+        fixed_d0,
+        protein_min_d0,
+        protein_fixed_d0,
+        all_pairs,
+        groups: groups.unwrap_or_default(),
+        include_legacy_metrics,
+        pdockq_cutoff,
+    };
+
+    let rows = rst_ipsae::compute_ipsae2_from_arrays(
+        &coord_vec,
+        &chains,
+        &token_types,
+        &pae_vec,
+        &options,
+        &params,
+    )
+    .map_err(PyValueError::new_err)?;
+
+    let dicts: Vec<Bound<'py, PyDict>> = rows
+        .iter()
+        .map(|p| ipsae2_pair_to_dict(py, p, include_legacy_metrics))
+        .collect::<PyResult<_>>()?;
+    PyList::new(py, &dicts)
+}
+
 // ============================================================================
 // TLEAP: SystemBuilder and System
 // ============================================================================
@@ -2908,6 +3152,8 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // ipSAE
     m.add_function(wrap_pyfunction!(compute_ipsae_py, m)?)?;
     m.add_function(wrap_pyfunction!(compute_ipsae_from_arrays_py, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_ipsae2_py, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_ipsae2_from_arrays_py, m)?)?;
 
     // tleap (System Builder)
     m.add_class::<PySystem>()?;

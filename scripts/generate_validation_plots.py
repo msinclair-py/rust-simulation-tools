@@ -822,6 +822,7 @@ def plot_minimization(in_dir: Path, out_dir: Path) -> dict[str, Any] | None:
         title: str,
         use_symlog: bool,
         key: str,
+        callout_loc: str = "lower right",
     ) -> None:
         if not data:
             return
@@ -880,7 +881,7 @@ def plot_minimization(in_dir: Path, out_dir: Path) -> dict[str, Any] | None:
         else:
             gap = abs(float(data["rst_final_energy"]) - float(data["sander_final_energy"]))
             lines.append(f"|ΔE_final| = {gap:.4f} kcal/mol")
-        add_callout(ax, "\n".join(lines), loc="lower right")
+        add_callout(ax, "\n".join(lines), loc=callout_loc)
 
         summary[key] = {
             "initial_energy": float(data["initial_energy"]),
@@ -907,6 +908,7 @@ def plot_minimization(in_dir: Path, out_dir: Path) -> dict[str, Any] | None:
         "(b) Clashing ff19SB Peptide (106 Atoms, Symlog)",
         use_symlog=True,
         key="peptide",
+        callout_loc="lower left",
     )
 
     fig.tight_layout(w_pad=2.2)

@@ -8,11 +8,12 @@ package correctly.
 | Skill | Covers |
 |-------|--------|
 | [`rust-simulation-tools`](rust-simulation-tools/SKILL.md) | Overview, install/build, loading topologies & trajectories; routes to the rest |
-| [`rst-build-system`](rst-build-system/SKILL.md) | `SystemBuilder`: force fields, solvation, ions, write prmtop/inpcrd/PDB |
+| [`rst-build-system`](rst-build-system/SKILL.md) | `SystemBuilder`: force fields, PDB/mmCIF/ligand loading, solvation, salt/ions, in-memory parameterization, writing prmtop/inpcrd/PDB |
 | [`rst-parameterize-ligand`](rst-parameterize-ligand/SKILL.md) | GAFF2 typing + AM1-BCC/Gasteiger charges; raw AM1 charges |
-| [`rst-trajectory-analysis`](rst-trajectory-analysis/SKILL.md) | Selections, SASA, alignment, unwrapping, interaction fingerprints |
+| [`rst-trajectory-analysis`](rst-trajectory-analysis/SKILL.md) | Selections, SASA, alignment, PBC unwrapping |
+| [`rst-fingerprint`](rst-fingerprint/SKILL.md) | Per-residue LJ & electrostatic interaction fingerprints (`FingerprintSession`) |
 | [`rst-mmpbsa`](rst-mmpbsa/SKILL.md) | MM-PBSA / MM-GBSA binding free energy, decomposition, entropy |
-| [`rst-minimize`](rst-minimize/SKILL.md) | Energy minimization with optional restraints |
+| [`rst-minimize`](rst-minimize/SKILL.md) | Energy minimization (file-based or in-memory) with optional restraints |
 | [`rst-ipsae`](rst-ipsae/SKILL.md) | ipSAE / pDockQ / LIS interface confidence scoring |
 
 ## Using with Claude Code

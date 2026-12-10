@@ -1,6 +1,6 @@
 ---
 name: rst-parameterize-ligand
-description: Parameterize small-molecule ligands with rust_simulation_tools' built-in antechamber — assign GAFF2 atom types and AM1-BCC or Gasteiger partial charges, write a parameterized mol2, or compute raw AM1 Mulliken charges. Use for "parameterize a ligand", "GAFF2 atom types", "AM1-BCC charges", "antechamber", "Gasteiger charges", or "AM1 charges".
+description: Parameterize small-molecule ligands with rust_simulation_tools' built-in antechamber. Use for GAFF2 atom typing, AM1-BCC or Gasteiger partial charges, writing parameterized mol2 files, or raw AM1 Mulliken charges.
 ---
 
 # Ligand parameterization (antechamber / AM1-BCC)
@@ -15,10 +15,10 @@ matching AmberTools' `sqm` to <0.001 e. No external AmberTools install needed.
 import rust_simulation_tools as rst
 
 rst.parameterize_ligand(
-    input_path="ligand.sdf",        # SDF or mol2 input
-    output_path="ligand_gaff2.mol2",# writes GAFF2 types + charges
-    net_charge=0,                   # formal charge of the molecule
-    charge_method="am1bcc",         # "am1bcc" (accurate) or "gasteiger" (fast)
+    input_path="ligand.sdf",         # SDF or mol2 input
+    output_path="ligand_gaff2.mol2", # writes GAFF2 types + charges
+    net_charge=0,                    # formal charge of the molecule
+    charge_method="am1bcc",          # "am1bcc" (accurate) or "gasteiger" (fast)
 )
 ```
 Use `am1bcc` for production force fields; `gasteiger` only for quick/approximate
@@ -27,8 +27,10 @@ charges. The output mol2 carries GAFF2 atom types and per-atom charges ready for
 
 ## Integrated with SystemBuilder
 
-`builder.load_ligand("ligand.sdf", net_charge=0)` runs this parameterization
-internally and returns a ready-to-combine `System`. See `rst-build-system`.
+`builder.load_ligand("ligand.sdf", net_charge=0, charge_method="am1bcc")` runs
+antechamber internally and returns a ready-to-combine `System` without writing
+intermediate `.mol2`/`.frcmod` files. Custom `.frcmod` / `.lib` overlays remain
+supported via `load_custom_frcmod` / `load_custom_lib`. See `rst-build-system`.
 
 ## Raw AM1 Mulliken charges
 
@@ -53,6 +55,4 @@ Notes:
 - AM1 uses the NDDO approximation (overlap is identity for same-atom pairs), so
   Mulliken charge reduces to `q = Z - sum(P_diag)`.
 
-For the equivalent AmberTools commands (`antechamber -c bcc -at gaff2`,
-`parmchk2`), and how to feed a `.frcmod`/`.lib` into a build, see
-`rst-build-system`. Full example: `examples/example_antechamber.py`.
+Full example: `examples/example_antechamber.py`.

@@ -1,5 +1,11 @@
+pub mod ipsae2;
 pub mod parser;
 pub mod scoring;
+
+pub use ipsae2::{
+    compute_ipsae2, compute_ipsae2_from_arrays, Ipsae2ArrayOptions, Ipsae2PairScore, Ipsae2Params,
+    IpsaeSource, MolType, PaeCutoffApplied,
+};
 
 use std::collections::HashMap;
 use std::path::Path;

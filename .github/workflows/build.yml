@@ -27,7 +27,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       full: ${{ steps.plan.outputs.full }}
-      os: ${{ steps.plan.outputs.os }}
       python-versions: ${{ steps.plan.outputs.python-versions }}
       interpreters: ${{ steps.plan.outputs.interpreters }}
       min-python: ${{ steps.plan.outputs.min-python }}
@@ -75,25 +74,22 @@ jobs:
               )
 
           full = os.environ["FULL_TIER"].strip() == "true"
-          os_list = ["ubuntu-latest", "macos-latest"] if full else ["ubuntu-latest"]
           py_list = versions if full else [versions[0], versions[-1]]
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"full={'true' if full else 'false'}\n")
-              out.write(f"os={json.dumps(os_list)}\n")
               out.write(f"python-versions={json.dumps(py_list)}\n")
               out.write(f"interpreters={' '.join(versions)}\n")
               out.write(f"min-python={versions[0]}\n")
           PY
 
   test:
-    name: Test on ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    name: Test on ubuntu-latest / Python ${{ matrix.python-version }}
     needs: [configure]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.configure.outputs.os) }}
         python-version: ${{ fromJSON(needs.configure.outputs.python-versions) }}
 
     steps:
@@ -132,6 +128,53 @@ jobs:
       - name: Run tests with coverage
         run: |
           pytest tests/ -v --cov=rust_simulation_tools --cov-report=xml --cov-report=term
+
+  # Run all supported Python versions sequentially on a single macOS runner to
+  # avoid macOS arm64 runner capacity timeouts from fanning out 5 parallel jobs.
+  test-macos:
+    name: Test on macos-latest (all Python versions)
+    needs: [configure]
+    if: needs.configure.outputs.full == 'true'
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build and test across Python versions
+        env:
+          INTERPRETERS: ${{ needs.configure.outputs.interpreters }}
+        run: |
+          set -euo pipefail
+          for py in $INTERPRETERS; do
+            echo "::group::Test on macOS / Python $py"
+            uv venv --python "$py" ".venv-$py"
+            uv pip install --python ".venv-$py/bin/python" maturin pytest pytest-cov numpy coverage
+            ".venv-$py/bin/maturin" build --release --interpreter ".venv-$py/bin/python" --out "dist-$py"
+            uv pip install --python ".venv-$py/bin/python" --no-index --find-links "dist-$py" rust_simulation_tools
+            ".venv-$py/bin/pytest" tests/ -v
+            echo "::endgroup::"
+          done
 
   rust-tests:
     name: Rust tests
@@ -195,8 +238,8 @@ jobs:
 
       - name: rst-mm + rst-minimize energy, force, and minimization oracle
         run: |
-          cargo test -p rst-mm --test mm_reference -- --nocapture
-          cargo test -p rst-minimize --test pme_reference --test sander_oracle -- --nocapture
+          cargo test --release -p rst-mm --test mm_reference -- --nocapture
+          cargo test --release -p rst-minimize --test pme_reference --test sander_oracle -- --nocapture
 
       - name: antechamber/sqm + parmchk2 ligand smoke oracle
         run: |
@@ -255,7 +298,7 @@ jobs:
   build-wheels:
     name: Build wheels on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    needs: [configure, test]
+    needs: [configure, test, test-macos]
     if: needs.configure.outputs.full == 'true'
     strategy:
       matrix:
@@ -293,7 +336,7 @@ jobs:
   build-sdist:
     name: Build source distribution
     runs-on: ubuntu-latest
-    needs: [configure, test]
+    needs: [configure, test, test-macos]
     if: needs.configure.outputs.full == 'true'
 
     steps:
@@ -318,7 +361,7 @@ jobs:
     name: Release to PyPI
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release
-    needs: [test, rust-tests, ambertools-oracle, ambertools-nightly, build-wheels, build-sdist]
+    needs: [test, test-macos, rust-tests, ambertools-oracle, ambertools-nightly, build-wheels, build-sdist]
     permissions:
       id-token: write
 
