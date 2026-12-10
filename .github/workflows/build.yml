@@ -129,10 +129,11 @@ jobs:
         run: |
           pytest tests/ -v --cov=rust_simulation_tools --cov-report=xml --cov-report=term
 
-  # Run all supported Python versions sequentially on a single macOS runner to
-  # avoid macOS arm64 runner capacity timeouts from fanning out 5 parallel jobs.
+  # Run all supported Python versions sequentially and upload the release wheels
+  # on a single macOS runner to minimize macOS arm64 runner acquisitions and
+  # avoid capacity timeouts.
   test-macos:
-    name: Test on macos-latest (all Python versions)
+    name: Test and build wheels on macos-latest
     needs: [configure]
     if: needs.configure.outputs.full == 'true'
     runs-on: macos-latest
@@ -166,6 +167,7 @@ jobs:
           INTERPRETERS: ${{ needs.configure.outputs.interpreters }}
         run: |
           set -euo pipefail
+          mkdir -p dist
           for py in $INTERPRETERS; do
             echo "::group::Test on macOS / Python $py"
             uv venv --python "$py" ".venv-$py"
@@ -173,8 +175,16 @@ jobs:
             ".venv-$py/bin/maturin" build --release --interpreter ".venv-$py/bin/python" --out "dist-$py"
             uv pip install --python ".venv-$py/bin/python" --no-index --find-links "dist-$py" rust_simulation_tools
             ".venv-$py/bin/pytest" tests/ -v
+            cp "dist-$py"/*.whl dist/
             echo "::endgroup::"
           done
+
+      - name: Upload macOS wheels
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-macos-latest-aarch64
+          path: dist/*.whl
+          retention-days: 30
 
   rust-tests:
     name: Rust tests
@@ -296,17 +306,10 @@ jobs:
         continue-on-error: true
 
   build-wheels:
-    name: Build wheels on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    needs: [configure, test, test-macos]
+    name: Build wheels on ubuntu-latest
+    runs-on: ubuntu-latest
+    needs: [configure, test]
     if: needs.configure.outputs.full == 'true'
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64
-          - os: macos-latest
-            target: aarch64
 
     steps:
       - uses: actions/checkout@v7
@@ -329,14 +332,14 @@ jobs:
       - name: Upload wheels
         uses: actions/upload-artifact@v7
         with:
-          name: wheels-${{ matrix.os }}-${{ matrix.target }}
+          name: wheels-ubuntu-latest-x86_64
           path: dist/*.whl
           retention-days: 30
 
   build-sdist:
     name: Build source distribution
     runs-on: ubuntu-latest
-    needs: [configure, test, test-macos]
+    needs: [configure, test]
     if: needs.configure.outputs.full == 'true'
 
     steps:
