@@ -84,8 +84,9 @@ unwrapped, boxes = rst.unwrap_dcd(
     topology=topo,            # or fragment_indices=...
 )
 
-# Unwrap an in-memory (n_frames, n_atoms, 3) trajectory:
-unwrapped = rst.unwrap_system(trajectory, boxes, topology=topo)
+# Unwrap an in-memory (n_frames, n_atoms, 3) trajectory
+# (box_dimensions has shape (n_frames, 3) in Å — slice boxes[:, :3] if from DcdReader.read_all()):
+unwrapped = rst.unwrap_system(trajectory, boxes[:, :3], topology=topo)
 ```
 
 ## Interaction fingerprints
