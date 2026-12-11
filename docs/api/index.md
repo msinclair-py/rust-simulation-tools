@@ -20,7 +20,7 @@ API documentation is generated statically from the bundled PEP 561 type stubs (`
 
 | Domain | Description | Key entry points |
 | :--- | :--- | :--- |
-| [System Building & Topology](system-building.md) | Load a Parameter set, apply Frcmod overlays, solvate, add ions, and read/write `Prmtop`/`Inpcrd` | `SystemBuilder`, `System`, `AmberTopology`, `read_prmtop`, `read_inpcrd`, `extract_subtopology` |
+| [System Building & Topology](system-building.md) | Load a Parameter set, apply Frcmod overlays, solvate, add ions, and read/write `Prmtop`/`Inpcrd` | `BornRadiiSet`, `SystemBuilder`, `System`, `AmberTopology`, `read_prmtop`, `read_inpcrd`, `extract_subtopology` |
 | [Parameterization & AM1-BCC](parameterization.md) | `GAFF2` atom typing and `AM1-BCC` / Gasteiger partial charges for small-molecule ligands | `parameterize_ligand`, `compute_am1_charges` |
 | [Minimization & Molecular Mechanics](minimization.md) | Steepest-descent and conjugate-gradient energy minimization with PME, CMAP, and restraints | `minimize`, `minimize_topology`, `MinimizeConfig`, `MinimizeResult`, `EnergyComponents` |
 | [Trajectories & Wrapping](trajectories.md) | `DCD`/`mdcrd` trajectory reading, whole-Fragment PBC unwrapping, and Kabsch alignment | `DcdReader`, `MdcrdReader`, `read_dcd_header`, `unwrap_system`, `unwrap_dcd`, `kabsch_align` |

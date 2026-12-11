@@ -519,11 +519,12 @@ fn born_radii_sets_match_tleap_and_parmed() {
         let script = r#"
 import sys
 from parmed.amber import AmberParm
-from parmed.tools.changeradii import ChRad
+from parmed.tools.actions import changeRadii
 
 ref_path, ours_path, rset = sys.argv[1], sys.argv[2], sys.argv[3]
 ref = AmberParm(ref_path)
-ChRad(ref, rset)
+changeRadii(ref, rset).execute()
+ref.remake_parm()
 ours = AmberParm(ours_path)
 
 for section in ("RADII", "SCREEN"):
@@ -606,9 +607,10 @@ from parmed.tools.actions import HMassRepartition
 ref_path, ours_path, dowater_flag = sys.argv[1], sys.argv[2], sys.argv[3]
 ref = AmberParm(ref_path)
 if dowater_flag == "true":
-    HMassRepartition(ref, "3.024 dowater").execute()
+    HMassRepartition(ref, "3.024", "dowater").execute()
 else:
     HMassRepartition(ref, "3.024").execute()
+ref.remake_parm()
 ours = AmberParm(ours_path)
 
 for section in ("MASS", "RADII", "SCREEN"):
