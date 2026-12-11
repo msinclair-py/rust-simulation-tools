@@ -23,7 +23,7 @@ use rst_core::fingerprint::{
 };
 use rst_core::kabsch::kabsch_align;
 use rst_core::selection::{Selection, SubsetSelection};
-use rst_core::topology::Topology;
+use rst_core::topology::{BornRadiiSet, Topology, DEFAULT_HMR_MASS};
 use rst_core::trajectory::dcd::{read_dcd_header, DcdReader, ReadAllError};
 use rst_core::trajectory::{FrameRange, MdcrdReader, TrajectoryFormat};
 
@@ -431,6 +431,27 @@ impl PySelection {
 // AMBER PRMTOP
 // ============================================================================
 
+/// Named Born radii set for Generalized Born / Poisson-Boltzmann solvation.
+#[pyclass(name = "BornRadiiSet", eq, eq_int, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PyBornRadiiSet {
+    Bondi = 0,
+    Mbondi = 1,
+    Mbondi2 = 2,
+    Mbondi3 = 3,
+}
+
+impl PyBornRadiiSet {
+    fn to_rust(self) -> BornRadiiSet {
+        match self {
+            PyBornRadiiSet::Bondi => BornRadiiSet::Bondi,
+            PyBornRadiiSet::Mbondi => BornRadiiSet::Mbondi,
+            PyBornRadiiSet::Mbondi2 => BornRadiiSet::Mbondi2,
+            PyBornRadiiSet::Mbondi3 => BornRadiiSet::Mbondi3,
+        }
+    }
+}
+
 /// A Topology. Python keeps the historical class name `AmberTopology`
 /// so existing scripts keep working (ADR-0001: bindings only translate).
 #[pyclass(name = "AmberTopology")]
@@ -473,6 +494,49 @@ impl PyTopology {
     /// Per-atom LJ ε in kcal/mol.
     fn epsilons<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.inner.epsilons())
+    }
+
+    /// Per-atom masses in amu.
+    fn masses<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.inner.masses().to_vec())
+    }
+
+    /// Per-atom intrinsic Born radii in Å.
+    fn radii<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.inner.radii().to_vec())
+    }
+
+    /// Per-atom Generalized Born screening factors.
+    fn screen<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.inner.screen().to_vec())
+    }
+
+    /// Return a new AmberTopology with intrinsic Born radii and GB screening factors
+    /// assigned according to `radius_set`.
+    fn with_born_radii(&self, radius_set: PyBornRadiiSet) -> PyTopology {
+        PyTopology {
+            inner: self.inner.with_born_radii(radius_set.to_rust()),
+        }
+    }
+
+    /// Return a new AmberTopology with hydrogen masses repartitioned to `target_h_mass`
+    /// (default 3.024 amu), conserving total molecular mass.
+    #[pyo3(signature = (target_h_mass=DEFAULT_HMR_MASS, repartition_water=false))]
+    fn repartition_hydrogen_masses(
+        &self,
+        target_h_mass: f64,
+        repartition_water: bool,
+    ) -> PyResult<PyTopology> {
+        let inner = self
+            .inner
+            .repartition_hydrogen_masses(target_h_mass, repartition_water)
+            .map_err(PyValueError::new_err)?;
+        Ok(PyTopology { inner })
+    }
+
+    /// Serialize this topology directly to an AMBER7-format prmtop file.
+    fn write_prmtop(&self, path: &str) -> PyResult<()> {
+        self.inner.write_prmtop(path).map_err(PyIOError::new_err)
     }
 
     fn atom_residue_indices<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
@@ -2487,6 +2551,11 @@ impl PySystemBuilder {
         Ok(())
     }
 
+    /// Set the Born radii set assigned during parameterization (default: `BornRadiiSet.Mbondi`).
+    fn set_born_radii(&mut self, radius_set: PyBornRadiiSet) {
+        self.inner.set_born_radii(radius_set.to_rust());
+    }
+
     // -- Structure loading --
 
     /// Load a PDB file and return a System.
@@ -3156,6 +3225,7 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_ipsae2_from_arrays_py, m)?)?;
 
     // tleap (System Builder)
+    m.add_class::<PyBornRadiiSet>()?;
     m.add_class::<PySystem>()?;
     m.add_class::<PySystemBuilder>()?;
 

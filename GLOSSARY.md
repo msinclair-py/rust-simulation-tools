@@ -24,6 +24,26 @@ _Avoid_: force field params, ff params
 A force-field modification file whose entries override matching entries in the Parameter set loaded before it.
 _Avoid_: patch, overlay file
 
+**Residue template**:
+A force-field definition of a single residue's atoms, atom types, partial charges, internal bonds, reference coordinates, and optional polymer head/tail attachment points, loaded from an AMBER `.lib`/`.off` library or constructed by residue preparation.
+_Avoid_: lib entry, unit, residue def
+
+**Born radii set**:
+A named parameterization (`bondi`, `mbondi`, `mbondi2`, `mbondi3`) assigning intrinsic atomic radii and Generalized Born screening factors to a Topology for continuum solvation.
+_Avoid_: PBradii, GB radii
+
+**Hydrogen mass repartitioning**:
+A Topology transformation that transfers mass from bonded heavy atoms onto non-water hydrogens (typically to 3.024 amu) so MD integrators can use larger timesteps without changing total molecular mass.
+_Avoid_: mass scaling, H-mass tweak
+
+**Empirical parameter fallback**:
+The `parmchk2`-style estimation of missing bonded force-field parameters by analogue substitution and empirical rules when an atom-type combination is absent from `gaff2.dat`.
+_Avoid_: parameter guessing, auto-frcmod
+
+**LJ pair override**:
+An off-diagonal Lennard-Jones A/B coefficient pair for two specific atom types that overrides standard Lorentz–Berthelot combining rules (`LJEDIT` in a Frcmod, e.g. in `RNA.Shaw`).
+_Avoid_: NBFIX, custom LJ
+
 **CMAP**:
 A residue-specific correction to the backbone energy, tabulated on a grid of the φ and ψ torsion angles. A Parameter set holds the grids; a Topology holds one CMAP term per non-terminal residue that has a grid. ff19SB relies on CMAP in place of the backbone torsions it zeroes.
 _Avoid_: correction map, cross-term (alone)

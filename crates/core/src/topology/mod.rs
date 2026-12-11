@@ -8,14 +8,18 @@
 //! Units follow ADR-0002: Å, kcal/mol, radians and elementary charges.
 //! Indices are 0-based throughout.
 
+mod born;
 mod builder;
+mod hmr;
 
 use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::forcefield::CmapGrid;
 
+pub use born::BornRadiiSet;
 pub use builder::TopologyBuilder;
+pub use hmr::DEFAULT_HMR_MASS;
 
 /// One atom, as handed to [`TopologyBuilder::add_atom`].
 #[derive(Debug, Clone, PartialEq)]
@@ -243,6 +247,7 @@ pub struct Topology {
     masses: Vec<f64>,
     radii: Vec<f64>,
     screen: Vec<f64>,
+    radius_set_label: String,
 
     residue_labels: Vec<String>,
     residue_starts: Vec<usize>,
@@ -312,6 +317,11 @@ impl Topology {
     /// GB screening parameters.
     pub fn screen(&self) -> &[f64] {
         &self.screen
+    }
+
+    /// The `RADIUS_SET` header label (e.g. `"modified Bondi radii (mbondi)"`).
+    pub fn radius_set_label(&self) -> &str {
+        &self.radius_set_label
     }
 
     // ---- residues ----
@@ -584,6 +594,7 @@ impl Topology {
 
         let mut b = TopologyBuilder::new(&self.title);
         b.set_lj_table(self.lj.clone());
+        b.set_radius_set_label(self.radius_set_label.clone());
         let residue_of = self.atom_residue_indices();
         let mut last_residue = None;
         let mut closed_residues = std::collections::HashSet::new();
@@ -641,6 +652,11 @@ impl Topology {
             }
         }
         b.build()
+    }
+
+    /// Write this topology to an AMBER7-format prmtop file.
+    pub fn write_prmtop<P: AsRef<std::path::Path>>(&self, path: P) -> Result<(), String> {
+        crate::amber::prmtop_writer::write_prmtop(self, path.as_ref())
     }
 
     /// Atom `i` as a builder [`Atom`].
