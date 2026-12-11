@@ -244,34 +244,64 @@ impl ParameterSet {
         }
     }
 
-    // ----- construction (parsers) -------------------------------------------
+    // ----- construction (parsers & empirical parameter fallback) ------------
 
-    pub(crate) fn insert_atom_type(&mut self, at: AtomType) {
+    /// Insert or replace an atom type definition.
+    pub fn insert_atom_type(&mut self, at: AtomType) {
         self.atom_types.insert(at.name.clone(), at);
     }
 
-    pub(crate) fn insert_bond(&mut self, p: BondParam) {
+    /// Insert or replace a bond parameter entry.
+    pub fn insert_bond(&mut self, p: BondParam) {
         self.bonds.insert(bond_key(&p.type1, &p.type2), p);
     }
 
-    pub(crate) fn insert_angle(&mut self, p: AngleParam) {
+    /// Insert or replace an angle parameter entry.
+    pub fn insert_angle(&mut self, p: AngleParam) {
         self.angles
             .insert(angle_key(&p.type1, &p.type2, &p.type3), p);
     }
 
     /// Insert a dihedral entry, replacing any existing entry with the same key.
-    pub(crate) fn insert_dihedral(&mut self, p: DihedralParam) {
+    pub fn insert_dihedral(&mut self, p: DihedralParam) {
         self.dihedrals
             .insert(dihedral_key(&p.type1, &p.type2, &p.type3, &p.type4), p);
     }
 
-    pub(crate) fn insert_improper(&mut self, p: ImproperParam) {
+    /// Insert or replace an improper dihedral parameter entry.
+    pub fn insert_improper(&mut self, p: ImproperParam) {
         self.impropers
             .insert(improper_key(&p.type1, &p.type2, &p.type3, &p.type4), p);
     }
 
-    pub(crate) fn insert_lj(&mut self, p: LjParam) {
+    /// Insert or replace a Lennard-Jones parameter entry.
+    pub fn insert_lj(&mut self, p: LjParam) {
         self.lj.insert(p.atom_type.clone(), p);
+    }
+
+    /// Whether this parameter set contains any bond definitions.
+    pub fn has_bonds(&self) -> bool {
+        !self.bonds.is_empty()
+    }
+
+    /// Iterate over all bond parameter entries.
+    pub fn all_bonds(&self) -> impl Iterator<Item = &BondParam> {
+        self.bonds.values()
+    }
+
+    /// Iterate over all angle parameter entries.
+    pub fn all_angles(&self) -> impl Iterator<Item = &AngleParam> {
+        self.angles.values()
+    }
+
+    /// Iterate over all proper dihedral parameter entries.
+    pub fn all_dihedrals(&self) -> impl Iterator<Item = &DihedralParam> {
+        self.dihedrals.values()
+    }
+
+    /// Iterate over all improper dihedral parameter entries.
+    pub fn all_impropers(&self) -> impl Iterator<Item = &ImproperParam> {
+        self.impropers.values()
     }
 
     pub(crate) fn push_nb_equivalence(&mut self, eq: NbEquiv) {

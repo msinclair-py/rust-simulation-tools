@@ -13,8 +13,13 @@ pub(crate) mod data;
 pub(crate) mod equivalence;
 pub(crate) mod gasteiger;
 pub(crate) mod molecule;
+pub mod parmchk2;
 
 pub use molecule::{AcAtom, AcBond, AcMolecule, AromaticType, BondOrder};
+pub use parmchk2::{
+    generate_frcmod, generate_frcmod_from_file, generate_frcmod_with_base, EstimatedTerm,
+    Parmchk2Config, Parmchk2Result, ParmchkTermKind,
+};
 
 /// Charge calculation method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +52,12 @@ pub struct AntechamberConfig {
     pub net_charge: i32,
     /// Charge calculation method.
     pub charge_method: ChargeMethod,
+    /// Whether to optimize ligand geometry with AM1 before computing AM1-BCC
+    /// charges (default: `true`, matching AmberTools `antechamber -c bcc` / `sqm`).
+    ///
+    /// Set to `false` for fast single-point AM1-BCC charges (`sqm` with `maxcyc=0`).
+    /// Input 3D coordinates on the returned molecule are always preserved.
+    pub optimize_geometry: bool,
 }
 
 impl Default for AntechamberConfig {
@@ -54,6 +65,7 @@ impl Default for AntechamberConfig {
         Self {
             net_charge: 0,
             charge_method: ChargeMethod::Am1Bcc,
+            optimize_geometry: true,
         }
     }
 }
@@ -116,7 +128,7 @@ pub fn run_antechamber(
     // Step 6: Charge calculation
     match config.charge_method {
         ChargeMethod::Am1Bcc => {
-            bcc::compute_am1bcc_charges(&mut mol, config.net_charge)?;
+            bcc::compute_am1bcc_charges(&mut mol, config.net_charge, config.optimize_geometry)?;
         }
         ChargeMethod::Gasteiger => {
             gasteiger::compute_gasteiger_charges(&mut mol)?;

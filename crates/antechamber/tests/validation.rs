@@ -6,6 +6,7 @@ fn run_pipeline(sdf_content: &str, name: &str) -> rst_antechamber::AntechamberRe
     let config = AntechamberConfig {
         net_charge: 0,
         charge_method: ChargeMethod::Am1Bcc,
+        ..Default::default()
     };
 
     parameterize_sdf(sdf_content, &config)

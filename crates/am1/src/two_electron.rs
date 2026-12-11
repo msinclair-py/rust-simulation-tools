@@ -608,6 +608,12 @@ fn compute_ri_sp_sp(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, 
         sqr[i] = inv_sqrt(arg[i]);
     }
 
+    combine_ri_sp_sp(ri, &sqr);
+}
+
+/// Linear combination of the 71 `1/sqrt(arg)` values (or their radial derivatives)
+/// into the 22 local-frame SP-SP integrals (assuming `ri[0]` is already populated).
+fn combine_ri_sp_sp(ri: &mut [f64; 22], sqr: &[f64; 71]) {
     // Named intermediates (exactly matching SQM variable names)
     let half_ev = 0.5 * AU_TO_EV;
     let quarter_ev = 0.25 * AU_TO_EV;
@@ -711,6 +717,215 @@ fn compute_ri_sp_sp(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, 
     ri[19] = qxzqxz; // 20: (po|po)
     ri[20] = ri[0] + eqxx + qxxe + qxxqyy; // 21: (pp|p*p*)
     ri[21] = 0.5 * (qxxqxx - qxxqyy); // 22: (p*p|p*p)
+}
+
+/// Helper: for `arg(r) = (r + shift)^2 + c2`, compute `1/sqrt(arg)` and
+/// `d(1/sqrt(arg))/dr = -(r + shift) / arg^(3/2)`.
+#[inline]
+fn inv_sqrt_and_deriv(r_shifted: f64, c2: f64) -> (f64, f64) {
+    let arg = r_shifted * r_shifted + c2;
+    let s = 1.0 / arg.sqrt();
+    let ds = -r_shifted * s * s * s;
+    (s, ds)
+}
+
+/// Compute the 22 local-frame two-electron integrals (eV) and their radial
+/// derivatives `d(ri)/d(R_ang)` (eV/Angstrom) for atom pair (A, B).
+pub(crate) fn compute_local_tei_and_deriv(
+    pa: &Am1Element,
+    pb: &Am1Element,
+    cpa: &ChargeParams,
+    cpb: &ChargeParams,
+    r_ang: f64,
+) -> ([f64; 22], [f64; 22]) {
+    let r = r_ang / BOHR_TO_ANG;
+    let inv_bohr_to_ang = 1.0 / BOHR_TO_ANG;
+    let mut ri = [0.0_f64; 22];
+    let mut dri = [0.0_f64; 22];
+
+    let bdd1_sum = cpa.am + cpb.am;
+    let (s0, ds0) = inv_sqrt_and_deriv(r, bdd1_sum * bdd1_sum);
+    ri[0] = AU_TO_EV * s0;
+    dri[0] = AU_TO_EV * ds0;
+
+    let a_is_sp = pa.n_orbitals == 4;
+    let b_is_sp = pb.n_orbitals == 4;
+
+    if a_is_sp && !b_is_sp {
+        let da = cpa.dd;
+        let qa = cpa.qq * 2.0;
+        let ade2 = (cpa.ad + cpb.am).powi(2);
+        let aqe2 = (cpa.aq + cpb.am).powi(2);
+        let (s1, ds1) = inv_sqrt_and_deriv(r + da, ade2);
+        let (s2, ds2) = inv_sqrt_and_deriv(r - da, ade2);
+        let (s3, ds3) = inv_sqrt_and_deriv(r - qa, aqe2);
+        let (s4, ds4) = inv_sqrt_and_deriv(r + qa, aqe2);
+        let (s5, ds5) = inv_sqrt_and_deriv(r, aqe2);
+        let (s6, ds6) = inv_sqrt_and_deriv(r, aqe2 + qa * qa);
+
+        let half_ev = 0.5 * AU_TO_EV;
+        let quarter_ev = 0.25 * AU_TO_EV;
+        ri[1] = half_ev * s1 - half_ev * s2;
+        ri[2] = ri[0] + quarter_ev * s3 + quarter_ev * s4 - half_ev * s5;
+        ri[3] = ri[0] + half_ev * s6 - half_ev * s5;
+
+        dri[1] = half_ev * ds1 - half_ev * ds2;
+        dri[2] = dri[0] + quarter_ev * ds3 + quarter_ev * ds4 - half_ev * ds5;
+        dri[3] = dri[0] + half_ev * ds6 - half_ev * ds5;
+    } else if !a_is_sp && b_is_sp {
+        let db = cpb.dd;
+        let qb = cpb.qq * 2.0;
+        let aed2 = (cpa.am + cpb.ad).powi(2);
+        let aeq2 = (cpa.am + cpb.aq).powi(2);
+        let (s1, ds1) = inv_sqrt_and_deriv(r - db, aed2);
+        let (s2, ds2) = inv_sqrt_and_deriv(r + db, aed2);
+        let (s3, ds3) = inv_sqrt_and_deriv(r - qb, aeq2);
+        let (s4, ds4) = inv_sqrt_and_deriv(r + qb, aeq2);
+        let (s5, ds5) = inv_sqrt_and_deriv(r, aeq2);
+        let (s6, ds6) = inv_sqrt_and_deriv(r, aeq2 + qb * qb);
+
+        let half_ev = 0.5 * AU_TO_EV;
+        let quarter_ev = 0.25 * AU_TO_EV;
+        ri[4] = half_ev * s1 - half_ev * s2;
+        ri[10] = ri[0] + quarter_ev * s3 + quarter_ev * s4 - half_ev * s5;
+        ri[11] = ri[0] + half_ev * s6 - half_ev * s5;
+
+        dri[4] = half_ev * ds1 - half_ev * ds2;
+        dri[10] = dri[0] + quarter_ev * ds3 + quarter_ev * ds4 - half_ev * ds5;
+        dri[11] = dri[0] + half_ev * ds6 - half_ev * ds5;
+    } else if a_is_sp && b_is_sp {
+        let da = cpa.dd;
+        let db = cpb.dd;
+        let mut qa = cpa.qq * 2.0;
+        let mut qb = cpb.qq * 2.0;
+
+        let ade2 = (cpa.ad + cpb.am).powi(2);
+        let aqe2 = (cpa.aq + cpb.am).powi(2);
+        let aed2 = (cpa.am + cpb.ad).powi(2);
+        let aeq2 = (cpa.am + cpb.aq).powi(2);
+        let axx2 = (cpa.ad + cpb.ad).powi(2);
+        let adq2 = (cpa.ad + cpb.aq).powi(2);
+        let aqd2 = (cpa.aq + cpb.ad).powi(2);
+        let aqq2 = (cpa.aq + cpb.aq).powi(2);
+
+        let mut sqr = [0.0_f64; 71];
+        let mut dsqr = [0.0_f64; 71];
+        let mut set = |idx: usize, r_shift: f64, c2: f64| {
+            let (s, ds) = inv_sqrt_and_deriv(r_shift, c2);
+            sqr[idx] = s;
+            dsqr[idx] = ds;
+        };
+
+        // ARG(1..6)
+        set(0, r + da, ade2);
+        set(1, r - da, ade2);
+        set(2, r - qa, aqe2);
+        set(3, r + qa, aqe2);
+        set(4, r, aqe2);
+        set(5, r, aqe2 + qa * qa);
+
+        // ARG(7..12)
+        set(6, r - db, aed2);
+        set(7, r + db, aed2);
+        set(8, r - qb, aeq2);
+        set(9, r + qb, aeq2);
+        set(10, r, aeq2);
+        set(11, r, aeq2 + qb * qb);
+
+        // ARG(13..18)
+        set(12, r, axx2 + (da - db).powi(2));
+        set(13, r, axx2 + (da + db).powi(2));
+        set(14, r + da - db, axx2);
+        set(15, r - da + db, axx2);
+        set(16, r - da - db, axx2);
+        set(17, r + da + db, axx2);
+
+        // ARG(19..22)
+        set(18, r + da, adq2);
+        set(19, r + da, adq2 + qb * qb);
+        set(20, r - da, adq2);
+        set(21, r - da, adq2 + qb * qb);
+
+        // ARG(23..26)
+        set(22, r - db, aqd2);
+        set(23, r - db, aqd2 + qa * qa);
+        set(24, r + db, aqd2);
+        set(25, r + db, aqd2 + qa * qa);
+
+        // ARG(27..30)
+        set(26, r + da - qb, adq2);
+        set(27, r - da - qb, adq2);
+        set(28, r + da + qb, adq2);
+        set(29, r - da + qb, adq2);
+
+        // ARG(31..34)
+        set(30, r + qa - db, aqd2);
+        set(31, r + qa + db, aqd2);
+        set(32, r - qa - db, aqd2);
+        set(33, r - qa + db, aqd2);
+
+        // ARG(35..52)
+        set(34, r, aqq2);
+        set(35, r, aqq2 + (qa - qb).powi(2));
+        set(36, r, aqq2 + (qa + qb).powi(2));
+        set(37, r, aqq2 + qa * qa);
+        set(38, r, aqq2 + qb * qb);
+        set(39, r, aqq2 + qa * qa + qb * qb);
+        set(40, r - qb, aqq2);
+        set(41, r - qb, aqq2 + qa * qa);
+        set(42, r + qb, aqq2);
+        set(43, r + qb, aqq2 + qa * qa);
+        set(44, r + qa, aqq2);
+        set(45, r + qa, aqq2 + qb * qb);
+        set(46, r - qa, aqq2);
+        set(47, r - qa, aqq2 + qb * qb);
+        set(48, r + qa - qb, aqq2);
+        set(49, r + qa + qb, aqq2);
+        set(50, r - qa - qb, aqq2);
+        set(51, r - qa + qb, aqq2);
+
+        // Non-doubled QA, QB for ARG(53..71)
+        qa = cpa.qq;
+        qb = cpb.qq;
+
+        let da_m_qb_sq = (da - qb).powi(2);
+        let da_p_qb_sq = (da + qb).powi(2);
+        set(52, r - qb, da_m_qb_sq + adq2);
+        set(53, r + qb, da_m_qb_sq + adq2);
+        set(54, r - qb, da_p_qb_sq + adq2);
+        set(55, r + qb, da_p_qb_sq + adq2);
+
+        let qa_m_db_sq = (qa - db).powi(2);
+        let qa_p_db_sq = (qa + db).powi(2);
+        set(56, r + qa, qa_m_db_sq + aqd2);
+        set(57, r - qa, qa_m_db_sq + aqd2);
+        set(58, r + qa, qa_p_db_sq + aqd2);
+        set(59, r - qa, qa_p_db_sq + aqd2);
+
+        let qa_m_qb_sq = (qa - qb).powi(2);
+        let qa_p_qb_sq = (qa + qb).powi(2);
+        set(60, r, aqq2 + 2.0 * qa_m_qb_sq);
+        set(61, r, aqq2 + 2.0 * qa_p_qb_sq);
+        set(62, r, aqq2 + 2.0 * (qa * qa + qb * qb));
+        set(63, r + qa - qb, qa_m_qb_sq + aqq2);
+        set(64, r + qa - qb, qa_p_qb_sq + aqq2);
+        set(65, r + qa + qb, qa_m_qb_sq + aqq2);
+        set(66, r + qa + qb, qa_p_qb_sq + aqq2);
+        set(67, r - qa - qb, qa_m_qb_sq + aqq2);
+        set(68, r - qa - qb, qa_p_qb_sq + aqq2);
+        set(69, r - qa + qb, qa_m_qb_sq + aqq2);
+        set(70, r - qa + qb, qa_p_qb_sq + aqq2);
+
+        combine_ri_sp_sp(&mut ri, &sqr);
+        combine_ri_sp_sp(&mut dri, &dsqr);
+    }
+
+    // Convert d/dR_bohr to d/dR_ang
+    for v in &mut dri {
+        *v *= inv_bohr_to_ang;
+    }
+
+    (ri, dri)
 }
 
 // ==========================================================================

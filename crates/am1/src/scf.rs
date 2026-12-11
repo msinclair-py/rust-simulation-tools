@@ -66,6 +66,16 @@ pub struct Am1Result {
 
 /// Run the SCF procedure.
 pub fn run_scf(mol: &Am1Molecule, config: &ScfConfig) -> Result<Am1Result, String> {
+    run_scf_with_guess(mol, config, None)
+}
+
+/// Run the SCF procedure with an optional initial density matrix guess (for warm-starting
+/// geometry optimization steps).
+pub(crate) fn run_scf_with_guess(
+    mol: &Am1Molecule,
+    config: &ScfConfig,
+    initial_density: Option<&DMatrix<f64>>,
+) -> Result<Am1Result, String> {
     let n = mol.n_basis;
     let n_occ = mol.n_occupied();
 
@@ -90,10 +100,12 @@ pub fn run_scf(mol: &Am1Molecule, config: &ScfConfig) -> Result<Am1Result, Strin
     // Build core Hamiltonian
     let h_core = build_core_hamiltonian(mol, &overlap, &tei);
 
-    // Initial guess: diagonal neutral-atom density matrix (standard MOPAC/SQM guess).
-    // Diagonalizing bare H_core omits electron-electron repulsion and causes severe
-    // charge sloshing / SCF divergence on larger polar molecules.
-    let mut density = build_initial_density(mol);
+    // Initial guess: warm-start density if provided and compatible, otherwise
+    // diagonal neutral-atom density matrix (standard MOPAC/SQM guess).
+    let mut density = match initial_density {
+        Some(d) if d.nrows() == n && d.ncols() == n => d.clone(),
+        _ => build_initial_density(mol),
+    };
     let mut old_density = density.clone();
 
     // DIIS storage

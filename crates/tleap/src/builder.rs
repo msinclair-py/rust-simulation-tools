@@ -59,6 +59,37 @@ enum TerminalPosition {
 /// PDB residue name mapping for terminal residues: `(position, pdb_name, amber_name)`.
 type PdbResMap = Vec<(TerminalPosition, String, String)>;
 
+/// Options for loading and parameterizing a small-molecule ligand in [`SystemBuilder`].
+#[derive(Debug, Clone)]
+pub struct LigandOptions {
+    /// Net molecular charge (default: `0`).
+    pub net_charge: i32,
+    /// Charge calculation method (default: `ChargeMethod::Am1Bcc`).
+    pub charge_method: rst_antechamber::ChargeMethod,
+    /// Optimize ligand geometry with AM1 before computing AM1-BCC charges
+    /// (default: `true`, matching AmberTools `antechamber -c bcc` / `sqm`).
+    pub optimize_geometry: bool,
+    /// Automatically apply Empirical parameter fallback (`parmchk2`) for any
+    /// missing GAFF2 bonded parameters and overlay them onto this builder's
+    /// [`ParameterSet`] (default: `true`).
+    pub auto_fallback: bool,
+    /// Allow unresolved `ATTN, need revision` terms when `auto_fallback` is
+    /// enabled instead of failing fast (default: `false`).
+    pub allow_attn: bool,
+}
+
+impl Default for LigandOptions {
+    fn default() -> Self {
+        Self {
+            net_charge: 0,
+            charge_method: rst_antechamber::ChargeMethod::Am1Bcc,
+            optimize_geometry: true,
+            auto_fallback: true,
+            allow_attn: false,
+        }
+    }
+}
+
 /// High-level builder for constructing molecular systems.
 ///
 /// Stages force-field parameters, residue templates, and terminal residue
@@ -271,26 +302,75 @@ impl SystemBuilder {
     /// Load a ligand file (SDF or mol2) and parameterize it automatically.
     ///
     /// Runs the antechamber pipeline internally to assign GAFF2 atom types
-    /// and partial charges (`Am1Bcc` by default, or `Gasteiger`), then converts
-    /// directly to a [`System`] in memory without round-tripping through mol2.
+    /// and partial charges (`Am1Bcc` with AM1 geometry optimization by default,
+    /// or `Gasteiger`), auto-applies Empirical parameter fallback (`parmchk2`)
+    /// into this builder's [`ParameterSet`] (failing fast on `ATTN` terms),
+    /// and converts directly to a [`System`] in memory without round-tripping
+    /// through mol2.
+    ///
+    /// For fine-grained control over `optimize_geometry`, `auto_fallback`, or
+    /// `allow_attn`, use [`SystemBuilder::load_ligand_with_options`].
     ///
     /// # Arguments
     /// * `path` - Path to the input file (.sdf, .mol, or .mol2).
     /// * `net_charge` - Net molecular charge.
     /// * `charge_method` - Optional charge method (defaults to `ChargeMethod::Am1Bcc`).
     pub fn load_ligand(
-        &self,
+        &mut self,
         path: &Path,
         net_charge: i32,
         charge_method: Option<rst_antechamber::ChargeMethod>,
     ) -> Result<System, String> {
+        self.load_ligand_with_options(
+            path,
+            &LigandOptions {
+                net_charge,
+                charge_method: charge_method.unwrap_or(rst_antechamber::ChargeMethod::Am1Bcc),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Load a ligand file (SDF or mol2) with explicit [`LigandOptions`].
+    pub fn load_ligand_with_options(
+        &mut self,
+        path: &Path,
+        options: &LigandOptions,
+    ) -> Result<System, String> {
         let config = rst_antechamber::AntechamberConfig {
-            net_charge,
-            charge_method: charge_method.unwrap_or(rst_antechamber::ChargeMethod::Am1Bcc),
+            net_charge: options.net_charge,
+            charge_method: options.charge_method,
+            optimize_geometry: options.optimize_geometry,
         };
         let result =
             rst_antechamber::parameterize_file(path, &config).map_err(|e| e.to_string())?;
+
+        if options.auto_fallback {
+            self.apply_empirical_fallback(&result.molecule, options.allow_attn)?;
+        }
+
         Ok(System::from(&result))
+    }
+
+    /// Run Empirical parameter fallback (`parmchk2`) on a GAFF2-typed molecule
+    /// and overlay any estimated missing parameters onto this builder's
+    /// [`ParameterSet`].
+    pub fn apply_empirical_fallback(
+        &mut self,
+        mol: &rst_antechamber::AcMolecule,
+        allow_attn: bool,
+    ) -> Result<rst_antechamber::Parmchk2Result, String> {
+        let pchk_cfg = rst_antechamber::Parmchk2Config { allow_attn };
+        // Check against `self.params` only if GAFF2 is already loaded (lowercase `c3`);
+        // otherwise fall back to embedded `gaff2.dat` so calling `load_ff19sb()` before
+        // `load_ligand()` + `load_gaff2()` does not falsely flag GAFF2 terms as ATTN.
+        let frcmod = if self.params.atom_type("c3").is_some() {
+            rst_antechamber::generate_frcmod_with_base(mol, &self.params, &pchk_cfg)?
+        } else {
+            rst_antechamber::generate_frcmod(mol, &pchk_cfg)?
+        };
+        self.params.overlay(&frcmod.params);
+        Ok(frcmod)
     }
 
     /// Load an mmCIF file and convert to a [`System`].

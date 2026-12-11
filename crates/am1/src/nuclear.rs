@@ -5,8 +5,8 @@
 //! The Gaussian corrections use the (K, L, M) parameters per atom.
 
 use crate::molecule::Am1Molecule;
-use crate::params::Am1Element;
-use crate::two_electron::gamma_ss;
+use crate::params::{Am1Element, BOHR_TO_ANG};
+use crate::two_electron::{compute_charge_params, gamma_ss};
 
 /// Compute total core-core repulsion energy in eV.
 pub fn compute_nuclear_repulsion(mol: &Am1Molecule) -> f64 {
@@ -100,4 +100,59 @@ fn gaussian_correction(pa: &Am1Element, pb: &Am1Element, za: f64, zb: f64, r_ang
     }
 
     correction
+}
+
+/// Derivative of core-core repulsion d(E_AB)/d(R_ang) in eV/Angstrom.
+pub(crate) fn core_core_pair_deriv(pa: &Am1Element, pb: &Am1Element, r_ang: f64) -> f64 {
+    if r_ang < 1.0e-10 {
+        return 0.0;
+    }
+
+    const AU_TO_EV: f64 = 27.21;
+
+    let za = pa.core_charge as f64;
+    let zb = pb.core_charge as f64;
+
+    let cpa = compute_charge_params(pa);
+    let cpb = compute_charge_params(pb);
+    let r_bohr = r_ang / BOHR_TO_ANG;
+    let rho_sum = cpa.am + cpb.am;
+    let denom = (r_bohr * r_bohr + rho_sum * rho_sum).sqrt();
+    let gam = AU_TO_EV / denom;
+    let dgam_dr = -AU_TO_EV * r_bohr / (denom * denom * denom * BOHR_TO_ANG);
+
+    let alpha_term = compute_alpha_term(pa, pb, r_ang);
+    let dalpha_dr = compute_alpha_term_deriv(pa, pb, r_ang);
+
+    let de_base = za * zb * (dgam_dr * alpha_term + gam * dalpha_dr);
+
+    let mut de_gauss = 0.0;
+    let inv_r = 1.0 / r_ang;
+    for &(k, l, m) in pa.gaussians.iter().chain(pb.gaussians.iter()) {
+        let diff = r_ang - m;
+        let term = za * zb * inv_r * k * (-l * diff * diff).exp();
+        de_gauss -= term * (inv_r + 2.0 * l * diff);
+    }
+
+    de_base + de_gauss
+}
+
+fn compute_alpha_term_deriv(pa: &Am1Element, pb: &Am1Element, r_ang: f64) -> f64 {
+    let is_nh = (pa.atomic_number == 7 && pb.atomic_number == 1)
+        || (pa.atomic_number == 1 && pb.atomic_number == 7);
+    let is_oh = (pa.atomic_number == 8 && pb.atomic_number == 1)
+        || (pa.atomic_number == 1 && pb.atomic_number == 8);
+
+    if is_nh || is_oh {
+        let (h_params, x_params) = if pa.atomic_number == 1 {
+            (pa, pb)
+        } else {
+            (pb, pa)
+        };
+        let exp_h = (-h_params.alpha * r_ang).exp();
+        let exp_x = (-x_params.alpha * r_ang).exp();
+        -h_params.alpha * exp_h + (1.0 - x_params.alpha * r_ang) * exp_x
+    } else {
+        -pa.alpha * (-pa.alpha * r_ang).exp() - pb.alpha * (-pb.alpha * r_ang).exp()
+    }
 }
