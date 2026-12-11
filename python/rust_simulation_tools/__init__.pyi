@@ -230,6 +230,27 @@ class Selection:
     def __len__(self) -> int: ...
     def __repr__(self) -> str: ...
 
+class BornRadiiSet:
+    """Named Born radii set for continuum solvation (Generalized Born / Poisson-Boltzmann).
+
+    Selects the intrinsic atomic radii (in Å) and GB screening factors assigned
+    to a Topology, matching AMBER ``tleap`` (``set default PBradii``) and
+    ParmEd (``changeRadii``).
+    """
+
+    Bondi: ClassVar[BornRadiiSet]
+    """Standard Bondi radii (``bondi``)."""
+    Mbondi: ClassVar[BornRadiiSet]
+    """Modified Bondi radii (``mbondi``), AMBER ``tleap`` default."""
+    Mbondi2: ClassVar[BornRadiiSet]
+    """H(N)-modified Bondi radii (``mbondi2``), standard for GB-OBC (``igb=2``, ``igb=5``)."""
+    Mbondi3: ClassVar[BornRadiiSet]
+    """Arg-H and Asp/Glu/C-term O modified Bondi2 radii (``mbondi3``), standard for GB-Neck2 (``igb=8``)."""
+
+    def __eq__(self, other: object) -> bool: ...
+    def __ne__(self, other: object) -> bool: ...
+    def __int__(self) -> int: ...
+
 class AmberTopology:
     """In-memory Topology holding atoms, connectivity, and force-field terms.
 
@@ -320,6 +341,105 @@ class AmberTopology:
         NDArray[np.float64]
             1D array of shape ``(n_atoms,)`` with ``epsilon`` values in
             kcal/mol.
+        """
+        ...
+
+    def masses(self) -> NDArray[np.float64]:
+        """Return per-atom atomic masses in amu.
+
+        Returns
+        -------
+        NDArray[np.float64]
+            1D array of shape ``(n_atoms,)`` with atomic masses in amu.
+        """
+        ...
+
+    def radii(self) -> NDArray[np.float64]:
+        """Return per-atom intrinsic Born radii in Å.
+
+        Returns
+        -------
+        NDArray[np.float64]
+            1D array of shape ``(n_atoms,)`` with intrinsic Born radii in Å.
+        """
+        ...
+
+    def screen(self) -> NDArray[np.float64]:
+        """Return per-atom Generalized Born screening factors.
+
+        Returns
+        -------
+        NDArray[np.float64]
+            1D array of shape ``(n_atoms,)`` with dimensionless GB screening
+            factors.
+        """
+        ...
+
+    def with_born_radii(self, radius_set: BornRadiiSet) -> AmberTopology:
+        """Return a new Topology with intrinsic Born radii and GB screening factors reassigned.
+
+        Equivalent to ParmEd's ``changeRadii``. The original ``AmberTopology``
+        is left unchanged.
+
+        Parameters
+        ----------
+        radius_set : BornRadiiSet
+            Target Born radii set (``Bondi``, ``Mbondi``, ``Mbondi2``, or
+            ``Mbondi3``).
+
+        Returns
+        -------
+        AmberTopology
+            New Topology with updated ``RADII``, ``SCREEN``, and ``RADIUS_SET``
+            metadata.
+        """
+        ...
+
+    def repartition_hydrogen_masses(
+        self,
+        target_h_mass: float = 3.024,
+        repartition_water: bool = False,
+    ) -> AmberTopology:
+        """Return a new Topology with Hydrogen mass repartitioning (HMR) applied.
+
+        Transfers mass from each repartitioned hydrogen's bonded heavy atom so
+        total molecular mass is conserved exactly (matching ParmEd's
+        ``HMassRepartition``). The original ``AmberTopology`` is left unchanged.
+
+        Parameters
+        ----------
+        target_h_mass : float, optional
+            Target mass for repartitioned hydrogen atoms in amu. Defaults to
+            ``3.024``.
+        repartition_water : bool, optional
+            Whether to repartition hydrogens belonging to water residues.
+            Defaults to ``False``.
+
+        Returns
+        -------
+        AmberTopology
+            New Topology with repartitioned atomic masses in amu.
+
+        Raises
+        ------
+        ValueError
+            If ``target_h_mass`` is non-finite or non-positive, or if any
+            bonded heavy atom would be left with a non-positive mass.
+        """
+        ...
+
+    def write_prmtop(self, path: str) -> None:
+        """Serialize this Topology directly to an AMBER7-format Prmtop file.
+
+        Parameters
+        ----------
+        path : str
+            Output Prmtop file path.
+
+        Raises
+        ------
+        OSError
+            If writing or serializing the Prmtop file fails.
         """
         ...
 
@@ -3517,6 +3637,19 @@ class SystemBuilder:
         ------
         ValueError
             If ion parameters are missing or placement fails.
+        """
+        ...
+
+    def set_born_radii(self, radius_set: BornRadiiSet) -> None:
+        """Configure the Born radii set assigned during parameterization.
+
+        Defaults to ``BornRadiiSet.Mbondi`` for AMBER ``tleap`` parity.
+
+        Parameters
+        ----------
+        radius_set : BornRadiiSet
+            Target Born radii set (``Bondi``, ``Mbondi``, ``Mbondi2``, or
+            ``Mbondi3``).
         """
         ...
 

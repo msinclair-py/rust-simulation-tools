@@ -14,7 +14,7 @@ use rst_core::amber::inpcrd::Inpcrd;
 use rst_core::forcefield::parameters::ParameterSet;
 use rst_core::forcefield::CmapGrid;
 use rst_core::topology::{
-    self as topo, Angle, Atom, Bond, BoxInfo, CmapTerm, Dihedral, LjTable, Topology,
+    self as topo, Angle, Atom, Bond, BornRadiiSet, BoxInfo, CmapTerm, Dihedral, LjTable, Topology,
     TopologyBuilder,
 };
 
@@ -83,7 +83,17 @@ struct ResolvedImproper {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Build the [`Topology`] of a parameterized system.
+/// Build the [`Topology`] of a parameterized system using `tleap`'s default
+/// `mbondi` Born radii set.
+pub fn build_topology(
+    system: &System,
+    ff_params: &ParameterSet,
+    title: &str,
+) -> Result<Topology, String> {
+    build_topology_with_born_radii(system, ff_params, title, BornRadiiSet::Mbondi)
+}
+
+/// Build the [`Topology`] of a parameterized system with an explicit [`BornRadiiSet`].
 ///
 /// The system must already have all atom types, charges, and masses assigned
 /// (from template matching during structure loading).
@@ -100,10 +110,11 @@ struct ResolvedImproper {
 ///
 /// Returns `Err(String)` if any required force field parameter is missing for
 /// a bonded interaction present in the system.
-pub fn build_topology(
+pub fn build_topology_with_born_radii(
     system: &System,
     ff_params: &ParameterSet,
     title: &str,
+    born_radii: BornRadiiSet,
 ) -> Result<Topology, String> {
     let n_atoms = system.n_atoms();
     let adj = build_adjacency_list(n_atoms, &system.bonds);
@@ -126,7 +137,6 @@ pub fn build_topology(
 
     let (lj_types, lj_table) = build_lj_table(system, ff_params)?;
     let masses = atom_type_masses(system, ff_params)?;
-    let (radii, screen) = assign_born_params(system, &adj);
     let (cmap_grids, cmaps) = assign_cmaps(system, &adj, ff_params);
 
     let mut b = TopologyBuilder::new(title);
@@ -143,8 +153,8 @@ pub fn build_topology(
             charge: atom.charge,
             atomic_number: atom.atomic_number,
             mass: masses[i],
-            radius: radii[i],
-            screen: screen[i],
+            radius: 0.0,
+            screen: 0.0,
         });
     }
 
@@ -219,7 +229,7 @@ pub fn build_topology(
         b.add_cmap(c);
     }
     b.set_box(build_box_info(system));
-    b.build()
+    b.build().map(|top| top.with_born_radii(born_radii))
 }
 
 /// CMAP terms on C(i-1)-N-CA-C-N(i+1) for every residue whose name has a
@@ -700,80 +710,7 @@ fn build_lj_table(
 }
 
 // ===========================================================================
-// Step 9: Born radii and screening parameters
-// ===========================================================================
-
-/// Assign Born radii and screening parameters using tleap's default `mbondi` set.
-fn assign_born_params(system: &System, adj: &[Vec<usize>]) -> (Vec<f64>, Vec<f64>) {
-    let n_atoms = system.n_atoms();
-    let mut radii = Vec::with_capacity(n_atoms);
-    let mut screen = Vec::with_capacity(n_atoms);
-
-    for (idx, atom) in system.atoms.iter().enumerate() {
-        let r = assign_born_radius(&atom.element, &atom.name, idx, system, adj);
-        let s = assign_screen(&atom.element);
-        radii.push(r);
-        screen.push(s);
-    }
-
-    (radii, screen)
-}
-
-/// Assign a single Born radius using AMBER tleap's default `mbondi` scheme.
-///
-/// Hydrogen radii depend on the bonded partner element:
-/// - H bonded to C or N: 1.30 Å
-/// - H bonded to O or S: 0.80 Å
-/// - All other H: 1.20 Å
-fn assign_born_radius(
-    element: &str,
-    _atom_name: &str,
-    atom_idx: usize,
-    system: &System,
-    adj: &[Vec<usize>],
-) -> f64 {
-    match element {
-        "H" => {
-            for &neighbor in &adj[atom_idx] {
-                let neighbor_element = system.atoms[neighbor].element.as_str();
-                match neighbor_element {
-                    "C" | "N" => return 1.30,
-                    "O" | "S" => return 0.80,
-                    _ => {}
-                }
-            }
-            1.20
-        }
-        "C" => 1.70,
-        "N" => 1.55,
-        "O" => 1.50,
-        "F" => 1.50,
-        "Si" => 2.10,
-        "P" => 1.85,
-        "S" => 1.80,
-        "Cl" => 1.70,
-        "Br" => 1.85,
-        "I" => 1.98,
-        _ => 1.50,
-    }
-}
-
-/// Assign a Generalized Born screening parameter for a given element (AMBER `unitio.c`).
-fn assign_screen(element: &str) -> f64 {
-    match element {
-        "H" => 0.85,
-        "C" => 0.72,
-        "N" => 0.79,
-        "O" => 0.85,
-        "F" => 0.88,
-        "P" => 0.86,
-        "S" => 0.96,
-        _ => 0.80,
-    }
-}
-
-// ===========================================================================
-// Step 10: Box info
+// Step 9: Box info
 // ===========================================================================
 
 /// Build the `BoxInfo` structure if the system has periodic box dimensions.
@@ -882,13 +819,7 @@ mod tests {
     use rst_core::forcefield::frcmod::parse_frcmod;
 
     fn make_atom(name: &str, atom_type: &str, element: &str) -> system::Atom {
-        let atomic_number = match element {
-            "H" => 1,
-            "C" => 6,
-            "N" => 7,
-            "O" => 8,
-            _ => 6,
-        };
+        let atomic_number = rst_core::element::atomic_number(element) as i32;
         system::Atom {
             name: name.into(),
             atom_type: atom_type.into(),
@@ -1154,6 +1085,49 @@ cA  1.9080  0.1094
 
     #[test]
     fn born_radii_and_screen_match_tleap_mbondi_defaults() {
+        let frcmod = "\
+test born defaults
+MASS
+CT  12.01
+HC   1.008
+N   14.01
+H    1.008
+OH  16.00
+HO   1.008
+SH  32.06
+HS   1.008
+P   30.97
+F   19.00
+Cl- 35.45
+Na+ 22.99
+
+BOND
+CT-HC  340.0  1.09
+N -H   434.0  1.01
+OH-HO  553.0  0.96
+SH-HS  274.0  1.336
+
+ANGLE
+
+DIHE
+
+IMPROPER
+
+NONBON
+CT   1.9080  0.1094
+HC   1.4870  0.0157
+N    1.8240  0.1700
+H    0.6000  0.0157
+OH   1.7210  0.2104
+HO   0.0000  0.0000
+SH   2.0000  0.2500
+HS   0.6000  0.0157
+P    2.1000  0.2000
+F    1.7500  0.0610
+Cl-  2.4700  0.1000
+Na+  1.3690  0.0874
+";
+        let params = parse_frcmod(frcmod).expect("parse frcmod");
         let mut sys = System::new();
         // C-HC, N-HN, O-HO, S-HS, P, F, Cl, Na+
         sys.add_residue(
@@ -1176,8 +1150,9 @@ cA  1.9080  0.1094
             ],
             vec![(0, 1), (2, 3), (4, 5), (6, 7)],
         );
-        let adj = build_adjacency_list(sys.n_atoms(), &sys.bonds);
-        let (radii, screen) = assign_born_params(&sys, &adj);
+        let top = build_topology(&sys, &params, "test").expect("build topology");
+        let radii = top.radii();
+        let screen = top.screen();
 
         assert_eq!(radii[1], 1.30, "H bonded to C");
         assert_eq!(radii[3], 1.30, "H bonded to N");

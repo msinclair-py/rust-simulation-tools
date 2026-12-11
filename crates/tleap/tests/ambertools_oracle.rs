@@ -15,6 +15,7 @@ use std::process::Command;
 use rst_core::amber::inpcrd::write_inpcrd;
 use rst_core::amber::prmtop::parse_prmtop;
 use rst_core::amber::prmtop_writer::write_prmtop;
+use rst_core::topology::{BornRadiiSet, DEFAULT_HMR_MASS};
 use rst_tleap::{System, SystemBuilder};
 
 type Energies = BTreeMap<String, f64>;
@@ -404,4 +405,236 @@ fn membrane_protein_solvated_energies_match_sander() {
         b.load_lipid21().unwrap();
         b.load_water_opc().unwrap();
     });
+}
+
+fn assert_born_params_close(
+    ours: &rst_core::topology::Topology,
+    expected: &rst_core::topology::Topology,
+    label: &str,
+) {
+    assert_eq!(
+        ours.radius_set_label(),
+        expected.radius_set_label(),
+        "{label}: RADIUS_SET"
+    );
+    for (i, (&a, &b)) in ours.radii().iter().zip(expected.radii().iter()).enumerate() {
+        assert!(
+            (a - b).abs() < 1e-4,
+            "{label} RADII mismatch at atom {i} ({}): ours={a} vs expected={b}",
+            ours.atom_names()[i]
+        );
+    }
+    for (i, (&a, &b)) in ours
+        .screen()
+        .iter()
+        .zip(expected.screen().iter())
+        .enumerate()
+    {
+        assert!(
+            (a - b).abs() < 1e-4,
+            "{label} SCREEN mismatch at atom {i} ({}): ours={a} vs expected={b}",
+            ours.atom_names()[i]
+        );
+    }
+}
+
+#[test]
+fn born_radii_sets_match_tleap_and_parmed() {
+    let fx = fixture("ff19sb_all_residues");
+    let mut builder = SystemBuilder::new();
+    builder.load_protein_ff19sb().unwrap();
+    let mut system = builder.load_pdb(&fx.join("all_residues.pdb")).unwrap();
+    let cyx_sgs: Vec<usize> = system
+        .residues
+        .iter()
+        .filter(|r| r.name == "CYX")
+        .map(|r| {
+            r.atom_range
+                .clone()
+                .find(|&idx| system.atoms[idx].name == "SG")
+                .expect("CYX residue has SG atom")
+        })
+        .collect();
+    assert_eq!(cyx_sgs.len(), 2);
+    system.add_bond(cyx_sgs[0], cyx_sgs[1]);
+
+    // Default SystemBuilder uses mbondi and must match the committed tleap reference.
+    let ref_top = parse_prmtop(fx.join("reference.prmtop")).unwrap();
+    let default_top = builder.parameterize(&system, "all_residues").unwrap();
+    assert_born_params_close(&default_top, &ref_top, "default mbondi");
+
+    let sets = [
+        ("bondi", BornRadiiSet::Bondi),
+        ("mbondi", BornRadiiSet::Mbondi),
+        ("mbondi2", BornRadiiSet::Mbondi2),
+        ("mbondi3", BornRadiiSet::Mbondi3),
+    ];
+
+    // SystemBuilder::set_born_radii and Topology::with_born_radii must agree for every set.
+    for (name, set) in sets {
+        builder.set_born_radii(set);
+        let built = builder.parameterize(&system, name).unwrap();
+        let transformed = default_top.with_born_radii(set);
+        assert_eq!(built.radius_set_label(), set.prmtop_label());
+        assert_eq!(built.radius_set_label(), transformed.radius_set_label());
+        assert_eq!(built.radii(), transformed.radii(), "{name}: radii");
+        assert_eq!(built.screen(), transformed.screen(), "{name}: screen");
+    }
+
+    // Differential tleap oracle for `set default PBradii <set>`.
+    if let Some(tleap) = find_ambertool("tleap") {
+        let dir = scratch("born_radii_tleap");
+        for (name, set) in sets {
+            let leap_in = format!(
+                "source leaprc.protein.ff19SB\n\
+                 set default PBradii {name}\n\
+                 p = loadpdb {pdb}\n\
+                 bond p.7.SG p.9.SG\n\
+                 saveamberparm p {name}.prmtop {name}.inpcrd\n\
+                 quit\n",
+                pdb = fx.join("all_residues.pdb").display(),
+            );
+            std::fs::write(dir.join(format!("{name}.leap")), &leap_in).unwrap();
+            let output = Command::new(&tleap)
+                .current_dir(&dir)
+                .args(["-f", &format!("{name}.leap")])
+                .output()
+                .expect("run tleap");
+            assert!(
+                output.status.success(),
+                "tleap {name} failed:\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let tleap_top = parse_prmtop(dir.join(format!("{name}.prmtop"))).unwrap();
+            builder.set_born_radii(set);
+            let ours = builder.parameterize(&system, name).unwrap();
+            assert_born_params_close(&ours, &tleap_top, &format!("tleap {name}"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Differential ParmEd oracle for `changeRadii` + prmtop round-trip.
+    if let Some(py) = parmed_python() {
+        let dir = scratch("born_radii_parmed");
+        let script = r#"
+import sys
+from parmed.amber import AmberParm
+from parmed.tools.actions import changeRadii
+
+ref_path, ours_path, rset = sys.argv[1], sys.argv[2], sys.argv[3]
+ref = AmberParm(ref_path)
+changeRadii(ref, rset).execute()
+ref.remake_parm()
+ours = AmberParm(ours_path)
+
+for section in ("RADII", "SCREEN"):
+    a, b = ours.parm_data[section], ref.parm_data[section]
+    bad = [(i, x, y) for i, (x, y) in enumerate(zip(a, b)) if abs(x - y) > 1e-4]
+    if bad:
+        print(f"{rset} {section} mismatch: {bad[:5]}", file=sys.stderr)
+        sys.exit(1)
+if ours.parm_data["RADIUS_SET"][0].strip() != ref.parm_data["RADIUS_SET"][0].strip():
+    print(f"{rset} RADIUS_SET mismatch: {ours.parm_data['RADIUS_SET']} vs {ref.parm_data['RADIUS_SET']}", file=sys.stderr)
+    sys.exit(1)
+"#;
+        for (name, set) in sets {
+            let ours_path = dir.join(format!("ours_{name}.prmtop"));
+            ref_top
+                .with_born_radii(set)
+                .write_prmtop(&ours_path)
+                .unwrap();
+            let output = Command::new(&py)
+                .args(["-c", script])
+                .arg(fx.join("reference.prmtop"))
+                .arg(&ours_path)
+                .arg(name)
+                .output()
+                .expect("run parmed changeRadii diff");
+            assert!(
+                output.status.success(),
+                "parmed changeRadii {name} failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn hmr_matches_parmed_hmassrepartition() {
+    let fx = fixture("solvated_peptide");
+    let ref_path = fx.join("reference.prmtop");
+    let ref_top = parse_prmtop(&ref_path).unwrap();
+    let orig_total: f64 = ref_top.masses().iter().sum();
+
+    let hmr_solute = ref_top
+        .repartition_hydrogen_masses(DEFAULT_HMR_MASS, false)
+        .unwrap();
+    let hmr_all = ref_top
+        .repartition_hydrogen_masses(DEFAULT_HMR_MASS, true)
+        .unwrap();
+
+    assert!((hmr_solute.masses().iter().sum::<f64>() - orig_total).abs() < 1e-9);
+    assert!((hmr_all.masses().iter().sum::<f64>() - orig_total).abs() < 1e-9);
+
+    let dir = scratch("hmr_parmed");
+    let solute_path = dir.join("hmr_solute.prmtop");
+    let all_path = dir.join("hmr_all.prmtop");
+    hmr_solute.write_prmtop(&solute_path).unwrap();
+    hmr_all.write_prmtop(&all_path).unwrap();
+
+    // Round-trip check through our own reader.
+    let reloaded = parse_prmtop(&solute_path).unwrap();
+    for (i, (&a, &b)) in reloaded
+        .masses()
+        .iter()
+        .zip(hmr_solute.masses().iter())
+        .enumerate()
+    {
+        assert!(
+            (a - b).abs() < 1e-6,
+            "HMR round-trip MASS mismatch at atom {i}: {a} vs {b}"
+        );
+    }
+
+    // Differential ParmEd oracle for HMassRepartition (dowater=False and dowater=True).
+    if let Some(py) = parmed_python() {
+        let script = r#"
+import sys
+from parmed.amber import AmberParm
+from parmed.tools.actions import HMassRepartition
+
+ref_path, ours_path, dowater_flag = sys.argv[1], sys.argv[2], sys.argv[3]
+ref = AmberParm(ref_path)
+if dowater_flag == "true":
+    HMassRepartition(ref, "3.024", "dowater").execute()
+else:
+    HMassRepartition(ref, "3.024").execute()
+ref.remake_parm()
+ours = AmberParm(ours_path)
+
+for section in ("MASS", "RADII", "SCREEN"):
+    a, b = ours.parm_data[section], ref.parm_data[section]
+    bad = [(i, x, y) for i, (x, y) in enumerate(zip(a, b)) if abs(x - y) > 1e-3]
+    if bad:
+        print(f"HMR(dowater={dowater_flag}) {section} mismatch: {bad[:5]}", file=sys.stderr)
+        sys.exit(1)
+"#;
+        for (ours_path, flag) in [(&solute_path, "false"), (&all_path, "true")] {
+            let output = Command::new(&py)
+                .args(["-c", script])
+                .arg(&ref_path)
+                .arg(ours_path)
+                .arg(flag)
+                .output()
+                .expect("run parmed HMassRepartition diff");
+            assert!(
+                output.status.success(),
+                "parmed HMassRepartition(dowater={flag}) failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

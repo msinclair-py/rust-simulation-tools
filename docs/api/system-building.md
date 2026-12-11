@@ -4,6 +4,8 @@ Build molecular systems from PDB/SDF/mol2 structures using bundled AMBER Paramet
 
 ## Classes
 
+::: rust_simulation_tools.BornRadiiSet
+
 ::: rust_simulation_tools.SystemBuilder
 
 ::: rust_simulation_tools.System

@@ -23,6 +23,7 @@ pub struct TopologyBuilder {
     cmap_grids: Vec<CmapGrid>,
     cmaps: Vec<CmapTerm>,
     box_info: Option<BoxInfo>,
+    radius_set_label: Option<String>,
 }
 
 impl TopologyBuilder {
@@ -96,6 +97,11 @@ impl TopologyBuilder {
         self
     }
 
+    pub fn set_radius_set_label(&mut self, label: impl Into<String>) -> &mut Self {
+        self.radius_set_label = Some(label.into());
+        self
+    }
+
     /// Check every index and length, derive exclusions and 1-4 pairs, and
     /// produce the Topology.
     pub fn build(&self) -> Result<Topology, String> {
@@ -115,6 +121,10 @@ impl TopologyBuilder {
             masses: self.atoms.iter().map(|a| a.mass).collect(),
             radii: self.atoms.iter().map(|a| a.radius).collect(),
             screen: self.atoms.iter().map(|a| a.screen).collect(),
+            radius_set_label: self
+                .radius_set_label
+                .clone()
+                .unwrap_or_else(|| BornRadiiSet::Mbondi.prmtop_label().to_owned()),
             residue_labels: self.residue_labels.clone(),
             residue_starts: self.residue_starts.clone(),
             lj,

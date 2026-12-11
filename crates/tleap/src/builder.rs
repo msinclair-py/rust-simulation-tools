@@ -38,10 +38,10 @@ use rst_core::mol2::{parse_mol2_file, Mol2Molecule};
 use rst_core::pdb::{parse_pdb_file, PdbStructure, UnitCell};
 use rst_core::pdb_writer::{write_pdb, PdbCryst1, PdbWriteAtom, PdbWriteData};
 use rst_core::residues;
-use rst_core::topology::Topology;
+use rst_core::topology::{BornRadiiSet, Topology};
 
 use crate::ions::{add_ions, add_salt, IonConfig, IonCount};
-use crate::parameterize::{build_topology, generate_inpcrd_data};
+use crate::parameterize::{build_topology_with_born_radii, generate_inpcrd_data};
 use crate::solvate::{solvate_box, SolvateConfig};
 use crate::system::{Atom, System};
 
@@ -72,6 +72,8 @@ pub struct SystemBuilder {
     residue_lib: ResidueLibrary,
     /// Terminal residue name mapping (0 = N-terminal, 1 = C-terminal).
     pdb_res_map: PdbResMap,
+    /// Born radii set assigned during parameterization (defaults to `Mbondi`).
+    born_radii: BornRadiiSet,
 }
 
 impl SystemBuilder {
@@ -81,7 +83,14 @@ impl SystemBuilder {
             params: ParameterSet::new(),
             residue_lib: ResidueLibrary::new(),
             pdb_res_map: Vec::new(),
+            born_radii: BornRadiiSet::Mbondi,
         }
+    }
+
+    /// Set the Born radii set assigned during parameterization (default: [`BornRadiiSet::Mbondi`]).
+    pub fn set_born_radii(&mut self, set: BornRadiiSet) -> &mut Self {
+        self.born_radii = set;
+        self
     }
 
     // -----------------------------------------------------------------------
@@ -494,7 +503,7 @@ impl SystemBuilder {
     /// Run the parameterization pipeline and return the system's Topology,
     /// ready to minimize, analyse or write.
     pub fn parameterize(&self, system: &System, title: &str) -> Result<Topology, String> {
-        build_topology(system, &self.params, title)
+        build_topology_with_born_radii(system, &self.params, title, self.born_radii)
     }
 
     /// Generate inpcrd data without writing to disk.
