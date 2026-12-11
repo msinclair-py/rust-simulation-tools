@@ -102,7 +102,10 @@ pub fn parse_npz(bytes: &[u8]) -> Result<HashMap<String, NpyArray>, String> {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| format!("Failed to read NPZ entry {}: {}", i, e))?;
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|e| format!("Failed to read NPZ entry {} name: {}", i, e))?
+            .into_owned();
         if !name.ends_with(".npy") {
             continue;
         }
@@ -543,5 +546,49 @@ mod tests {
         let raw = make_npy("<U1", false, "(2,)", &payload);
         let arr = parse_npy(&raw).unwrap();
         assert_eq!(arr.as_string_vec(), vec!["A", "B"]);
+    }
+
+    fn make_npz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::ZipWriter;
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            for &(name, data) in entries {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[test]
+    fn test_parse_npz_valid_and_skips_non_npy() {
+        let payload: Vec<u8> = [1.0_f64, 2.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let npy = make_npy("<f8", false, "(2,)", &payload);
+        let npz = make_npz(&[("arr.npy", &npy), ("README.txt", b"ignore me")]);
+        let arrays = parse_npz(&npz).unwrap();
+        assert_eq!(arrays.len(), 1);
+        assert_eq!(arrays["arr"].as_f64_vec().unwrap(), vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn test_parse_npz_invalid_archive_returns_error() {
+        let err = parse_npz(b"not a zip archive").unwrap_err();
+        assert!(err.contains("Invalid NPZ"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_parse_npz_corrupt_npy_entry_returns_error() {
+        let npz = make_npz(&[("bad.npy", b"corrupt")]);
+        let err = parse_npz(&npz).unwrap_err();
+        assert!(err.contains("bad.npy"), "unexpected error: {err}");
     }
 }
