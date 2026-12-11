@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.2](https://github.com/msinclair-py/rust-simulation-tools/compare/v0.4.1...v0.4.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **ipsae:** handle Result from ZipFile::name in zip 9 ([9bfa727](https://github.com/msinclair-py/rust-simulation-tools/commit/9bfa727d1c6914ee919f9889a5faf219cd1abfe0))
+
 ## [0.4.1](https://github.com/msinclair-py/rust-simulation-tools/compare/v0.4.0...v0.4.1) (2026-12-10)
 
 
