@@ -224,21 +224,34 @@ fn local_tei_elem(ri: &[f64; 22], mu: usize, nu: usize, lam: usize, sig: usize) 
     }
 }
 
-/// Contract local density blocks with local overlaps (or their derivatives)
-/// and local two-electron integrals (or their derivatives) to get either
-/// the pairwise electronic energy or its radial derivative `dE_elec/dR`.
-#[allow(clippy::too_many_arguments)]
+/// Rotated local-frame density matrix blocks for an atom pair `(A, B)`.
+struct LocalDensityBlocks {
+    aa: [[f64; 4]; 4],
+    bb: [[f64; 4]; 4],
+    ab: [[f64; 4]; 4],
+}
+
+impl LocalDensityBlocks {
+    fn commutator(&self, na: usize, nb: usize, k: usize) -> Self {
+        Self {
+            aa: commutator_with_generator(&self.aa, na, na, k),
+            bb: commutator_with_generator(&self.bb, nb, nb, k),
+            ab: commutator_with_generator(&self.ab, na, nb, k),
+        }
+    }
+}
+
+/// Contract local density blocks with radial derivatives of local overlaps and
+/// local two-electron integrals to compute `dE_elec / dR_ang`.
 fn contract_radial_elec(
     pa: &Am1Element,
     pb: &Am1Element,
-    na: usize,
-    nb: usize,
-    p_aa: &[[f64; 4]; 4],
-    p_bb: &[[f64; 4]; 4],
-    p_ab: &[[f64; 4]; 4],
+    p: &LocalDensityBlocks,
     dov: &LocalOverlaps,
     dri: &[f64; 22],
 ) -> f64 {
+    let na = pa.n_orbitals as usize;
+    let nb = pb.n_orbitals as usize;
     let za = pa.core_charge as f64;
     let zb = pb.core_charge as f64;
     let mut total = 0.0;
@@ -250,33 +263,32 @@ fn contract_radial_elec(
             let ds = local_overlap_elem(dov, mu, nu);
             if ds != 0.0 {
                 let beta_nu = if nu == 0 { pb.beta_s } else { pb.beta_p };
-                total += p_ab[mu][nu] * (beta_mu + beta_nu) * ds;
+                total += p.ab[mu][nu] * (beta_mu + beta_nu) * ds;
             }
         }
     }
 
-    // 2. Core-electron attraction on A from core B: -Z_B * sum_{mu,nu} P_aa[mu,nu] * d(mu nu | s_B s_B)
+    // 2. Core-electron attraction on A from core B
     for mu in 0..na {
         for nu in 0..na {
             let v = local_tei_elem(dri, mu, nu, 0, 0);
             if v != 0.0 {
-                total -= zb * p_aa[mu][nu] * v;
+                total -= zb * p.aa[mu][nu] * v;
             }
         }
     }
 
-    // 3. Core-electron attraction on B from core A: -Z_A * sum_{lam,sig} P_bb[lam,sig] * d(s_A s_A | lam sig)
+    // 3. Core-electron attraction on B from core A
     for lam in 0..nb {
         for sig in 0..nb {
             let v = local_tei_elem(dri, 0, 0, lam, sig);
             if v != 0.0 {
-                total -= za * p_bb[lam][sig] * v;
+                total -= za * p.bb[lam][sig] * v;
             }
         }
     }
 
-    // 4. Two-center two-electron Coulomb + Exchange:
-    //    sum_{mu,nu,lam,sig} (P_aa[mu,nu]*P_bb[lam,sig] - 0.5*P_ab[mu,lam]*P_ab[nu,sig]) * d(mu nu | lam sig)
+    // 4. Two-center two-electron Coulomb + Exchange
     for mu in 0..na {
         for nu in 0..na {
             for lam in 0..nb {
@@ -284,7 +296,7 @@ fn contract_radial_elec(
                     let g = local_tei_elem(dri, mu, nu, lam, sig);
                     if g != 0.0 {
                         let coeff =
-                            p_aa[mu][nu] * p_bb[lam][sig] - 0.5 * p_ab[mu][lam] * p_ab[nu][sig];
+                            p.aa[mu][nu] * p.bb[lam][sig] - 0.5 * p.ab[mu][lam] * p.ab[nu][sig];
                         total += coeff * g;
                     }
                 }
@@ -295,23 +307,18 @@ fn contract_radial_elec(
     total
 }
 
-/// Contract rotated density derivatives `(dp_aa, dp_bb, dp_ab)` with local
-/// overlaps `ov` and local TEIs `ri` to compute `dE_elec / dtheta_k`.
-#[allow(clippy::too_many_arguments)]
+/// Contract rotated density derivatives `dp` with local overlaps `ov` and
+/// local TEIs `ri` to compute `dE_elec / dtheta_k`.
 fn contract_angular_elec(
     pa: &Am1Element,
     pb: &Am1Element,
-    na: usize,
-    nb: usize,
-    p_aa: &[[f64; 4]; 4],
-    p_bb: &[[f64; 4]; 4],
-    p_ab: &[[f64; 4]; 4],
-    dp_aa: &[[f64; 4]; 4],
-    dp_bb: &[[f64; 4]; 4],
-    dp_ab: &[[f64; 4]; 4],
+    p: &LocalDensityBlocks,
+    dp: &LocalDensityBlocks,
     ov: &LocalOverlaps,
     ri: &[f64; 22],
 ) -> f64 {
+    let na = pa.n_orbitals as usize;
+    let nb = pb.n_orbitals as usize;
     let za = pa.core_charge as f64;
     let zb = pb.core_charge as f64;
     let mut total = 0.0;
@@ -323,7 +330,7 @@ fn contract_angular_elec(
             let s = local_overlap_elem(ov, mu, nu);
             if s != 0.0 {
                 let beta_nu = if nu == 0 { pb.beta_s } else { pb.beta_p };
-                total += dp_ab[mu][nu] * (beta_mu + beta_nu) * s;
+                total += dp.ab[mu][nu] * (beta_mu + beta_nu) * s;
             }
         }
     }
@@ -333,7 +340,7 @@ fn contract_angular_elec(
         for nu in 0..na {
             let v = local_tei_elem(ri, mu, nu, 0, 0);
             if v != 0.0 {
-                total -= zb * dp_aa[mu][nu] * v;
+                total -= zb * dp.aa[mu][nu] * v;
             }
         }
     }
@@ -343,7 +350,7 @@ fn contract_angular_elec(
         for sig in 0..nb {
             let v = local_tei_elem(ri, 0, 0, lam, sig);
             if v != 0.0 {
-                total -= za * dp_bb[lam][sig] * v;
+                total -= za * dp.bb[lam][sig] * v;
             }
         }
     }
@@ -355,10 +362,10 @@ fn contract_angular_elec(
                 for sig in 0..nb {
                     let g = local_tei_elem(ri, mu, nu, lam, sig);
                     if g != 0.0 {
-                        let dcoeff = dp_aa[mu][nu] * p_bb[lam][sig]
-                            + p_aa[mu][nu] * dp_bb[lam][sig]
+                        let dcoeff = dp.aa[mu][nu] * p.bb[lam][sig]
+                            + p.aa[mu][nu] * dp.bb[lam][sig]
                             - 0.5
-                                * (dp_ab[mu][lam] * p_ab[nu][sig] + p_ab[mu][lam] * dp_ab[nu][sig]);
+                                * (dp.ab[mu][lam] * p.ab[nu][sig] + p.ab[mu][lam] * dp.ab[nu][sig]);
                         total += dcoeff * g;
                     }
                 }
@@ -413,22 +420,14 @@ pub(crate) fn compute_analytical_gradient(
             let q = [e1, e2, e3];
 
             // Rotate density blocks into local frame
-            let p_aa = rotate_density_block(density, off_i, ni, off_i, ni, &q);
-            let p_bb = rotate_density_block(density, off_j, nj, off_j, nj, &q);
-            let p_ab = rotate_density_block(density, off_i, ni, off_j, nj, &q);
+            let p_loc = LocalDensityBlocks {
+                aa: rotate_density_block(density, off_i, ni, off_i, ni, &q),
+                bb: rotate_density_block(density, off_j, nj, off_j, nj, &q),
+                ab: rotate_density_block(density, off_i, ni, off_j, nj, &q),
+            };
 
             // Local overlaps and radial derivatives (1/Angstrom)
-            let (ov, dov) = compute_local_overlaps_and_deriv(
-                pi.zeta_s,
-                pi.zeta_p,
-                pi.n_orbitals,
-                nqn_i,
-                pj.zeta_s,
-                pj.zeta_p,
-                pj.n_orbitals,
-                nqn_j,
-                r_ang,
-            );
+            let (ov, dov) = compute_local_overlaps_and_deriv(pi, nqn_i, pj, nqn_j, r_ang);
 
             // Local TEIs and radial derivatives (eV and eV/Angstrom)
             let (ri, dri) =
@@ -436,24 +435,16 @@ pub(crate) fn compute_analytical_gradient(
 
             // Radial derivative dE_pair / dR_ang
             let de_nuc_dr = core_core_pair_deriv(pi, pj, r_ang);
-            let de_elec_dr = contract_radial_elec(pi, pj, ni, nj, &p_aa, &p_bb, &p_ab, &dov, &dri);
+            let de_elec_dr = contract_radial_elec(pi, pj, &p_loc, &dov, &dri);
             let de_dr = de_nuc_dr + de_elec_dr;
 
             // Transverse derivatives (only nonzero if at least one atom has p-orbitals)
             let (g2, g3) = if ni == 4 || nj == 4 {
-                let dp_aa_2 = commutator_with_generator(&p_aa, ni, ni, 2);
-                let dp_bb_2 = commutator_with_generator(&p_bb, nj, nj, 2);
-                let dp_ab_2 = commutator_with_generator(&p_ab, ni, nj, 2);
-                let de_dtheta2 = contract_angular_elec(
-                    pi, pj, ni, nj, &p_aa, &p_bb, &p_ab, &dp_aa_2, &dp_bb_2, &dp_ab_2, &ov, &ri,
-                );
+                let dp2 = p_loc.commutator(ni, nj, 2);
+                let de_dtheta2 = contract_angular_elec(pi, pj, &p_loc, &dp2, &ov, &ri);
 
-                let dp_aa_3 = commutator_with_generator(&p_aa, ni, ni, 3);
-                let dp_bb_3 = commutator_with_generator(&p_bb, nj, nj, 3);
-                let dp_ab_3 = commutator_with_generator(&p_ab, ni, nj, 3);
-                let de_dtheta3 = contract_angular_elec(
-                    pi, pj, ni, nj, &p_aa, &p_bb, &p_ab, &dp_aa_3, &dp_bb_3, &dp_ab_3, &ov, &ri,
-                );
+                let dp3 = p_loc.commutator(ni, nj, 3);
+                let de_dtheta3 = contract_angular_elec(pi, pj, &p_loc, &dp3, &ov, &ri);
 
                 (de_dtheta2 / r_ang, de_dtheta3 / r_ang)
             } else {

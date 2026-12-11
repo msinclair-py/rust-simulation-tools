@@ -8,7 +8,7 @@
 //! then rotate to the global Cartesian frame.
 
 use crate::molecule::Am1Molecule;
-use crate::params::ANG_TO_BOHR;
+use crate::params::{Am1Element, ANG_TO_BOHR};
 use nalgebra::DMatrix;
 
 // ============================================================================
@@ -543,15 +543,10 @@ fn overlap_val_and_deriv_bohr(
 }
 
 /// Compute local-frame overlap integrals and their derivatives dS/dR_ang (1/Angstrom).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_local_overlaps_and_deriv(
-    zeta_s_a: f64,
-    zeta_p_a: f64,
-    n_orb_a: u8,
+    pa: &Am1Element,
     nqn_a: usize,
-    zeta_s_b: f64,
-    zeta_p_b: f64,
-    n_orb_b: u8,
+    pb: &Am1Element,
     nqn_b: usize,
     r_ang: f64,
 ) -> (LocalOverlaps, LocalOverlaps) {
@@ -575,24 +570,24 @@ pub(crate) fn compute_local_overlaps_and_deriv(
         );
     }
 
-    let (ss, dss) = overlap_val_and_deriv_bohr(nqn_a, 0, 0, nqn_b, 0, zeta_s_a, zeta_s_b, r_bohr);
+    let (ss, dss) = overlap_val_and_deriv_bohr(nqn_a, 0, 0, nqn_b, 0, pa.zeta_s, pb.zeta_s, r_bohr);
 
-    let (sp, dsp) = if n_orb_b >= 4 {
-        overlap_val_and_deriv_bohr(nqn_a, 0, 0, nqn_b, 1, zeta_s_a, zeta_p_b, r_bohr)
+    let (sp, dsp) = if pb.n_orbitals >= 4 {
+        overlap_val_and_deriv_bohr(nqn_a, 0, 0, nqn_b, 1, pa.zeta_s, pb.zeta_p, r_bohr)
     } else {
         (0.0, 0.0)
     };
 
-    let (ps, dps) = if n_orb_a >= 4 {
-        overlap_val_and_deriv_bohr(nqn_a, 1, 0, nqn_b, 0, zeta_p_a, zeta_s_b, r_bohr)
+    let (ps, dps) = if pa.n_orbitals >= 4 {
+        overlap_val_and_deriv_bohr(nqn_a, 1, 0, nqn_b, 0, pa.zeta_p, pb.zeta_s, r_bohr)
     } else {
         (0.0, 0.0)
     };
 
-    let ((pp_sigma, dpp_sigma), (pp_pi, dpp_pi)) = if n_orb_a >= 4 && n_orb_b >= 4 {
+    let ((pp_sigma, dpp_sigma), (pp_pi, dpp_pi)) = if pa.n_orbitals >= 4 && pb.n_orbitals >= 4 {
         (
-            overlap_val_and_deriv_bohr(nqn_a, 1, 0, nqn_b, 1, zeta_p_a, zeta_p_b, r_bohr),
-            overlap_val_and_deriv_bohr(nqn_a, 1, 1, nqn_b, 1, zeta_p_a, zeta_p_b, r_bohr),
+            overlap_val_and_deriv_bohr(nqn_a, 1, 0, nqn_b, 1, pa.zeta_p, pb.zeta_p, r_bohr),
+            overlap_val_and_deriv_bohr(nqn_a, 1, 1, nqn_b, 1, pa.zeta_p, pb.zeta_p, r_bohr),
         )
     } else {
         ((0.0, 0.0), (0.0, 0.0))
