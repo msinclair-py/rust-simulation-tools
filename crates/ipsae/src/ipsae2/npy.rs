@@ -102,7 +102,10 @@ pub fn parse_npz(bytes: &[u8]) -> Result<HashMap<String, NpyArray>, String> {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| format!("Failed to read NPZ entry {}: {}", i, e))?;
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|e| format!("Failed to decode NPZ entry {} name: {}", i, e))?
+            .into_owned();
         if !name.ends_with(".npy") {
             continue;
         }
@@ -543,5 +546,64 @@ mod tests {
         let raw = make_npy("<U1", false, "(2,)", &payload);
         let arr = parse_npy(&raw).unwrap();
         assert_eq!(arr.as_string_vec(), vec!["A", "B"]);
+    }
+
+    #[test]
+    fn test_parse_npz_valid_and_skips_non_npy() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::ZipWriter;
+
+        let vals = [1.0_f64, 2.0];
+        let payload: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let npy_bytes = make_npy("<f8", false, "(2,)", &payload);
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("scores.npy", opts).unwrap();
+            zw.write_all(&npy_bytes).unwrap();
+            zw.start_file("README.txt", opts).unwrap();
+            zw.write_all(b"ignored").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let arrays = parse_npz(buf.get_ref()).unwrap();
+        assert_eq!(arrays.len(), 1);
+        assert_eq!(arrays["scores"].as_f64_vec().unwrap(), vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn test_parse_npz_invalid_archive_returns_error() {
+        let err = parse_npz(b"not a zip archive").unwrap_err();
+        assert!(
+            err.contains("Invalid NPZ (ZIP) archive"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_parse_npz_corrupt_npy_entry_returns_error() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::ZipWriter;
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("broken.npy", opts).unwrap();
+            zw.write_all(b"not valid npy data").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let err = parse_npz(buf.get_ref()).unwrap_err();
+        assert!(
+            err.contains("In NPZ entry 'broken.npy'"),
+            "unexpected error: {}",
+            err
+        );
     }
 }
