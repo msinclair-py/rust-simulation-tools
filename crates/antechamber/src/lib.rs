@@ -14,12 +14,14 @@ pub(crate) mod equivalence;
 pub(crate) mod gasteiger;
 pub(crate) mod molecule;
 pub mod parmchk2;
+pub mod prepgen;
 
 pub use molecule::{AcAtom, AcBond, AcMolecule, AromaticType, BondOrder};
 pub use parmchk2::{
     generate_frcmod, generate_frcmod_file, generate_frcmod_from_file, generate_frcmod_with_base,
     EstimatedTerm, Parmchk2Config, Parmchk2Result, ParmchkTermKind,
 };
+pub use prepgen::{prepare_residue, prepare_residue_from_mol2_file, PrepareResidueConfig};
 
 /// Charge calculation method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

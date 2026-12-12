@@ -687,6 +687,7 @@ fn build_lj_table(
     ff_params: &ParameterSet,
 ) -> Result<(Vec<usize>, LjTable), String> {
     let mut type_index: HashMap<&str, usize> = HashMap::new();
+    let mut type_names: Vec<&str> = Vec::new();
     let mut params: Vec<(f64, f64)> = Vec::new();
     let mut lj_types = Vec::with_capacity(system.atoms.len());
     for atom in &system.atoms {
@@ -699,14 +700,24 @@ fn build_lj_table(
                     None if name == "EP" || name == "LP" => (0.0, 0.0),
                     None => return Err(format!("Missing LJ parameters for atom type '{}'", name)),
                 };
+                let idx = params.len();
                 params.push(p);
-                type_index.insert(name, params.len() - 1);
-                params.len() - 1
+                type_names.push(name);
+                type_index.insert(name, idx);
+                idx
             }
         };
         lj_types.push(t);
     }
-    Ok((lj_types, LjTable::from_rmin_half_epsilon(&params)))
+    let mut table = LjTable::from_rmin_half_epsilon(&params);
+    for (i, &name_i) in type_names.iter().enumerate() {
+        for (j, &name_j) in type_names.iter().enumerate().take(i + 1) {
+            if let Some(ov) = ff_params.lj_pair_override(name_i, name_j) {
+                table.set_pair_rmin_epsilon(i, j, ov.rmin, ov.well_depth);
+            }
+        }
+    }
+    Ok((lj_types, table))
 }
 
 // ===========================================================================
@@ -1200,5 +1211,59 @@ Na+  1.3690  0.0874
         assert_eq!(box_info.last_solute_residue, 3);
         assert_eq!(box_info.atoms_per_molecule, vec![2, 1, 1, 3]);
         assert_eq!(box_info.first_solvent_molecule, 4);
+    }
+
+    #[test]
+    fn ljedit_overrides_off_diagonal_lj_table_coefficients() {
+        let frcmod = "\
+test ljedit
+MASS
+CA 12.01
+OW 16.00
+
+NONBON
+  CA  1.9080  0.0860
+  OW  1.7683  0.1520
+
+LJEDIT
+  CA  OW  1.5000  0.1000  2.0000  0.2500
+";
+        let params = parse_frcmod(frcmod).expect("parse frcmod");
+        let mut sys = System::new();
+        sys.add_residue(
+            "TST",
+            ' ',
+            1,
+            vec![make_atom("C1", "CA", "C"), make_atom("O1", "OW", "O")],
+            vec![],
+        );
+
+        let top = build_topology(&sys, &params, "ljedit").expect("build topology");
+        let lj = top.lj_table();
+        let t_ca = top.lj_types()[0];
+        let t_ow = top.lj_types()[1];
+
+        // Off-diagonal CA-OW must match AmberTools tleap LJEDIT values:
+        // Rmin = 1.5 + 2.0 = 3.5, eps = sqrt(0.1 * 0.25)
+        let (a_ca_ow, b_ca_ow) = lj.ab(t_ca, t_ow);
+        let (a_ow_ca, b_ow_ca) = lj.ab(t_ow, t_ca);
+        assert_eq!((a_ca_ow, b_ca_ow), (a_ow_ca, b_ow_ca));
+        assert!(
+            (a_ca_ow - 5.34301676e5).abs() < 1.0,
+            "expected A ~ 5.34301676e5, got {a_ca_ow}"
+        );
+        assert!(
+            (b_ca_ow - 5.81310632e2).abs() < 1e-4,
+            "expected B ~ 5.81310632e2, got {b_ca_ow}"
+        );
+
+        // Diagonal CA-CA and OW-OW remain standard Lorentz-Berthelot
+        let (a_ca_ca, b_ca_ca) = lj.ab(t_ca, t_ca);
+        assert!((a_ca_ca - 8.19971662e5).abs() < 1.0);
+        assert!((b_ca_ca - 5.31102864e2).abs() < 1e-4);
+
+        let (a_ow_ow, b_ow_ow) = lj.ab(t_ow, t_ow);
+        assert!((a_ow_ow - 5.81935564e5).abs() < 1.0);
+        assert!((b_ow_ow - 5.94825035e2).abs() < 1e-4);
     }
 }

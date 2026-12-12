@@ -10,12 +10,12 @@
 //! `frcmod.opc` (OPC water model), and `frcmod.ionslm_126_opc` (ion parameters).
 
 use super::fields::{
-    parse_four_types, parse_scaling_factors, parse_three_types, parse_two_types, FOUR_TYPES_WIDTH,
-    THREE_TYPES_WIDTH, TWO_TYPES_WIDTH,
+    parse_four_types_with_rest, parse_scaling_factors, parse_three_types_with_rest,
+    parse_two_types_with_rest,
 };
 use super::parameters::{
-    AngleParam, AtomType, BondParam, CmapGrid, DihedralParam, DihedralTerm, ImproperParam, LjParam,
-    ParameterSet,
+    AngleParam, AtomType, BondParam, CmapGrid, DihedralParam, DihedralTerm, ImproperParam,
+    LjPairOverride, LjParam, ParameterSet,
 };
 
 /// Sections recognized in an frcmod file.
@@ -28,6 +28,7 @@ enum Section {
     Dihedral,
     Improper,
     Nonbon,
+    LjEdit,
     Cmap,
 }
 
@@ -43,7 +44,8 @@ fn classify_header(line: &str) -> Option<Section> {
         s if s == "ANGL" || s == "ANGLE" => Some(Section::Angle),
         s if s == "DIHE" || s == "DIHEDRAL" => Some(Section::Dihedral),
         s if s == "IMPR" || s == "IMPROPER" => Some(Section::Improper),
-        s if s == "NONBON" || s == "NONB" => Some(Section::Nonbon),
+        s if s == "NONBON" || s == "NONB" || s == "NONBOND" => Some(Section::Nonbon),
+        "LJEDIT" => Some(Section::LjEdit),
         "CMAP" => Some(Section::Cmap),
         _ => None,
     }
@@ -113,6 +115,7 @@ pub fn parse_frcmod(content: &str) -> Result<ParameterSet, String> {
             }
             Section::Improper => parse_improper_line(line, &mut params)?,
             Section::Nonbon => parse_nonbon_line(line, &mut params)?,
+            Section::LjEdit => parse_ljedit_line(line, &mut params)?,
             Section::Cmap => cmap.line(line, &mut params)?,
             Section::Title => unreachable!(),
         }
@@ -310,9 +313,8 @@ fn parse_mass_line(line: &str, params: &mut ParameterSet) -> Result<(), String> 
 ///
 /// Atom types are fixed-width 2-character columns (`XX-YY`).
 fn parse_bond_line(line: &str, params: &mut ParameterSet) -> Result<(), String> {
-    let (type1, type2) =
-        parse_two_types(line).ok_or_else(|| format!("Bad BOND type field: '{line}'"))?;
-    let rest = line.get(TWO_TYPES_WIDTH..).unwrap_or("");
+    let (type1, type2, rest) =
+        parse_two_types_with_rest(line).ok_or_else(|| format!("Bad BOND type field: '{line}'"))?;
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     if tokens.len() < 2 {
         return Err(format!("BOND line too short after types: '{line}'"));
@@ -339,9 +341,8 @@ fn parse_bond_line(line: &str, params: &mut ParameterSet) -> Result<(), String> 
 ///
 /// Format: `type1-type2-type3  force_constant  eq_angle`
 fn parse_angle_line(line: &str, params: &mut ParameterSet) -> Result<(), String> {
-    let (type1, type2, type3) =
-        parse_three_types(line).ok_or_else(|| format!("Bad ANGL type field: '{line}'"))?;
-    let numeric_part = line.get(THREE_TYPES_WIDTH..).unwrap_or("");
+    let (type1, type2, type3, numeric_part) = parse_three_types_with_rest(line)
+        .ok_or_else(|| format!("Bad ANGL type field: '{line}'"))?;
 
     let tokens: Vec<&str> = numeric_part.split_whitespace().collect();
     if tokens.len() < 2 {
@@ -377,9 +378,8 @@ fn parse_dihedral_line(
     pending: &mut Option<DihedralParam>,
     params: &mut ParameterSet,
 ) -> Result<(), String> {
-    let (type1, type2, type3, type4) =
-        parse_four_types(line).ok_or_else(|| format!("Bad 4-type field: '{line}'"))?;
-    let numeric = line.get(FOUR_TYPES_WIDTH..).unwrap_or("");
+    let (type1, type2, type3, type4, numeric) =
+        parse_four_types_with_rest(line).ok_or_else(|| format!("Bad 4-type field: '{line}'"))?;
 
     let tokens: Vec<&str> = numeric.split_whitespace().collect();
     if tokens.len() < 4 {
@@ -459,9 +459,8 @@ fn parse_dihedral_line(
 /// Unlike proper dihedrals, impropers have no IDIVF field and are always
 /// single-term in frcmod files.
 fn parse_improper_line(line: &str, params: &mut ParameterSet) -> Result<(), String> {
-    let (type1, type2, type3, type4) =
-        parse_four_types(line).ok_or_else(|| format!("Bad 4-type field: '{line}'"))?;
-    let numeric = line.get(FOUR_TYPES_WIDTH..).unwrap_or("");
+    let (type1, type2, type3, type4, numeric) =
+        parse_four_types_with_rest(line).ok_or_else(|| format!("Bad 4-type field: '{line}'"))?;
 
     let tokens: Vec<&str> = numeric.split_whitespace().collect();
     if tokens.len() < 3 {
@@ -521,6 +520,46 @@ fn parse_nonbon_line(line: &str, params: &mut ParameterSet) -> Result<(), String
         atom_type,
         radius,
         well_depth,
+    });
+
+    Ok(())
+}
+
+/// Parse an `LJEDIT` section line.
+///
+/// AmberTools format supports either 4 numeric fields (`TYPE1 TYPE2 R1 EPS1 R2 EPS2`)
+/// or 2 numeric fields (`TYPE1 TYPE2 R EPS`, equivalent to `R1 = R2 = R`, `EPS1 = EPS2 = EPS`).
+/// Trailing tokens after the numeric fields are ignored as comments.
+fn parse_ljedit_line(line: &str, params: &mut ParameterSet) -> Result<(), String> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() < 4 {
+        return Err(format!("LJEDIT line too short: '{line}'"));
+    }
+
+    let type1 = tokens[0].to_string();
+    let type2 = tokens[1].to_string();
+    let r1: f64 = tokens[2]
+        .parse()
+        .map_err(|e| format!("Bad R1 on LJEDIT line '{line}': {e}"))?;
+    let eps1: f64 = tokens[3]
+        .parse()
+        .map_err(|e| format!("Bad eps1 on LJEDIT line '{line}': {e}"))?;
+
+    let (r2, eps2) = if tokens.len() >= 6 {
+        if let (Ok(r2_val), Ok(eps2_val)) = (tokens[4].parse::<f64>(), tokens[5].parse::<f64>()) {
+            (r2_val, eps2_val)
+        } else {
+            (r1, eps1)
+        }
+    } else {
+        (r1, eps1)
+    };
+
+    params.insert_lj_pair_override(LjPairOverride {
+        type1,
+        type2,
+        rmin: r1 + r2,
+        well_depth: (eps1 * eps2).sqrt(),
     });
 
     Ok(())
@@ -588,5 +627,48 @@ cD-cD-cD-cD    1    0.300    0.000   3.0    SCNB=5.0
 
         let imp_default = base.improper("cA", "cA", "cA", "cD").unwrap();
         assert_eq!((imp_default.scee, imp_default.scnb), (1.2, 2.0));
+    }
+
+    #[test]
+    fn ljedit_parses_pair_overrides_with_symmetry_and_overlay() {
+        let base_text = "\
+base with ljedit
+NONBON
+  CA   1.9080  0.0860
+  OW   1.7683  0.1520
+
+LJEDIT
+  CA  OW  1.5000  0.1000  2.0000  0.2500
+  OW  OW  1.8000  0.2000
+";
+        let overlay_text = "\
+override ljedit
+LJEDIT
+  OW  CA  1.6000  0.1600  1.9000  0.0900
+";
+        let mut base = parse_frcmod(base_text).unwrap();
+
+        let ca_ow = base.lj_pair_override("CA", "OW").unwrap();
+        assert!((ca_ow.rmin - 3.5).abs() < 1e-12);
+        assert!((ca_ow.well_depth - (0.10_f64 * 0.25).sqrt()).abs() < 1e-12);
+
+        // Symmetric lookup
+        let ow_ca = base.lj_pair_override("OW", "CA").unwrap();
+        assert_eq!(ca_ow, ow_ca);
+
+        // Two-field shorthand (R, eps) -> Rmin = 2*R, well_depth = eps
+        let ow_ow = base.lj_pair_override("OW", "OW").unwrap();
+        assert!((ow_ow.rmin - 3.6).abs() < 1e-12);
+        assert!((ow_ow.well_depth - 0.20).abs() < 1e-12);
+
+        // Overlay replaces regardless of argument order
+        let overlay = parse_frcmod(overlay_text).unwrap();
+        base.overlay(&overlay);
+        let updated = base.lj_pair_override("CA", "OW").unwrap();
+        assert!((updated.rmin - 3.5).abs() < 1e-12);
+        assert!((updated.well_depth - (0.16_f64 * 0.09).sqrt()).abs() < 1e-12);
+
+        // Non-overridden pair stays None
+        assert!(base.lj_pair_override("CA", "CA").is_none());
     }
 }

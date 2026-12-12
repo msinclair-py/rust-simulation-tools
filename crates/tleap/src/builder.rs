@@ -49,6 +49,15 @@ use crate::system::{Atom, System};
 // SystemBuilder
 // ===========================================================================
 
+/// Active water model loaded on a [`SystemBuilder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaterModel {
+    /// 4-point OPC water model (`OPCBOX`, `WAT`/`HOH` -> `OPC`).
+    Opc,
+    /// 3-point TIP3P water model (`TIP3PBOX`, `WAT`/`HOH` -> `TP3`).
+    Tip3p,
+}
+
 /// Terminal position along a polymer chain (N-terminal / 5' vs C-terminal / 3').
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalPosition {
@@ -107,6 +116,8 @@ pub struct SystemBuilder {
     born_radii: BornRadiiSet,
     /// Whether GAFF2 parameters have been loaded into `self.params`.
     gaff2_loaded: bool,
+    /// Active water model (`None` until `load_water_opc` or `load_water_tip3p` is called).
+    water_model: Option<WaterModel>,
 }
 
 impl SystemBuilder {
@@ -118,7 +129,13 @@ impl SystemBuilder {
             pdb_res_map: Vec::new(),
             born_radii: BornRadiiSet::Mbondi,
             gaff2_loaded: false,
+            water_model: None,
         }
+    }
+
+    /// Return the active water model, if one has been loaded.
+    pub fn water_model(&self) -> Option<WaterModel> {
+        self.water_model
     }
 
     /// Set the Born radii set assigned during parameterization (default: [`BornRadiiSet::Mbondi`]).
@@ -131,23 +148,7 @@ impl SystemBuilder {
     // Force field loading
     // -----------------------------------------------------------------------
 
-    /// Load the ff19SB protein force field (parm19.dat + frcmod.ff19SB + amino acid libraries).
-    pub fn load_protein_ff19sb(&mut self) -> Result<&mut Self, String> {
-        let base = parse_parm_dat(data::PARM19_DAT)?;
-        self.params.overlay(&base);
-
-        let frcmod = parse_frcmod(data::FRCMOD_FF19SB)?;
-        self.params.overlay(&frcmod);
-
-        let amino = parse_lib(data::AMINO19_LIB)?;
-        self.residue_lib.merge(&amino);
-
-        let aminoct = parse_lib(data::AMINOCT12_LIB)?;
-        self.residue_lib.merge(&aminoct);
-
-        let aminont = parse_lib(data::AMINONT12_LIB)?;
-        self.residue_lib.merge(&aminont);
-
+    fn extend_protein_terminal_map(&mut self) {
         self.pdb_res_map.extend([
             (TerminalPosition::Head, "ALA".into(), "NALA".into()),
             (TerminalPosition::Tail, "ALA".into(), "CALA".into()),
@@ -200,7 +201,141 @@ impl SystemBuilder {
             (TerminalPosition::Head, "HIS".into(), "NHIE".into()),
             (TerminalPosition::Tail, "HIS".into(), "CHIE".into()),
         ]);
+    }
 
+    fn extend_dna_terminal_map(&mut self) {
+        self.pdb_res_map.extend([
+            (TerminalPosition::Head, "DG".into(), "DG5".into()),
+            (TerminalPosition::Tail, "DG".into(), "DG3".into()),
+            (TerminalPosition::Head, "DA".into(), "DA5".into()),
+            (TerminalPosition::Tail, "DA".into(), "DA3".into()),
+            (TerminalPosition::Head, "DC".into(), "DC5".into()),
+            (TerminalPosition::Tail, "DC".into(), "DC3".into()),
+            (TerminalPosition::Head, "DT".into(), "DT5".into()),
+            (TerminalPosition::Tail, "DT".into(), "DT3".into()),
+        ]);
+    }
+
+    fn extend_rna_terminal_map(&mut self) {
+        self.pdb_res_map.extend([
+            (TerminalPosition::Head, "G".into(), "G5".into()),
+            (TerminalPosition::Tail, "G".into(), "G3".into()),
+            (TerminalPosition::Head, "A".into(), "A5".into()),
+            (TerminalPosition::Tail, "A".into(), "A3".into()),
+            (TerminalPosition::Head, "C".into(), "C5".into()),
+            (TerminalPosition::Tail, "C".into(), "C3".into()),
+            (TerminalPosition::Head, "U".into(), "U5".into()),
+            (TerminalPosition::Tail, "U".into(), "U3".into()),
+        ]);
+    }
+
+    /// Load the ff19SB protein force field (parm19.dat + frcmod.ff19SB + amino acid libraries).
+    pub fn load_protein_ff19sb(&mut self) -> Result<&mut Self, String> {
+        let base = parse_parm_dat(data::PARM19_DAT)?;
+        self.params.overlay(&base);
+
+        let frcmod = parse_frcmod(data::FRCMOD_FF19SB)?;
+        self.params.overlay(&frcmod);
+
+        let amino = parse_lib(data::AMINO19_LIB)?;
+        self.residue_lib.merge(&amino);
+
+        let aminoct = parse_lib(data::AMINOCT12_LIB)?;
+        self.residue_lib.merge(&aminoct);
+
+        let aminont = parse_lib(data::AMINONT12_LIB)?;
+        self.residue_lib.merge(&aminont);
+
+        self.extend_protein_terminal_map();
+        Ok(self)
+    }
+
+    /// Load the ff14SB protein force field (parm10.dat + frcmod.ff14SB + amino12 libraries).
+    pub fn load_protein_ff14sb(&mut self) -> Result<&mut Self, String> {
+        let base = parse_parm_dat(data::PARM10_DAT)?;
+        self.params.overlay(&base);
+
+        let frcmod = parse_frcmod(data::FRCMOD_FF14SB)?;
+        self.params.overlay(&frcmod);
+
+        let amino = parse_lib(data::AMINO12_LIB)?;
+        self.residue_lib.merge(&amino);
+
+        let aminoct = parse_lib(data::AMINOCT12_LIB)?;
+        self.residue_lib.merge(&aminoct);
+
+        let aminont = parse_lib(data::AMINONT12_LIB)?;
+        self.residue_lib.merge(&aminont);
+
+        self.extend_protein_terminal_map();
+        Ok(self)
+    }
+
+    /// Load phosphorylated amino acid parameters (`phosaa19SB`: SEP, TPO, PTR, S1P, T1P, Y1P, H1D, H2D, H1E, H2E).
+    pub fn load_phosaa19sb(&mut self) -> Result<&mut Self, String> {
+        let frcmod = parse_frcmod(data::FRCMOD_PHOSAA19SB)?;
+        self.params.overlay(&frcmod);
+
+        let lib = parse_lib(data::PHOSAA19SB_LIB)?;
+        self.residue_lib.merge(&lib);
+
+        Ok(self)
+    }
+
+    /// Load the DNA.OL15 force field (parm10.dat + frcmod.DNA.OL15 + DNA.OL15.lib).
+    pub fn load_dna_ol15(&mut self) -> Result<&mut Self, String> {
+        let base = parse_parm_dat(data::PARM10_DAT)?;
+        self.params.overlay(&base);
+
+        let frcmod = parse_frcmod(data::FRCMOD_DNA_OL15)?;
+        self.params.overlay(&frcmod);
+
+        let lib = parse_lib(data::DNA_OL15_LIB)?;
+        self.residue_lib.merge(&lib);
+
+        self.extend_dna_terminal_map();
+        Ok(self)
+    }
+
+    /// Load the DNA.OL21 force field (parm10.dat + ff-nucleic-OL21.frcmod + ff-nucleic-OL21.lib).
+    pub fn load_dna_ol21(&mut self) -> Result<&mut Self, String> {
+        let base = parse_parm_dat(data::PARM10_DAT)?;
+        self.params.overlay(&base);
+
+        let frcmod = parse_frcmod(data::FRCMOD_DNA_OL21)?;
+        self.params.overlay(&frcmod);
+
+        let lib = parse_lib(data::DNA_OL21_LIB)?;
+        self.residue_lib.merge(&lib);
+
+        self.extend_dna_terminal_map();
+        Ok(self)
+    }
+
+    /// Load the RNA.OL3 force field (parm10.dat + RNA.lib).
+    pub fn load_rna_ol3(&mut self) -> Result<&mut Self, String> {
+        let base = parse_parm_dat(data::PARM10_DAT)?;
+        self.params.overlay(&base);
+
+        let lib = parse_lib(data::RNA_LIB)?;
+        self.residue_lib.merge(&lib);
+
+        self.extend_rna_terminal_map();
+        Ok(self)
+    }
+
+    /// Load the RNA.Shaw force field (parm10.dat + frcmod.shaw + RNA_Shaw.lib).
+    pub fn load_rna_shaw(&mut self) -> Result<&mut Self, String> {
+        let base = parse_parm_dat(data::PARM10_DAT)?;
+        self.params.overlay(&base);
+
+        let frcmod = parse_frcmod(data::FRCMOD_SHAW)?;
+        self.params.overlay(&frcmod);
+
+        let lib = parse_lib(data::RNA_SHAW_LIB)?;
+        self.residue_lib.merge(&lib);
+
+        self.extend_rna_terminal_map();
         Ok(self)
     }
 
@@ -249,6 +384,42 @@ impl SystemBuilder {
         let atomic_ions = parse_lib(data::ATOMIC_IONS_LIB)?;
         self.residue_lib.merge(&atomic_ions);
 
+        self.water_model = Some(WaterModel::Opc);
+        Ok(self)
+    }
+
+    /// Load the TIP3P water model and associated Joung–Cheatham / Li–Merz ion parameters.
+    pub fn load_water_tip3p(&mut self) -> Result<&mut Self, String> {
+        let tip3p = parse_frcmod(data::FRCMOD_TIP3P)?;
+        self.params.overlay(&tip3p);
+
+        let ions_1lm = parse_frcmod(data::FRCMOD_IONS1LM_TIP3P)?;
+        self.params.overlay(&ions_1lm);
+
+        let ions_jc = parse_frcmod(data::FRCMOD_IONSJC_TIP3P)?;
+        self.params.overlay(&ions_jc);
+
+        let ions_234lm = parse_frcmod(data::FRCMOD_IONS234LM_TIP3P)?;
+        self.params.overlay(&ions_234lm);
+
+        let solvents = parse_lib(data::SOLVENTS_LIB)?;
+        self.residue_lib.merge(&solvents);
+        // As leaprc.water.tip3p does (`WAT = TP3`, `HOH = TP3`).
+        let tp3_tmpl = self
+            .residue_lib
+            .get("TP3")
+            .cloned()
+            .ok_or("solvents.lib has no TP3 template")?;
+        for alias in ["WAT", "HOH"] {
+            self.residue_lib
+                .templates
+                .insert(alias.to_string(), tp3_tmpl.clone());
+        }
+
+        let atomic_ions = parse_lib(data::ATOMIC_IONS_LIB)?;
+        self.residue_lib.merge(&atomic_ions);
+
+        self.water_model = Some(WaterModel::Tip3p);
         Ok(self)
     }
 
@@ -259,6 +430,14 @@ impl SystemBuilder {
         let lib = parse_lib(&content)?;
         self.residue_lib.merge(&lib);
         Ok(self)
+    }
+
+    /// Register an in-memory [`ResidueTemplate`] directly (e.g. from `prepare_residue`).
+    ///
+    /// Replaces any existing template with the same residue name.
+    pub fn register_residue_template(&mut self, template: ResidueTemplate) -> &mut Self {
+        self.residue_lib.insert(template);
+        self
     }
 
     /// Load a custom `frcmod` parameter modification file from disk.
@@ -427,7 +606,8 @@ impl SystemBuilder {
         combined
     }
 
-    /// Solvate the system in a rectangular box of OPC water.
+    /// Solvate the system in a rectangular water box matching the active water model
+    /// (`OPCBOX` for OPC, `TIP3PBOX` for TIP3P).
     ///
     /// # Arguments
     /// * `system` - System to solvate (modified in place).
@@ -440,11 +620,23 @@ impl SystemBuilder {
         buffer: f64,
         closeness: f64,
     ) -> Result<(), String> {
-        let water_template = self
-            .residue_lib
-            .get("OPCBOX")
-            .or_else(|| self.residue_lib.get("TP4EWBOX"))
-            .ok_or("No water box template found. Did you call load_water_opc()?")?;
+        let water_template = match self.water_model {
+            Some(WaterModel::Opc) => self
+                .residue_lib
+                .get("OPCBOX")
+                .or_else(|| self.residue_lib.get("TP4EWBOX"))
+                .ok_or("No OPC water box template found. Did you call load_water_opc()?")?,
+            Some(WaterModel::Tip3p) => self
+                .residue_lib
+                .get("TIP3PBOX")
+                .ok_or("No TIP3P water box template found. Did you call load_water_tip3p()?")?,
+            None => self
+                .residue_lib
+                .get("OPCBOX")
+                .or_else(|| self.residue_lib.get("TIP3PBOX"))
+                .or_else(|| self.residue_lib.get("TP4EWBOX"))
+                .ok_or("No water box template found. Call load_water_opc() or load_water_tip3p() first.")?,
+        };
 
         let config = SolvateConfig { buffer, closeness };
         let params = &self.params;

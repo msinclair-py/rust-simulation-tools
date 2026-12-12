@@ -35,10 +35,10 @@ pub fn element_from_type(atom_type: &str) -> Option<&'static str> {
         "hA" | "hB" | "hE" | "hL" | "hN" | "hO" | "hX" => Some("H"),
 
         // ---- Carbon types ----
-        // Standard AMBER protein carbon types
-        "C" | "CA" | "CB" | "CC" | "CD" | "CK" | "CM" | "CN" | "CQ" | "CR" | "CT" | "CV" | "CW"
-        | "C*" | "CX" | "XC" | "CY" | "CZ" | "CS" | "CP" | "CI" | "CJ" | "C5" | "C4" | "CH"
-        | "CO" | "C8" | "2C" | "3C" => Some("C"),
+        // Standard AMBER protein/nucleic/PTM carbon types
+        "C" | "CA" | "CB" | "CC" | "CD" | "CE" | "CF" | "CG" | "CK" | "CM" | "CN" | "CQ" | "CR"
+        | "CT" | "CV" | "CW" | "C*" | "CX" | "XC" | "CY" | "CZ" | "CS" | "CP" | "CI" | "CJ"
+        | "C1" | "C2" | "C4" | "C5" | "C7" | "CH" | "CO" | "C8" | "2C" | "3C" => Some("C"),
         // GAFF2 lowercase carbon types
         "c" | "c1" | "c2" | "c3" | "c5" | "c6" | "ca" | "cc" | "cd" | "ce" | "cf" | "cg" | "ch"
         | "cp" | "cs" | "cq" | "cu" | "cv" | "cx" | "cy" | "cz" => Some("C"),
@@ -46,8 +46,10 @@ pub fn element_from_type(atom_type: &str) -> Option<&'static str> {
         "cA" | "cB" | "cC" | "cD" => Some("C"),
 
         // ---- Nitrogen types ----
-        // Standard AMBER protein nitrogen types
-        "N" | "NA" | "NB" | "NC" | "N2" | "N*" | "N3" | "NT" | "NY" | "NP" | "NQ" => Some("N"),
+        // Standard AMBER protein/nucleic nitrogen types
+        "N" | "NA" | "NB" | "NC" | "ND" | "NR" | "N2" | "N*" | "N3" | "NT" | "NY" | "NP" | "NQ" => {
+            Some("N")
+        }
         // GAFF2 lowercase nitrogen types
         "n" | "n1" | "n2" | "n3" | "n4" | "n5" | "n6" | "n7" | "n8" | "n9" | "na" | "nb" | "nc"
         | "nd" | "ne" | "nf" | "nh" | "ni" | "nj" | "nk" | "nl" | "nm" | "nn" | "no" | "np"
@@ -56,8 +58,10 @@ pub fn element_from_type(atom_type: &str) -> Option<&'static str> {
         "nA" | "nN" => Some("N"),
 
         // ---- Oxygen types ----
-        // Standard AMBER protein oxygen types
-        "O" | "O2" | "OH" | "OS" | "OP" | "OW" => Some("O"),
+        // Standard AMBER protein/nucleic/PTM oxygen types
+        "O" | "O2" | "OH" | "OS" | "OP" | "OQ" | "OR" | "OT" | "OV" | "OW" | "OX" | "OZ" => {
+            Some("O")
+        }
         // GAFF2 lowercase oxygen types
         "o" | "o2" | "oh" | "op" | "oq" | "os" | "ow" => Some("O"),
         // Lipid21 oxygen types

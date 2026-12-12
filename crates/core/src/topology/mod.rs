@@ -192,6 +192,15 @@ impl LjTable {
         (self.acoef[idx], self.bcoef[idx])
     }
 
+    /// Override the `(A, B)` coefficients for the unordered pair `(ti, tj)`
+    /// from a combined `(Rmin in Å, ε in kcal/mol)` pair (e.g. `LJEDIT`).
+    pub fn set_pair_rmin_epsilon(&mut self, ti: usize, tj: usize, rmin: f64, eps: f64) {
+        let idx = self.pair_index[self.n_types * ti + tj];
+        let rmin6 = rmin.powi(6);
+        self.acoef[idx] = eps * rmin6 * rmin6;
+        self.bcoef[idx] = 2.0 * eps * rmin6;
+    }
+
     /// `(σ in Å, ε in kcal/mol)` of a type, from its self-interaction; zero
     /// for a type without LJ (e.g. an extra point).
     pub fn sigma_epsilon(&self, t: usize) -> (f64, f64) {
