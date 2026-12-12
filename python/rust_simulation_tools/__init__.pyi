@@ -3344,6 +3344,69 @@ class System:
 
     def __repr__(self) -> str: ...
 
+class ResidueTemplate:
+    """In-memory AMBER residue template (``.lib`` / ``.off``).
+
+    Produced by :func:`prepare_residue` and accepted by
+    :meth:`SystemBuilder.register_residue_template` or :func:`write_lib`.
+    """
+
+    @property
+    def name(self) -> str:
+        """Residue template name (e.g. ``"COV"``, ``"MSE"``)."""
+        ...
+
+    @property
+    def n_atoms(self) -> int:
+        """Number of atoms in the template."""
+        ...
+
+    @property
+    def atom_names(self) -> list[str]:
+        """Atom names in template order."""
+        ...
+
+    @property
+    def atom_types(self) -> list[str]:
+        """Force-field atom types in template order."""
+        ...
+
+    @property
+    def charges(self) -> NDArray[np.float64]:
+        """Partial charges in elementary charge units (``e``)."""
+        ...
+
+    @property
+    def head_atom(self) -> int | None:
+        """0-based index of the polymer head attachment atom, if any."""
+        ...
+
+    @property
+    def tail_atom(self) -> int | None:
+        """0-based index of the polymer tail attachment atom, if any."""
+        ...
+
+    def to_lib_string(self) -> str:
+        """Format this residue template in AMBER ``.lib`` / ``.off`` text format."""
+        ...
+
+    def write_lib(self, path: str) -> None:
+        """Write this residue template to an AMBER ``.lib`` / ``.off`` file on disk.
+
+        Parameters
+        ----------
+        path : str
+            Output ``.lib`` or ``.off`` file path.
+
+        Raises
+        ------
+        OSError
+            If writing the file fails.
+        """
+        ...
+
+    def __repr__(self) -> str: ...
+
 class SystemBuilder:
     """Programmatic molecular system builder (Rust replacement for AMBER tleap).
 
@@ -3359,6 +3422,66 @@ class SystemBuilder:
 
     def load_protein_ff19sb(self) -> None:
         """Load the embedded ff19SB protein Parameter set (including CMAP grids).
+
+        Raises
+        ------
+        ValueError
+            If loading the embedded Parameter set fails.
+        """
+        ...
+
+    def load_protein_ff14sb(self) -> None:
+        """Load the embedded ff14SB protein Parameter set.
+
+        Raises
+        ------
+        ValueError
+            If loading the embedded Parameter set fails.
+        """
+        ...
+
+    def load_phosaa19sb(self) -> None:
+        """Load embedded phosphorylated amino acid parameters (``phosaa19SB``).
+
+        Raises
+        ------
+        ValueError
+            If loading the embedded Parameter set fails.
+        """
+        ...
+
+    def load_dna_ol15(self) -> None:
+        """Load the embedded DNA.OL15 nucleic acid Parameter set.
+
+        Raises
+        ------
+        ValueError
+            If loading the embedded Parameter set fails.
+        """
+        ...
+
+    def load_dna_ol21(self) -> None:
+        """Load the embedded DNA.OL21 nucleic acid Parameter set.
+
+        Raises
+        ------
+        ValueError
+            If loading the embedded Parameter set fails.
+        """
+        ...
+
+    def load_rna_ol3(self) -> None:
+        """Load the embedded RNA.OL3 nucleic acid Parameter set.
+
+        Raises
+        ------
+        ValueError
+            If loading the embedded Parameter set fails.
+        """
+        ...
+
+    def load_rna_shaw(self) -> None:
+        """Load the embedded RNA.Shaw nucleic acid Parameter set.
 
         Raises
         ------
@@ -3397,6 +3520,21 @@ class SystemBuilder:
         """
         ...
 
+    def load_water_tip3p(self) -> None:
+        """Load the embedded TIP3P 3-point water model and Joung–Cheatham / Li–Merz ion Parameter set.
+
+        Raises
+        ------
+        ValueError
+            If loading the embedded Parameter set fails.
+        """
+        ...
+
+    @property
+    def water_model(self) -> str | None:
+        """Active water model name (``"opc"``, ``"tip3p"``, or ``None``)."""
+        ...
+
     def load_custom_lib(self, path: str) -> None:
         """Load a custom AMBER ``.lib`` or ``.off`` residue template library.
 
@@ -3409,6 +3547,17 @@ class SystemBuilder:
         ------
         OSError
             If reading or parsing the residue library fails.
+        """
+        ...
+
+    def register_residue_template(self, template: ResidueTemplate) -> None:
+        """Register an in-memory :class:`ResidueTemplate` directly on this builder.
+
+        Parameters
+        ----------
+        template : ResidueTemplate
+            Residue template to register (replaces any existing template with the
+            same residue name).
         """
         ...
 
@@ -3936,6 +4085,66 @@ def parmchk2(
         when ``allow_attn=False``.
     OSError
         If writing ``output_path`` fails.
+    """
+    ...
+
+def prepare_residue(
+    mol2_path: str,
+    residue_name: str,
+    head_atom: str | None = None,
+    tail_atom: str | None = None,
+    omit_atoms: list[str] | None = None,
+    net_charge: float = 0.0,
+) -> ResidueTemplate:
+    """Prepare an in-memory :class:`ResidueTemplate` from a parameterized ``.mol2`` file.
+
+    Omits capping atoms listed in ``omit_atoms``, remaps internal bonds and
+    head/tail polymer attachment indices, and redistributes omitted-atom charge
+    uniformly onto retained atoms so the resulting template sums to ``net_charge``
+    in elementary charge units (``e``).
+
+    Parameters
+    ----------
+    mol2_path : str
+        Path to a parameterized Tripos ``.mol2`` file (with atom types and charges).
+    residue_name : str
+        Residue name for the resulting template (e.g. ``"COV"``).
+    head_atom : str | None, optional
+        Atom name of the polymer head connection point (e.g. ``"N"``).
+    tail_atom : str | None, optional
+        Atom name of the polymer tail connection point (e.g. ``"C"``).
+    omit_atoms : list[str] | None, optional
+        Atom names of capping atoms to remove from the template.
+    net_charge : float, optional
+        Target net charge in elementary charge units (``e``). Defaults to ``0.0``.
+
+    Returns
+    -------
+    ResidueTemplate
+        In-memory residue template ready for :meth:`SystemBuilder.register_residue_template`
+        or :func:`write_lib`.
+
+    Raises
+    ------
+    ValueError
+        If reading the file fails or atom names / charge constraints are invalid.
+    """
+    ...
+
+def write_lib(templates: list[ResidueTemplate], path: str) -> None:
+    """Write one or more :class:`ResidueTemplate` objects to an AMBER ``.lib`` / ``.off`` file.
+
+    Parameters
+    ----------
+    templates : list[ResidueTemplate]
+        Residue templates to serialize.
+    path : str
+        Output ``.lib`` or ``.off`` file path.
+
+    Raises
+    ------
+    OSError
+        If writing the file fails.
     """
     ...
 

@@ -144,3 +144,93 @@ def test_born_radii_sets_hmr_and_topology_write_prmtop(tmp_path):
     np.testing.assert_allclose(reloaded.masses(), sub.masses(), atol=1e-6)
     np.testing.assert_allclose(reloaded.radii(), sub.radii(), atol=1e-6)
     np.testing.assert_allclose(reloaded.screen(), sub.screen(), atol=1e-6)
+
+
+def test_embedded_force_fields_and_active_water_model():
+    builder = rst.SystemBuilder()
+    assert builder.water_model is None
+
+    # All embedded force field loaders succeed.
+    builder.load_protein_ff14sb()
+    builder.load_phosaa19sb()
+    builder.load_dna_ol15()
+    builder.load_dna_ol21()
+    builder.load_rna_ol3()
+    builder.load_rna_shaw()
+
+    # OPC -> 4-point water solvation
+    builder.load_water_opc()
+    assert builder.water_model == "opc"
+    sys_opc = builder.load_pdb(str(PEPTIDE_PDB))
+    n_solute = sys_opc.n_atoms
+    builder.solvate_box(sys_opc, buffer=6.0)
+    assert sys_opc.n_atoms > n_solute
+    assert (sys_opc.n_atoms - n_solute) % 4 == 0
+
+    # TIP3P -> 3-point water solvation + ionsjc_tip3p
+    builder.load_water_tip3p()
+    assert builder.water_model == "tip3p"
+    sys_tip3p = builder.load_pdb(str(PEPTIDE_PDB))
+    builder.solvate_box(sys_tip3p, buffer=6.0)
+    assert sys_tip3p.n_atoms > n_solute
+    assert (sys_tip3p.n_atoms - n_solute) % 3 == 0
+    builder.add_ions(sys_tip3p, "Na+", 1)
+    topo = builder.parameterize(sys_tip3p)
+    assert topo.n_atoms == sys_tip3p.n_atoms
+
+
+def test_prepare_residue_write_lib_and_register_template(tmp_path):
+    mol2 = """@<TRIPOS>MOLECULE
+CAPPED
+ 7 6 0 0 0
+SMALL
+USER_CHARGES
+
+@<TRIPOS>ATOM
+      1 C_CAP       0.0000    0.0000    0.0000 c         1 CAP     0.5000
+      2 O_CAP       0.0000    1.2000    0.0000 o         1 CAP    -0.4000
+      3 N           1.3000    0.0000    0.0000 n         1 CAP    -0.4000
+      4 CA          2.7000    0.0000    0.0000 c3        1 CAP     0.1000
+      5 C           3.5000    1.3000    0.0000 c         1 CAP     0.5000
+      6 N_CAP       4.8000    1.3000    0.0000 n         1 CAP    -0.5000
+      7 H_CAP       5.3000    2.1000    0.0000 hn        1 CAP     0.2000
+@<TRIPOS>BOND
+     1     1     2 1
+     2     1     3 1
+     3     3     4 1
+     4     4     5 1
+     5     5     6 1
+     6     6     7 1
+"""
+    mol2_path = tmp_path / "capped.mol2"
+    mol2_path.write_text(mol2)
+
+    tmpl = rst.prepare_residue(
+        str(mol2_path),
+        "COV",
+        head_atom="N",
+        tail_atom="C",
+        omit_atoms=["C_CAP", "O_CAP", "N_CAP", "H_CAP"],
+        net_charge=0.0,
+    )
+    assert isinstance(tmpl, rst.ResidueTemplate)
+    assert tmpl.name == "COV"
+    assert tmpl.n_atoms == 3
+    assert tmpl.atom_names == ["N", "CA", "C"]
+    assert tmpl.atom_types == ["n", "c3", "c"]
+    assert tmpl.head_atom == 0
+    assert tmpl.tail_atom == 2
+    assert np.isclose(tmpl.charges.sum(), 0.0, atol=1e-12)
+
+    # Write .lib via both method and module function
+    lib_path_1 = tmp_path / "cov_method.lib"
+    lib_path_2 = tmp_path / "cov_fn.lib"
+    tmpl.write_lib(str(lib_path_1))
+    rst.write_lib([tmpl], str(lib_path_2))
+    assert lib_path_1.read_text() == lib_path_2.read_text()
+    assert "!entry.COV.unit.atoms" in tmpl.to_lib_string()
+
+    # Register in-memory on SystemBuilder and also reload from written .lib
+    builder = rst.SystemBuilder()
+    builder.register_residue_template(tmpl)
+    builder.load_custom_lib(str(lib_path_1))

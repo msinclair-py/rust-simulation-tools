@@ -2475,6 +2475,85 @@ impl PySystem {
     }
 }
 
+/// In-memory AMBER residue template (`.lib` / `.off`).
+#[pyclass(name = "ResidueTemplate")]
+#[derive(Clone)]
+struct PyResidueTemplate {
+    inner: rst_core::forcefield::residue_lib::ResidueTemplate,
+}
+
+#[pymethods]
+impl PyResidueTemplate {
+    /// Residue template name (e.g. `"COV"`, `"MSE"`).
+    #[getter]
+    fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    /// Number of atoms in the template.
+    #[getter]
+    fn n_atoms(&self) -> usize {
+        self.inner.atoms.len()
+    }
+
+    /// Atom names in template order.
+    #[getter]
+    fn atom_names(&self) -> Vec<String> {
+        self.inner.atoms.iter().map(|a| a.name.clone()).collect()
+    }
+
+    /// Force-field atom types in template order.
+    #[getter]
+    fn atom_types(&self) -> Vec<String> {
+        self.inner
+            .atoms
+            .iter()
+            .map(|a| a.atom_type.clone())
+            .collect()
+    }
+
+    /// Partial charges in elementary charge units (`e`).
+    #[getter]
+    fn charges<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        let q: Vec<f64> = self.inner.atoms.iter().map(|a| a.charge).collect();
+        q.to_pyarray(py)
+    }
+
+    /// 0-based index of the polymer head attachment atom, if any.
+    #[getter]
+    fn head_atom(&self) -> Option<usize> {
+        self.inner.head_atom
+    }
+
+    /// 0-based index of the polymer tail attachment atom, if any.
+    #[getter]
+    fn tail_atom(&self) -> Option<usize> {
+        self.inner.tail_atom
+    }
+
+    /// Format this template in AMBER `.lib` / `.off` text format.
+    fn to_lib_string(&self) -> String {
+        rst_core::forcefield::residue_lib::format_lib(&[&self.inner])
+    }
+
+    /// Write this template to an AMBER `.lib` / `.off` file on disk.
+    fn write_lib(&self, path: &str) -> PyResult<()> {
+        rst_core::forcefield::residue_lib::write_lib_file(
+            &[&self.inner],
+            std::path::Path::new(path),
+        )
+        .map_err(PyIOError::new_err)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ResidueTemplate(name='{}', n_atoms={})",
+            self.inner.name,
+            self.inner.atoms.len()
+        )
+    }
+}
+
 /// High-level molecular system builder (tleap replacement).
 ///
 /// Provides a programmatic API for building molecular systems:
@@ -2517,6 +2596,46 @@ impl PySystemBuilder {
         Ok(())
     }
 
+    /// Load the ff14SB protein force field.
+    fn load_protein_ff14sb(&mut self) -> PyResult<()> {
+        self.inner
+            .load_protein_ff14sb()
+            .map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
+    /// Load phosphorylated amino acid parameters (`phosaa19SB`).
+    fn load_phosaa19sb(&mut self) -> PyResult<()> {
+        self.inner
+            .load_phosaa19sb()
+            .map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
+    /// Load the DNA.OL15 nucleic acid force field.
+    fn load_dna_ol15(&mut self) -> PyResult<()> {
+        self.inner.load_dna_ol15().map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
+    /// Load the DNA.OL21 nucleic acid force field.
+    fn load_dna_ol21(&mut self) -> PyResult<()> {
+        self.inner.load_dna_ol21().map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
+    /// Load the RNA.OL3 nucleic acid force field.
+    fn load_rna_ol3(&mut self) -> PyResult<()> {
+        self.inner.load_rna_ol3().map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
+    /// Load the RNA.Shaw nucleic acid force field.
+    fn load_rna_shaw(&mut self) -> PyResult<()> {
+        self.inner.load_rna_shaw().map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
     /// Load the Lipid21 force field.
     fn load_lipid21(&mut self) -> PyResult<()> {
         self.inner.load_lipid21().map_err(PyValueError::new_err)?;
@@ -2535,12 +2654,34 @@ impl PySystemBuilder {
         Ok(())
     }
 
+    /// Load the TIP3P water model and associated Joung–Cheatham / Li–Merz ion parameters.
+    fn load_water_tip3p(&mut self) -> PyResult<()> {
+        self.inner
+            .load_water_tip3p()
+            .map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
+    /// Active water model name (`"opc"`, `"tip3p"`, or `None`).
+    #[getter]
+    fn water_model(&self) -> Option<&'static str> {
+        self.inner.water_model().map(|m| match m {
+            rst_tleap::WaterModel::Opc => "opc",
+            rst_tleap::WaterModel::Tip3p => "tip3p",
+        })
+    }
+
     /// Load a custom `.lib` or `.off` residue library file from disk.
     fn load_custom_lib(&mut self, path: &str) -> PyResult<()> {
         self.inner
             .load_custom_lib(std::path::Path::new(path))
             .map_err(PyIOError::new_err)?;
         Ok(())
+    }
+
+    /// Register an in-memory `ResidueTemplate` directly on this builder.
+    fn register_residue_template(&mut self, template: &PyResidueTemplate) {
+        self.inner.register_residue_template(template.inner.clone());
     }
 
     /// Load a custom `frcmod` parameter modification file from disk.
@@ -3240,8 +3381,11 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // tleap (System Builder)
     m.add_class::<PyBornRadiiSet>()?;
+    m.add_class::<PyResidueTemplate>()?;
     m.add_class::<PySystem>()?;
     m.add_class::<PySystemBuilder>()?;
+    m.add_function(wrap_pyfunction!(prepare_residue_py, m)?)?;
+    m.add_function(wrap_pyfunction!(write_lib_py, m)?)?;
 
     // Minimize
     m.add_class::<PyMinimizeConfig>()?;
@@ -3306,6 +3450,43 @@ fn parameterize_ligand_py(
     })?;
 
     Ok(())
+}
+
+/// Prepare an in-memory `ResidueTemplate` from a parameterized `.mol2` file.
+#[pyfunction]
+#[pyo3(
+    name = "prepare_residue",
+    signature = (mol2_path, residue_name, head_atom=None, tail_atom=None, omit_atoms=None, net_charge=0.0)
+)]
+fn prepare_residue_py(
+    mol2_path: &str,
+    residue_name: &str,
+    head_atom: Option<String>,
+    tail_atom: Option<String>,
+    omit_atoms: Option<Vec<String>>,
+    net_charge: f64,
+) -> PyResult<PyResidueTemplate> {
+    let config = rst_antechamber::PrepareResidueConfig {
+        residue_name: residue_name.to_string(),
+        head_atom,
+        tail_atom,
+        omit_atoms: omit_atoms.unwrap_or_default(),
+        net_charge,
+    };
+    let inner =
+        rst_antechamber::prepare_residue_from_mol2_file(std::path::Path::new(mol2_path), &config)
+            .map_err(PyValueError::new_err)?;
+    Ok(PyResidueTemplate { inner })
+}
+
+/// Write one or more `ResidueTemplate` objects to an AMBER `.lib` / `.off` file.
+#[pyfunction]
+#[pyo3(name = "write_lib")]
+fn write_lib_py(templates: Vec<PyRef<'_, PyResidueTemplate>>, path: &str) -> PyResult<()> {
+    let refs: Vec<&rst_core::forcefield::residue_lib::ResidueTemplate> =
+        templates.iter().map(|t| &t.inner).collect();
+    rst_core::forcefield::residue_lib::write_lib_file(&refs, std::path::Path::new(path))
+        .map_err(PyIOError::new_err)
 }
 
 /// Provenance and penalty score for a single estimated parameter term.
