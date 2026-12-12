@@ -10,6 +10,7 @@
 pub mod builder;
 pub mod ions;
 pub mod parameterize;
+pub(crate) mod reconstruct;
 pub mod solvate;
 pub mod system;
 

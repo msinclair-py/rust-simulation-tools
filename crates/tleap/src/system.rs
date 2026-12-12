@@ -231,12 +231,76 @@ impl System {
         residue_idx
     }
 
-    /// Add a bond between two global atom indices.
-    ///
-    /// No duplicate checking is performed; the caller is responsible for
-    /// ensuring the bond is not already present if uniqueness matters.
+    /// Add a bond between two global atom indices if not already present.
     pub fn add_bond(&mut self, atom1: usize, atom2: usize) {
-        self.bonds.push(Bond { atom1, atom2 });
+        let exists = self.bonds.iter().any(|b| {
+            (b.atom1 == atom1 && b.atom2 == atom2) || (b.atom1 == atom2 && b.atom2 == atom1)
+        });
+        if !exists {
+            self.bonds.push(Bond { atom1, atom2 });
+        }
+    }
+
+    /// Add a covalent bond between two global 0-based atom indices, validating
+    /// bounds, rejecting self-bonds, and deduplicating existing bonds.
+    pub fn add_bond_checked(&mut self, atom1: usize, atom2: usize) -> Result<(), String> {
+        let n = self.atoms.len();
+        if atom1 >= n {
+            return Err(format!(
+                "atom1 index {atom1} out of range (system has {n} atoms)"
+            ));
+        }
+        if atom2 >= n {
+            return Err(format!(
+                "atom2 index {atom2} out of range (system has {n} atoms)"
+            ));
+        }
+        if atom1 == atom2 {
+            return Err(format!("cannot bond atom {atom1} to itself"));
+        }
+        let exists = self.bonds.iter().any(|b| {
+            (b.atom1 == atom1 && b.atom2 == atom2) || (b.atom1 == atom2 && b.atom2 == atom1)
+        });
+        if !exists {
+            self.bonds.push(Bond { atom1, atom2 });
+        }
+        Ok(())
+    }
+
+    /// Add a covalent bond between two atoms specified by 0-based residue index
+    /// and atom name (analogous to `tleap`'s `bond unit.res1.atom1 unit.res2.atom2`).
+    pub fn add_bond_by_name(
+        &mut self,
+        res1: usize,
+        atom1_name: &str,
+        res2: usize,
+        atom2_name: &str,
+    ) -> Result<(), String> {
+        let idx1 = self.find_atom(res1, atom1_name)?;
+        let idx2 = self.find_atom(res2, atom2_name)?;
+        self.add_bond_checked(idx1, idx2)
+    }
+
+    /// Find the global 0-based index of an atom by 0-based residue index and atom name.
+    pub fn find_atom(&self, res_idx: usize, atom_name: &str) -> Result<usize, String> {
+        let res = self.residues.get(res_idx).ok_or_else(|| {
+            format!(
+                "residue index {res_idx} out of range (system has {} residues)",
+                self.residues.len()
+            )
+        })?;
+        let target = atom_name.trim();
+        self.atoms[res.atom_range.clone()]
+            .iter()
+            .enumerate()
+            .find(|(_, a)| a.name == target)
+            .map(|(local, _)| res.atom_range.start + local)
+            .ok_or_else(|| {
+                format!(
+                    "atom '{}' not found in residue {} ('{}')",
+                    target, res_idx, res.name
+                )
+            })
     }
 
     /// Remove a set of atoms from the system by their 0-based indices.

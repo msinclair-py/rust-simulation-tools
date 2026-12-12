@@ -15,7 +15,7 @@ All APIs in ``rust_simulation_tools`` follow AMBER unit conventions end to end:
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, Literal
 
 import numpy as np
@@ -3342,6 +3342,51 @@ class System:
         """
         ...
 
+    def add_bond(self, atom1: int, atom2: int) -> None:
+        """Add an explicit covalent bond between two 0-based global atom indices.
+
+        Parameters
+        ----------
+        atom1 : int
+            0-based index of the first atom.
+        atom2 : int
+            0-based index of the second atom.
+
+        Raises
+        ------
+        ValueError
+            If either atom index is out of range or ``atom1 == atom2``.
+        """
+        ...
+
+    def add_bond_by_name(
+        self,
+        res1: int,
+        atom1: str,
+        res2: int,
+        atom2: str,
+    ) -> None:
+        """Add an explicit covalent bond by 0-based residue index and atom name.
+
+        Parameters
+        ----------
+        res1 : int
+            0-based index of the first residue.
+        atom1 : str
+            Atom name within ``res1``.
+        res2 : int
+            0-based index of the second residue.
+        atom2 : str
+            Atom name within ``res2``.
+
+        Raises
+        ------
+        ValueError
+            If either residue index is out of range, either atom name is missing,
+            or both endpoints resolve to the same atom.
+        """
+        ...
+
     def __repr__(self) -> str: ...
 
 class ResidueTemplate:
@@ -3576,13 +3621,48 @@ class SystemBuilder:
         """
         ...
 
-    def load_pdb(self, path: str) -> System:
+    @property
+    def auto_detect_disulfides(self) -> bool:
+        """Whether automatic disulfide detection (``SSBOND`` / ``SG``–``SG`` < 2.5 Å) is enabled.
+
+        Returns
+        -------
+        bool
+            ``True`` when automatic disulfide detection is enabled (default).
+        """
+        ...
+
+    def set_auto_detect_disulfides(self, enabled: bool) -> None:
+        """Enable or disable automatic disulfide detection on ``load_pdb`` / ``load_mmcif``.
+
+        Parameters
+        ----------
+        enabled : bool
+            When ``True``, ``SSBOND`` records and ``SG``–``SG`` pairs closer
+            than 2.5 Å rename ``CYS`` to ``CYX``, drop ``HG``, and add the
+            ``SG``–``SG`` covalent bond.
+        """
+        ...
+
+    def load_pdb(
+        self,
+        path: str,
+        residue_renamer: Callable[[str, int, str], str | None] | None = None,
+    ) -> System:
         """Load a PDB structure file into a ``System`` using loaded templates.
+
+        Reconstructs missing hydrogens, terminal atoms (``OXT``, ``H1``–``H3``),
+        and missing sidechain heavy atoms from loaded Residue templates,
+        normalizes standard PDB atom-name aliases, and automatically detects
+        disulfide bridges unless disabled via ``set_auto_detect_disulfides``.
 
         Parameters
         ----------
         path : str
             Path to the ``.pdb`` file.
+        residue_renamer : Callable[[str, int, str], str | None] | None, optional
+            Optional callback ``(chain_id, res_seq, res_name) -> new_name | None``
+            applied before disulfide detection and template matching.
 
         Returns
         -------
@@ -3593,6 +3673,8 @@ class SystemBuilder:
         ------
         OSError
             If reading or building the PDB structure fails.
+        TypeError
+            If ``residue_renamer`` is provided and is not callable.
         """
         ...
 
@@ -3616,13 +3698,20 @@ class SystemBuilder:
         """
         ...
 
-    def load_mmcif(self, path: str) -> System:
+    def load_mmcif(
+        self,
+        path: str,
+        residue_renamer: Callable[[str, int, str], str | None] | None = None,
+    ) -> System:
         """Load an mmCIF structure file into a ``System`` using loaded templates.
 
         Parameters
         ----------
         path : str
             Path to the ``.cif`` / ``.mmcif`` file.
+        residue_renamer : Callable[[str, int, str], str | None] | None, optional
+            Optional callback ``(chain_id, res_seq, res_name) -> new_name | None``
+            applied before disulfide detection and template matching.
 
         Returns
         -------
@@ -3633,6 +3722,8 @@ class SystemBuilder:
         ------
         OSError
             If reading or building the mmCIF structure fails.
+        TypeError
+            If ``residue_renamer`` is provided and is not callable.
         """
         ...
 
@@ -3684,6 +3775,56 @@ class SystemBuilder:
         ValueError
             If ``charge_method`` is unknown, ligand parameterization fails, or
             an unresolved ``ATTN`` term is encountered with ``allow_attn=False``.
+        """
+        ...
+
+    def add_bond(self, system: System, atom1: int, atom2: int) -> None:
+        """Add an explicit covalent bond between two 0-based global atom indices.
+
+        Parameters
+        ----------
+        system : System
+            System to modify in place.
+        atom1 : int
+            0-based index of the first atom.
+        atom2 : int
+            0-based index of the second atom.
+
+        Raises
+        ------
+        ValueError
+            If either atom index is out of range or ``atom1 == atom2``.
+        """
+        ...
+
+    def add_bond_by_name(
+        self,
+        system: System,
+        res1: int,
+        atom1: str,
+        res2: int,
+        atom2: str,
+    ) -> None:
+        """Add an explicit covalent bond by 0-based residue index and atom name.
+
+        Parameters
+        ----------
+        system : System
+            System to modify in place.
+        res1 : int
+            0-based index of the first residue.
+        atom1 : str
+            Atom name within ``res1``.
+        res2 : int
+            0-based index of the second residue.
+        atom2 : str
+            Atom name within ``res2``.
+
+        Raises
+        ------
+        ValueError
+            If either residue index is out of range, either atom name is missing,
+            or both endpoints resolve to the same atom.
         """
         ...
 
