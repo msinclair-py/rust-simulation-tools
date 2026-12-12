@@ -14,6 +14,8 @@ Perceive rings and aromaticity, assign `GAFF2` atom types, run Empirical paramet
 
 ::: rust_simulation_tools.parameterize_ligand
 
+::: rust_simulation_tools.prepare_residue
+
 ::: rust_simulation_tools.parmchk2
 
 ::: rust_simulation_tools.compute_am1_charges
