@@ -129,3 +129,54 @@ def test_am1_gradient_and_geometry_optimization():
     assert opt.n_steps > 0
     r_oh = np.linalg.norm(opt.coords[1] - opt.coords[0])
     assert abs(r_oh - 0.961) < 0.01
+
+
+def test_attn_fail_fast_and_allow_attn_in_python(tmp_path):
+    borane_sdf = tmp_path / "borane.sdf"
+    borane_sdf.write_text(
+        "borane\n"
+        "     RDKit          3D\n"
+        "\n"
+        "  4  3  0  0  0  0  0  0  0  0999 V2000\n"
+        "    0.0000    0.0000    0.0000 B   0  0  0  0  0  0  0  0  0  0  0  0\n"
+        "    1.1900    0.0000    0.0000 H   0  0  0  0  0  0  0  0  0  0  0  0\n"
+        "   -0.5950    1.0306    0.0000 H   0  0  0  0  0  0  0  0  0  0  0  0\n"
+        "   -0.5950   -1.0306    0.0000 H   0  0  0  0  0  0  0  0  0  0  0  0\n"
+        "  1  2  1  0\n"
+        "  1  3  1  0\n"
+        "  1  4  1  0\n"
+        "M  END\n"
+        "$$$$\n"
+    )
+
+    builder = rst.SystemBuilder()
+    builder.load_gaff2()
+    with pytest.raises(ValueError, match="ATTN"):
+        builder.load_ligand(
+            str(borane_sdf),
+            charge_method="gasteiger",
+            auto_fallback=True,
+            allow_attn=False,
+        )
+
+    sys_ok = builder.load_ligand(
+        str(borane_sdf),
+        charge_method="gasteiger",
+        auto_fallback=True,
+        allow_attn=True,
+    )
+    assert sys_ok.n_atoms == 4
+
+    mol2_path = tmp_path / "borane.mol2"
+    rst.parameterize_ligand(
+        str(borane_sdf),
+        str(mol2_path),
+        charge_method="gasteiger",
+        optimize_geometry=False,
+    )
+    with pytest.raises(ValueError, match="ATTN"):
+        rst.parmchk2(str(mol2_path), allow_attn=False)
+
+    res = rst.parmchk2(str(mol2_path), allow_attn=True)
+    assert res.has_attn
+    assert "ATTN, need revision" in res.to_frcmod_string()

@@ -186,6 +186,30 @@ $$$$
 }
 
 #[test]
+fn parmchk2_output_is_deterministic_across_repeated_runs() {
+    for name in ["indole", "pyridone_2", "acetaminophen"] {
+        let ac = parameterize_file(
+            &fixture_sdf(name),
+            &AntechamberConfig {
+                net_charge: 0,
+                charge_method: ChargeMethod::Gasteiger,
+                optimize_geometry: false,
+            },
+        )
+        .unwrap();
+        let first = generate_frcmod(&ac.molecule, &Parmchk2Config::default())
+            .unwrap()
+            .to_frcmod_string();
+        for _ in 0..5 {
+            let next = generate_frcmod(&ac.molecule, &Parmchk2Config::default())
+                .unwrap()
+                .to_frcmod_string();
+            assert_eq!(first, next, "[{name}] non-deterministic frcmod output");
+        }
+    }
+}
+
+#[test]
 fn standalone_parmchk2_matches_ambertools_oracle() {
     let parmchk2 = std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
@@ -283,11 +307,14 @@ fn standalone_parmchk2_matches_ambertools_oracle() {
                 bp.eq_length
             );
             assert!(
-                ours_bp.force_constant > 0.0,
-                "[{name}] bond {}-{} non-positive k={}",
+                ours_bp.force_constant > 0.0
+                    && (ours_bp.force_constant - bp.force_constant).abs()
+                        <= 0.5 * bp.force_constant + 50.0,
+                "[{name}] bond {}-{} k mismatch: ours={:.2} vs parmchk2={:.2}",
                 bp.type1,
                 bp.type2,
-                ours_bp.force_constant
+                ours_bp.force_constant,
+                bp.force_constant
             );
         }
         for ap in ref_params.all_angles() {
@@ -310,12 +337,15 @@ fn standalone_parmchk2_matches_ambertools_oracle() {
                 ap.eq_angle
             );
             assert!(
-                ours_ap.force_constant > 0.0,
-                "[{name}] angle {}-{}-{} non-positive k={}",
+                ours_ap.force_constant > 0.0
+                    && (ours_ap.force_constant - ap.force_constant).abs()
+                        <= 0.5 * ap.force_constant + 25.0,
+                "[{name}] angle {}-{}-{} k mismatch: ours={:.2} vs parmchk2={:.2}",
                 ap.type1,
                 ap.type2,
                 ap.type3,
-                ours_ap.force_constant
+                ours_ap.force_constant,
+                ap.force_constant
             );
         }
         for dp in ref_params.all_dihedrals() {
@@ -329,29 +359,50 @@ fn standalone_parmchk2_matches_ambertools_oracle() {
                     )
                 });
             assert!(
-                !ours_dp.terms.is_empty(),
-                "[{name}] dihedral {}-{}-{}-{} has no Fourier terms",
+                !ours_dp.terms.is_empty() && ours_dp.divider > 0.0,
+                "[{name}] dihedral {}-{}-{}-{} has invalid Fourier terms",
                 dp.type1,
                 dp.type2,
                 dp.type3,
                 dp.type4
             );
-        }
-        for ip in ref_params.all_impropers() {
-            if let Some(ours_ip) = ours
-                .params
-                .improper(&ip.type1, &ip.type2, &ip.type3, &ip.type4)
-            {
+            for t in &ours_dp.terms {
                 assert!(
-                    (ours_ip.phase - ip.phase).abs() < 1.0
-                        && (ours_ip.periodicity - ip.periodicity).abs() < 1e-6,
-                    "[{name}] improper {}-{}-{}-{} phase/periodicity mismatch",
-                    ip.type1,
-                    ip.type2,
-                    ip.type3,
-                    ip.type4
+                    t.periodicity.abs() >= 1.0 && t.force_constant.is_finite(),
+                    "[{name}] dihedral {}-{}-{}-{} invalid term: {t:?}",
+                    dp.type1,
+                    dp.type2,
+                    dp.type3,
+                    dp.type4
                 );
             }
+        }
+        for ip in ref_params.all_impropers() {
+            let ours_ip = ours
+                .params
+                .improper(&ip.type1, &ip.type2, &ip.type3, &ip.type4)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "[{name}] missing improper {}-{}-{}-{} that parmchk2 emitted",
+                        ip.type1, ip.type2, ip.type3, ip.type4
+                    )
+                });
+            assert!(
+                (ours_ip.phase - ip.phase).abs() < 1.0
+                    && (ours_ip.periodicity - ip.periodicity).abs() < 1e-6
+                    && ours_ip.force_constant > 0.0,
+                "[{name}] improper {}-{}-{}-{} mismatch: ours=({:.2}, {:.1}, {:.1}) vs parmchk2=({:.2}, {:.1}, {:.1})",
+                ip.type1,
+                ip.type2,
+                ip.type3,
+                ip.type4,
+                ours_ip.force_constant,
+                ours_ip.phase,
+                ours_ip.periodicity,
+                ip.force_constant,
+                ip.phase,
+                ip.periodicity
+            );
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

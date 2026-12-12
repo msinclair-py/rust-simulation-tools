@@ -279,11 +279,6 @@ impl ParameterSet {
         self.lj.insert(p.atom_type.clone(), p);
     }
 
-    /// Whether this parameter set contains any bond definitions.
-    pub fn has_bonds(&self) -> bool {
-        !self.bonds.is_empty()
-    }
-
     /// Iterate over all bond parameter entries.
     pub fn all_bonds(&self) -> impl Iterator<Item = &BondParam> {
         self.bonds.values()

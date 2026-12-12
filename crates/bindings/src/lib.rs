@@ -3398,12 +3398,12 @@ fn parmchk2_py(
     allow_attn: bool,
 ) -> PyResult<PyParmchk2Result> {
     let cfg = rst_antechamber::Parmchk2Config { allow_attn };
-    let res = rst_antechamber::generate_frcmod_from_file(std::path::Path::new(input_path), &cfg)
-        .map_err(PyValueError::new_err)?;
-    if let Some(out) = output_path {
-        res.write_frcmod(std::path::Path::new(out))
-            .map_err(PyIOError::new_err)?;
-    }
+    let res = rst_antechamber::generate_frcmod_file(
+        std::path::Path::new(input_path),
+        output_path.map(std::path::Path::new),
+        &cfg,
+    )
+    .map_err(PyValueError::new_err)?;
     Ok(PyParmchk2Result { inner: res })
 }
 

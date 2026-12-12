@@ -24,14 +24,7 @@
 //! Reference: Dewar & Thiel, JACS 99, 4899 (1977); Thiel, TCA 81, 391 (1992).
 
 use crate::molecule::Am1Molecule;
-use crate::params::{Am1Element, BOHR_TO_ANG};
-
-// --------------------------------------------------------------------------
-// MOPAC-compatible constant: AU_TO_EV = 27.21 eV per Hartree.
-// SQM and MOPAC use this truncated value for historical compatibility.
-// The AM1 parameters were fit with this value, so it must be used here.
-// --------------------------------------------------------------------------
-const AU_TO_EV: f64 = 27.21;
+use crate::params::{Am1Element, AU_TO_EV, BOHR_TO_ANG};
 
 /// Charge separation and additive-term parameters for an atom.
 ///
@@ -366,87 +359,70 @@ fn inv_sqrt(x: f64) -> f64 {
     1.0 / x.sqrt()
 }
 
+/// Shared 6-term SP-vs-S / S-vs-SP helper returning `(sqr[6], dsqr[6])` and
+/// combining them into `(dipole, linear_quad, square_quad)` integrals.
+fn combine_sp_s_terms(s: &[f64; 6], ri0: f64) -> (f64, f64, f64) {
+    let half_ev = 0.5 * AU_TO_EV;
+    let quarter_ev = 0.25 * AU_TO_EV;
+    let dipole = half_ev * s[0] - half_ev * s[1];
+    let lin_q = ri0 + quarter_ev * s[2] + quarter_ev * s[3] - half_ev * s[4];
+    let sq_q = ri0 + half_ev * s[5] - half_ev * s[4];
+    (dipole, lin_q, sq_q)
+}
+
+fn compute_sp_s_sqr_and_deriv(
+    sp_cp: &ChargeParams,
+    s_cp: &ChargeParams,
+    r: f64,
+    sp_on_left: bool,
+) -> ([f64; 6], [f64; 6]) {
+    let d = sp_cp.dd;
+    let q = sp_cp.qq * 2.0;
+    let ad2 = (sp_cp.ad + s_cp.am).powi(2);
+    let aq2 = (sp_cp.aq + s_cp.am).powi(2);
+    let (r_d1, r_d2) = if sp_on_left {
+        (r + d, r - d)
+    } else {
+        (r - d, r + d)
+    };
+
+    let pairs = [
+        inv_sqrt_and_deriv(r_d1, ad2),
+        inv_sqrt_and_deriv(r_d2, ad2),
+        inv_sqrt_and_deriv(r - q, aq2),
+        inv_sqrt_and_deriv(r + q, aq2),
+        inv_sqrt_and_deriv(r, aq2),
+        inv_sqrt_and_deriv(r, aq2 + q * q),
+    ];
+    let mut sqr = [0.0; 6];
+    let mut dsqr = [0.0; 6];
+    for i in 0..6 {
+        sqr[i] = pairs[i].0;
+        dsqr[i] = pairs[i].1;
+    }
+    (sqr, dsqr)
+}
+
 /// Compute local integrals for SP-atom(A) vs S-atom(B).
 ///
 /// Follows the SP-HYDROGEN branch of qm2_repp. Computes RI(2..4).
-fn compute_ri_sp_s(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, r: f64, rr2: f64) {
-    let da = cpa.dd;
-    let qa = cpa.qq * 2.0; // SQM convention: QA = multip_2c_elec_params(2,i) * 2
-
-    let ade = cpa.ad + cpb.am;
-    let ade2 = ade * ade;
-    let aqe = cpa.aq + cpb.am;
-    let aqe2 = aqe * aqe;
-
-    let arg1 = (r + da).powi(2) + ade2;
-    let arg2 = (r - da).powi(2) + ade2;
-    let arg3 = (r - qa).powi(2) + aqe2;
-    let arg4 = (r + qa).powi(2) + aqe2;
-    let arg5 = rr2 + aqe2;
-    let arg6 = arg5 + qa * qa;
-
-    let s1 = inv_sqrt(arg1);
-    let s2 = inv_sqrt(arg2);
-    let s3 = inv_sqrt(arg3);
-    let s4 = inv_sqrt(arg4);
-    let s5 = inv_sqrt(arg5);
-    let s6 = inv_sqrt(arg6);
-
-    let half_ev = 0.5 * AU_TO_EV;
-    let quarter_ev = 0.25 * AU_TO_EV;
-
-    // RI(2) = (s*sigma_A | s*s_B) -- dipole on A, monopole on B
-    // In SQM: RI(2) = HALF_AU*SQR(1) - HALF_AU*SQR(2)
-    // Note: SQM defines DZE = -HALF_AU*SQR(1) + HALF_AU*SQR(2), then RI(2) = -DZE
-    ri[1] = half_ev * s1 - half_ev * s2;
-
-    // RI(3) = (sigma*sigma_A | s*s_B) = (oo|ss) -- linear quadrupole on A
-    // = RI(1) + FOURTH_AU*(SQR(3)+SQR(4)) - HALF_AU*SQR(5)
-    ri[2] = ri[0] + quarter_ev * s3 + quarter_ev * s4 - half_ev * s5;
-
-    // RI(4) = (pi*pi_A | s*s_B) = (pp|ss) -- square quadrupole on A
-    // = RI(1) + HALF_AU*SQR(6) - HALF_AU*SQR(5)
-    ri[3] = ri[0] + half_ev * s6 - half_ev * s5;
+fn compute_ri_sp_s(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, r: f64, _rr2: f64) {
+    let (sqr, _) = compute_sp_s_sqr_and_deriv(cpa, cpb, r, true);
+    let (dip, lin_q, sq_q) = combine_sp_s_terms(&sqr, ri[0]);
+    ri[1] = dip;
+    ri[2] = lin_q;
+    ri[3] = sq_q;
 }
 
 /// Compute local integrals for S-atom(A) vs SP-atom(B).
 ///
 /// Follows the HYDROGEN-SP branch of qm2_repp. Computes RI(5), RI(11), RI(12).
-fn compute_ri_s_sp(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, r: f64, rr2: f64) {
-    let db = cpb.dd;
-    let qb = cpb.qq * 2.0;
-
-    let aed = cpa.am + cpb.ad;
-    let aed2 = aed * aed;
-    let aeq = cpa.am + cpb.aq;
-    let aeq2 = aeq * aeq;
-
-    let arg1 = (r - db).powi(2) + aed2;
-    let arg2 = (r + db).powi(2) + aed2;
-    let arg3 = (r - qb).powi(2) + aeq2;
-    let arg4 = (r + qb).powi(2) + aeq2;
-    let arg5 = rr2 + aeq2;
-    let arg6 = arg5 + qb * qb;
-
-    let s1 = inv_sqrt(arg1);
-    let s2 = inv_sqrt(arg2);
-    let s3 = inv_sqrt(arg3);
-    let s4 = inv_sqrt(arg4);
-    let s5 = inv_sqrt(arg5);
-    let s6 = inv_sqrt(arg6);
-
-    let half_ev = 0.5 * AU_TO_EV;
-    let quarter_ev = 0.25 * AU_TO_EV;
-
-    // RI(5) = (s*s_A | s*sigma_B) -- monopole on A, dipole on B
-    // In SQM: RI(5) = HALF_AU*SQR(1) - HALF_AU*SQR(2)
-    ri[4] = half_ev * s1 - half_ev * s2;
-
-    // RI(11) = (s*s_A | sigma*sigma_B) = (ss|oo)
-    ri[10] = ri[0] + quarter_ev * s3 + quarter_ev * s4 - half_ev * s5;
-
-    // RI(12) = (s*s_A | pi*pi_B) = (ss|pp)
-    ri[11] = ri[0] + half_ev * s6 - half_ev * s5;
+fn compute_ri_s_sp(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, r: f64, _rr2: f64) {
+    let (sqr, _) = compute_sp_s_sqr_and_deriv(cpb, cpa, r, false);
+    let (dip, lin_q, sq_q) = combine_sp_s_terms(&sqr, ri[0]);
+    ri[4] = dip;
+    ri[10] = lin_q;
+    ri[11] = sq_q;
 }
 
 /// Compute all 22 local-frame integrals for SP-atom(A) vs SP-atom(B).
@@ -732,47 +708,25 @@ pub(crate) fn compute_local_tei_and_deriv(
     let b_is_sp = pb.n_orbitals == 4;
 
     if a_is_sp && !b_is_sp {
-        let da = cpa.dd;
-        let qa = cpa.qq * 2.0;
-        let ade2 = (cpa.ad + cpb.am).powi(2);
-        let aqe2 = (cpa.aq + cpb.am).powi(2);
-        let (s1, ds1) = inv_sqrt_and_deriv(r + da, ade2);
-        let (s2, ds2) = inv_sqrt_and_deriv(r - da, ade2);
-        let (s3, ds3) = inv_sqrt_and_deriv(r - qa, aqe2);
-        let (s4, ds4) = inv_sqrt_and_deriv(r + qa, aqe2);
-        let (s5, ds5) = inv_sqrt_and_deriv(r, aqe2);
-        let (s6, ds6) = inv_sqrt_and_deriv(r, aqe2 + qa * qa);
-
-        let half_ev = 0.5 * AU_TO_EV;
-        let quarter_ev = 0.25 * AU_TO_EV;
-        ri[1] = half_ev * s1 - half_ev * s2;
-        ri[2] = ri[0] + quarter_ev * s3 + quarter_ev * s4 - half_ev * s5;
-        ri[3] = ri[0] + half_ev * s6 - half_ev * s5;
-
-        dri[1] = half_ev * ds1 - half_ev * ds2;
-        dri[2] = dri[0] + quarter_ev * ds3 + quarter_ev * ds4 - half_ev * ds5;
-        dri[3] = dri[0] + half_ev * ds6 - half_ev * ds5;
+        let (sqr, dsqr) = compute_sp_s_sqr_and_deriv(cpa, cpb, r, true);
+        let (d, lq, sq) = combine_sp_s_terms(&sqr, ri[0]);
+        let (dd, dlq, dsq) = combine_sp_s_terms(&dsqr, dri[0]);
+        ri[1] = d;
+        ri[2] = lq;
+        ri[3] = sq;
+        dri[1] = dd;
+        dri[2] = dlq;
+        dri[3] = dsq;
     } else if !a_is_sp && b_is_sp {
-        let db = cpb.dd;
-        let qb = cpb.qq * 2.0;
-        let aed2 = (cpa.am + cpb.ad).powi(2);
-        let aeq2 = (cpa.am + cpb.aq).powi(2);
-        let (s1, ds1) = inv_sqrt_and_deriv(r - db, aed2);
-        let (s2, ds2) = inv_sqrt_and_deriv(r + db, aed2);
-        let (s3, ds3) = inv_sqrt_and_deriv(r - qb, aeq2);
-        let (s4, ds4) = inv_sqrt_and_deriv(r + qb, aeq2);
-        let (s5, ds5) = inv_sqrt_and_deriv(r, aeq2);
-        let (s6, ds6) = inv_sqrt_and_deriv(r, aeq2 + qb * qb);
-
-        let half_ev = 0.5 * AU_TO_EV;
-        let quarter_ev = 0.25 * AU_TO_EV;
-        ri[4] = half_ev * s1 - half_ev * s2;
-        ri[10] = ri[0] + quarter_ev * s3 + quarter_ev * s4 - half_ev * s5;
-        ri[11] = ri[0] + half_ev * s6 - half_ev * s5;
-
-        dri[4] = half_ev * ds1 - half_ev * ds2;
-        dri[10] = dri[0] + quarter_ev * ds3 + quarter_ev * ds4 - half_ev * ds5;
-        dri[11] = dri[0] + half_ev * ds6 - half_ev * ds5;
+        let (sqr, dsqr) = compute_sp_s_sqr_and_deriv(cpb, cpa, r, false);
+        let (d, lq, sq) = combine_sp_s_terms(&sqr, ri[0]);
+        let (dd, dlq, dsq) = combine_sp_s_terms(&dsqr, dri[0]);
+        ri[4] = d;
+        ri[10] = lq;
+        ri[11] = sq;
+        dri[4] = dd;
+        dri[10] = dlq;
+        dri[11] = dsq;
     } else if a_is_sp && b_is_sp {
         let (sqr, dsqr) = compute_sp_sp_sqr_and_deriv(cpa, cpb, r);
         combine_ri_sp_sp(&mut ri, &sqr);

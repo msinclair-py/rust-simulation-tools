@@ -74,6 +74,18 @@ pub struct EstimatedTerm {
     pub attn: bool,
 }
 
+impl EstimatedTerm {
+    fn attn(kind: ParmchkTermKind, atom_types: Vec<String>) -> Self {
+        Self {
+            kind,
+            atom_types,
+            penalty: 0.0,
+            source: "ATTN, need revision".to_string(),
+            attn: true,
+        }
+    }
+}
+
 /// Result of Empirical parameter fallback (`parmchk2`).
 #[derive(Debug, Clone)]
 pub struct Parmchk2Result {
@@ -372,6 +384,20 @@ pub fn generate_frcmod_from_file(
     generate_frcmod(&mol, config)
 }
 
+/// Read a GAFF2-typed `.mol2` file, run Empirical parameter fallback (`parmchk2`),
+/// and optionally write the resulting `.frcmod` to `output_path`.
+pub fn generate_frcmod_file(
+    input_path: &Path,
+    output_path: Option<&Path>,
+    config: &Parmchk2Config,
+) -> Result<Parmchk2Result, String> {
+    let res = generate_frcmod_from_file(input_path, config)?;
+    if let Some(out) = output_path {
+        res.write_frcmod(out)?;
+    }
+    Ok(res)
+}
+
 // ============================================================================
 // Estimation algorithms
 // ============================================================================
@@ -406,23 +432,35 @@ fn estimate_bond(t1: &str, t2: &str, base: &ParameterSet) -> (BondParam, Estimat
             source: format!("same as {}-{}", bp.type1, bp.type2),
             attn: false,
         };
-        (est, term)
-    } else {
+        return (est, term);
+    }
+
+    // Empirical rule: combine symmetric A-A and B-B bonds when both exist
+    if let (Some(b1), Some(b2)) = (base.bond(t1, t1), base.bond(t2, t2)) {
         let est = BondParam {
             type1: t1.to_string(),
             type2: t2.to_string(),
-            force_constant: 0.0,
-            eq_length: 0.0,
+            force_constant: (b1.force_constant * b2.force_constant).sqrt(),
+            eq_length: 0.5 * (b1.eq_length + b2.eq_length),
         };
         let term = EstimatedTerm {
             kind: ParmchkTermKind::Bond,
             atom_types: vec![t1.to_string(), t2.to_string()],
             penalty: 0.0,
-            source: "ATTN, need revision".to_string(),
-            attn: true,
+            source: "empirical".to_string(),
+            attn: false,
         };
-        (est, term)
+        return (est, term);
     }
+
+    let est = BondParam {
+        type1: t1.to_string(),
+        type2: t2.to_string(),
+        force_constant: 0.0,
+        eq_length: 0.0,
+    };
+    let term = EstimatedTerm::attn(ParmchkTermKind::Bond, vec![t1.to_string(), t2.to_string()]);
+    (est, term)
 }
 
 fn estimate_angle(
@@ -494,13 +532,10 @@ fn estimate_angle(
         force_constant: 0.0,
         eq_angle: 0.0,
     };
-    let term = EstimatedTerm {
-        kind: ParmchkTermKind::Angle,
-        atom_types: vec![t1.to_string(), t2.to_string(), t3.to_string()],
-        penalty: 0.0,
-        source: "ATTN, need revision".to_string(),
-        attn: true,
-    };
+    let term = EstimatedTerm::attn(
+        ParmchkTermKind::Angle,
+        vec![t1.to_string(), t2.to_string(), t3.to_string()],
+    );
     (est, term)
 }
 
@@ -521,35 +556,42 @@ fn estimate_dihedral(
     let eq3_map: BTreeMap<&str, f64> = eq3.iter().copied().collect();
     let eq4_map: BTreeMap<&str, f64> = eq4.iter().copied().collect();
 
+    type TypeQuad<'a> = (&'a str, &'a str, &'a str, &'a str);
     let eqs = [&eq1_map, &eq2_map, &eq3_map, &eq4_map];
-    let mut best: Option<(f64, &DihedralParam)> = None;
+    let mut best: Option<(f64, TypeQuad<'_>, &DihedralParam)> = None;
 
     for dp in base.all_dihedrals() {
-        let fwd = [
+        let tie_key = (
             dp.type1.as_str(),
             dp.type2.as_str(),
             dp.type3.as_str(),
             dp.type4.as_str(),
-        ];
-        if let Some(score) = score_dihedral_match(&fwd, &eqs) {
-            if best.is_none_or(|(bs, _)| score < bs) {
-                best = Some((score, dp));
-            }
-        }
-        let rev = [
-            dp.type4.as_str(),
-            dp.type3.as_str(),
-            dp.type2.as_str(),
-            dp.type1.as_str(),
-        ];
-        if let Some(score) = score_dihedral_match(&rev, &eqs) {
-            if best.is_none_or(|(bs, _)| score < bs) {
-                best = Some((score, dp));
+        );
+        let fwd = [tie_key.0, tie_key.1, tie_key.2, tie_key.3];
+        let rev = [tie_key.3, tie_key.2, tie_key.1, tie_key.0];
+        let best_orient = match (
+            score_dihedral_match(&fwd, &eqs),
+            score_dihedral_match(&rev, &eqs),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(score) = best_orient {
+            let is_better = match best {
+                None => true,
+                Some((bs, bk, _)) => {
+                    score < bs - 1.0e-12 || ((score - bs).abs() <= 1.0e-12 && tie_key < bk)
+                }
+            };
+            if is_better {
+                best = Some((score, tie_key, dp));
             }
         }
     }
 
-    if let Some((score, dp)) = best {
+    if let Some((score, _, dp)) = best {
         let est = DihedralParam {
             type1: t1.to_string(),
             type2: t2.to_string(),
@@ -589,18 +631,15 @@ fn estimate_dihedral(
                 scnb: 2.0,
             }],
         };
-        let term = EstimatedTerm {
-            kind: ParmchkTermKind::Dihedral,
-            atom_types: vec![
+        let term = EstimatedTerm::attn(
+            ParmchkTermKind::Dihedral,
+            vec![
                 t1.to_string(),
                 t2.to_string(),
                 t3.to_string(),
                 t4.to_string(),
             ],
-            penalty: 0.0,
-            source: "ATTN, need revision".to_string(),
-            attn: true,
-        };
+        );
         (est, term)
     }
 }
@@ -643,12 +682,19 @@ fn estimate_improper(
         [2, 1, 0],
     ];
 
-    let mut best: Option<(f64, &ImproperParam)> = None;
+    type TypeQuad<'a> = (&'a str, &'a str, &'a str, &'a str);
+    let mut best: Option<(f64, TypeQuad<'_>, &ImproperParam)> = None;
     for ip in base.all_impropers() {
         let Some(&pc) = eqc.get(ip.type3.as_str()) else {
             continue;
         };
-        let ip_outer = [ip.type1.as_str(), ip.type2.as_str(), ip.type4.as_str()];
+        let tie_key = (
+            ip.type1.as_str(),
+            ip.type2.as_str(),
+            ip.type3.as_str(),
+            ip.type4.as_str(),
+        );
+        let ip_outer = [tie_key.0, tie_key.1, tie_key.3];
         for p in perms {
             let mut sum = 2.0 * pc;
             let mut ok = true;
@@ -663,13 +709,21 @@ fn estimate_improper(
                     break;
                 }
             }
-            if ok && best.is_none_or(|(bs, _)| sum < bs) {
-                best = Some((sum, ip));
+            if ok {
+                let is_better = match best {
+                    None => true,
+                    Some((bs, bk, _)) => {
+                        sum < bs - 1.0e-12 || ((sum - bs).abs() <= 1.0e-12 && tie_key < bk)
+                    }
+                };
+                if is_better {
+                    best = Some((sum, tie_key, ip));
+                }
             }
         }
     }
 
-    let (score, ip) = best?;
+    let (score, _, ip) = best?;
     let est = ImproperParam {
         type1: t1.to_string(),
         type2: t2.to_string(),

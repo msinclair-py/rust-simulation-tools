@@ -105,6 +105,8 @@ pub struct SystemBuilder {
     pdb_res_map: PdbResMap,
     /// Born radii set assigned during parameterization (defaults to `Mbondi`).
     born_radii: BornRadiiSet,
+    /// Whether GAFF2 parameters have been loaded into `self.params`.
+    gaff2_loaded: bool,
 }
 
 impl SystemBuilder {
@@ -115,6 +117,7 @@ impl SystemBuilder {
             residue_lib: ResidueLibrary::new(),
             pdb_res_map: Vec::new(),
             born_radii: BornRadiiSet::Mbondi,
+            gaff2_loaded: false,
         }
     }
 
@@ -216,6 +219,7 @@ impl SystemBuilder {
     pub fn load_gaff2(&mut self) -> Result<&mut Self, String> {
         let gaff2 = parse_parm_dat(data::GAFF2_DAT)?;
         self.params.overlay(&gaff2);
+        self.gaff2_loaded = true;
         Ok(self)
     }
 
@@ -361,10 +365,11 @@ impl SystemBuilder {
         allow_attn: bool,
     ) -> Result<rst_antechamber::Parmchk2Result, String> {
         let pchk_cfg = rst_antechamber::Parmchk2Config { allow_attn };
-        // Check against `self.params` only if GAFF2 is already loaded (lowercase `c3`);
-        // otherwise fall back to embedded `gaff2.dat` so calling `load_ff19sb()` before
-        // `load_ligand()` + `load_gaff2()` does not falsely flag GAFF2 terms as ATTN.
-        let frcmod = if self.params.atom_type("c3").is_some() {
+        // Check against `self.params` only if GAFF2 is already loaded; otherwise
+        // fall back to embedded `gaff2.dat` so calling `load_protein_ff19sb()`
+        // before `load_ligand()` + `load_gaff2()` does not falsely flag GAFF2
+        // terms as ATTN.
+        let frcmod = if self.gaff2_loaded {
             rst_antechamber::generate_frcmod_with_base(mol, &self.params, &pchk_cfg)?
         } else {
             rst_antechamber::generate_frcmod(mol, &pchk_cfg)?

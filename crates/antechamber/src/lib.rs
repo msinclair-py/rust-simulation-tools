@@ -17,8 +17,8 @@ pub mod parmchk2;
 
 pub use molecule::{AcAtom, AcBond, AcMolecule, AromaticType, BondOrder};
 pub use parmchk2::{
-    generate_frcmod, generate_frcmod_from_file, generate_frcmod_with_base, EstimatedTerm,
-    Parmchk2Config, Parmchk2Result, ParmchkTermKind,
+    generate_frcmod, generate_frcmod_file, generate_frcmod_from_file, generate_frcmod_with_base,
+    EstimatedTerm, Parmchk2Config, Parmchk2Result, ParmchkTermKind,
 };
 
 /// Charge calculation method.
