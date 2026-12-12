@@ -25,6 +25,7 @@ fn main() -> Result<(), String> {
     let config = AntechamberConfig {
         net_charge,
         charge_method: ChargeMethod::Am1Bcc,
+        ..Default::default()
     };
     let mol2 = rst_antechamber::parameterize_file_to_mol2(
         &PathBuf::from(input),

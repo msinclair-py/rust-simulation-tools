@@ -329,6 +329,9 @@ pub const BOHR_TO_ANG: f64 = 0.529177249;
 pub const ANG_TO_BOHR: f64 = 1.0 / BOHR_TO_ANG;
 /// eV to kcal/mol conversion.
 pub const EV_TO_KCAL: f64 = 23.060541;
+
+/// MOPAC/SQM-compatible Hartree-to-eV conversion factor (27.21 eV/Hartree).
+pub const AU_TO_EV: f64 = 27.21;
 /// eV to Hartree.
 pub const EV_TO_HARTREE: f64 = 1.0 / 27.2113961;
 

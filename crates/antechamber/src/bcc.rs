@@ -98,15 +98,26 @@ fn bond_order_to_code(order: &BondOrder) -> u8 {
 
 /// Compute AM1-BCC charges.
 ///
-/// 1. Compute AM1 Mulliken charges using rst-am1.
+/// 1. Compute AM1 Mulliken charges using rst-am1 (with L-BFGS geometry
+///    optimization when `optimize_geometry` is `true`, matching `sqm`, while
+///    preserving `mol.atoms[*].position`).
 /// 2. Apply bond charge corrections from BCCPARM.DAT.
-pub fn compute_am1bcc_charges(mol: &mut AcMolecule, net_charge: i32) -> Result<(), String> {
+pub fn compute_am1bcc_charges(
+    mol: &mut AcMolecule,
+    net_charge: i32,
+    optimize_geometry: bool,
+) -> Result<(), String> {
     // Gather atomic numbers and coordinates
     let atomic_numbers: Vec<u8> = mol.atoms.iter().map(|a| a.atomic_number).collect();
     let coords: Vec<[f64; 3]> = mol.atoms.iter().map(|a| a.position).collect();
 
-    // Compute AM1 Mulliken charges
-    let am1_charges = rst_am1::compute_am1_charges(&atomic_numbers, &coords, net_charge)?;
+    // Compute AM1 Mulliken charges (optionally after AM1 geometry optimization)
+    let am1_charges = if optimize_geometry {
+        let opt = rst_am1::optimize_am1_geometry(&atomic_numbers, &coords, net_charge, None)?;
+        opt.scf.charges
+    } else {
+        rst_am1::compute_am1_charges(&atomic_numbers, &coords, net_charge)?
+    };
 
     // Apply charges
     for (i, &q) in am1_charges.iter().enumerate() {

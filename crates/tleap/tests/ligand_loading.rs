@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rst_tleap::{ChargeMethod, System, SystemBuilder};
+use rst_tleap::{ChargeMethod, LigandOptions, System, SystemBuilder};
 
 fn repo_file(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -60,7 +60,7 @@ NO_CHARGES
 #[test]
 fn load_ligand_supports_default_am1bcc_and_gasteiger() {
     let path = repo_file("tests/antechamber_validation/methanol.sdf");
-    let builder = SystemBuilder::new();
+    let mut builder = SystemBuilder::new();
 
     let am1bcc = builder.load_ligand(&path, 0, None).unwrap();
     let gasteiger = builder
@@ -106,9 +106,28 @@ $$$$
 ";
 
     let path = temp_file("borane.sdf", borane_sdf);
-    let builder = SystemBuilder::new();
-    let sys = builder
+    let mut builder = SystemBuilder::new();
+
+    // Default (auto_fallback=true, allow_attn=false) must fail fast on ATTN terms
+    let attn_err = builder
         .load_ligand(&path, 0, Some(ChargeMethod::Gasteiger))
+        .unwrap_err();
+    assert!(
+        attn_err.contains("ATTN"),
+        "Expected ATTN fail-fast error on borane, got: {attn_err}"
+    );
+
+    // Explicit allow_attn=true succeeds and preserves exact element/atomic number
+    let sys = builder
+        .load_ligand_with_options(
+            &path,
+            &LigandOptions {
+                net_charge: 0,
+                charge_method: ChargeMethod::Gasteiger,
+                allow_attn: true,
+                ..Default::default()
+            },
+        )
         .unwrap();
 
     let boron = &sys.atoms[0];
@@ -124,6 +143,7 @@ $$$$
         &rst_antechamber::AntechamberConfig {
             net_charge: 0,
             charge_method: ChargeMethod::Gasteiger,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -135,4 +155,84 @@ $$$$
     assert_eq!(du_boron.element, "B");
     assert_eq!(du_boron.atomic_number, 5);
     assert!((du_boron.mass - 10.811).abs() < 0.01);
+}
+
+#[test]
+fn load_ligand_auto_applies_empirical_fallback_and_supports_opt_out() {
+    let cases = [
+        ("acetaminophen", 0),
+        ("benzenesulfonamide", 0),
+        ("methanesulfonamide", 0),
+        ("indole", 0),
+        ("pyridone_2", 0),
+        ("guanidinium", 1),
+        ("thiophene", 0),
+    ];
+
+    for (name, net_charge) in cases {
+        let path = repo_file(&format!(
+            "crates/antechamber/tests/fixtures/ligands/{name}.sdf"
+        ));
+        let mut builder = SystemBuilder::new();
+        builder.load_gaff2().unwrap();
+        let sys = builder
+            .load_ligand_with_options(
+                &path,
+                &LigandOptions {
+                    net_charge,
+                    charge_method: ChargeMethod::Gasteiger,
+                    optimize_geometry: false,
+                    auto_fallback: true,
+                    allow_attn: false,
+                },
+            )
+            .unwrap_or_else(|e| panic!("[{name}] load_ligand failed: {e}"));
+        let top = builder
+            .parameterize(&sys, name)
+            .unwrap_or_else(|e| panic!("[{name}] parameterize failed after auto-fallback: {e}"));
+        assert_eq!(top.n_atoms(), sys.atoms.len());
+    }
+
+    // Opting out of auto_fallback leaves missing parameters un-estimated
+    let path = repo_file("crates/antechamber/tests/fixtures/ligands/acetaminophen.sdf");
+    let mut builder = SystemBuilder::new();
+    builder.load_gaff2().unwrap();
+    let sys = builder
+        .load_ligand_with_options(
+            &path,
+            &LigandOptions {
+                net_charge: 0,
+                charge_method: ChargeMethod::Gasteiger,
+                optimize_geometry: false,
+                auto_fallback: false,
+                allow_attn: false,
+            },
+        )
+        .unwrap();
+    assert!(
+        builder.parameterize(&sys, "acetaminophen").is_err(),
+        "Expected parameterize to fail for acetaminophen when auto_fallback=false"
+    );
+
+    // Loading a protein FF (ff19SB) before load_ligand() + load_gaff2() must still
+    // use GAFF2 as the fallback base rather than failing with ATTN against ff19SB.
+    let mut builder_prot = SystemBuilder::new();
+    builder_prot.load_protein_ff19sb().unwrap();
+    let sys_prot = builder_prot
+        .load_ligand_with_options(
+            &path,
+            &LigandOptions {
+                net_charge: 0,
+                charge_method: ChargeMethod::Gasteiger,
+                optimize_geometry: false,
+                auto_fallback: true,
+                allow_attn: false,
+            },
+        )
+        .unwrap();
+    builder_prot.load_gaff2().unwrap();
+    let top_prot = builder_prot
+        .parameterize(&sys_prot, "acetaminophen")
+        .unwrap();
+    assert_eq!(top_prot.n_atoms(), sys_prot.atoms.len());
 }

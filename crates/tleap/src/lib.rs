@@ -13,7 +13,7 @@ pub mod parameterize;
 pub mod solvate;
 pub mod system;
 
-pub use builder::SystemBuilder;
+pub use builder::{LigandOptions, SystemBuilder};
 pub use ions::{IonConfig, IonCount};
 pub use rst_antechamber::ChargeMethod;
 pub use rst_core::topology::BornRadiiSet;

@@ -118,6 +118,7 @@ fn each_charge_method_gives_its_own_charges() {
         let config = AntechamberConfig {
             net_charge: 0,
             charge_method: method.parse().unwrap(),
+            ..Default::default()
         };
         let result = parameterize_file(&path, &config).unwrap();
         result.molecule.atoms.iter().map(|a| a.charge).collect()
@@ -131,6 +132,56 @@ fn each_charge_method_gives_its_own_charges() {
     assert!(
         (am1bcc[1] - gasteiger[1]).abs() > 0.05,
         "{am1bcc:?} vs {gasteiger:?}"
+    );
+}
+
+#[test]
+fn optimize_geometry_defaults_true_and_preserves_input_coordinates() {
+    assert!(AntechamberConfig::default().optimize_geometry);
+
+    // Methanol with stretched C-O bond (1.75 A instead of ~1.43 A)
+    let distorted_sdf = "\
+methanol_distorted
+     RDKit          3D
+
+  6  5  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    1.7500    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0
+   -0.3600    1.0300    0.0000 H   0  0  0  0  0  0  0  0  0  0  0  0
+   -0.3600   -0.5150    0.8920 H   0  0  0  0  0  0  0  0  0  0  0  0
+   -0.3600   -0.5150   -0.8920 H   0  0  0  0  0  0  0  0  0  0  0  0
+    2.1000    0.9200    0.0000 H   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0
+  1  3  1  0
+  1  4  1  0
+  1  5  1  0
+  2  6  1  0
+M  END
+$$$$
+";
+    let opt = parameterize_sdf(distorted_sdf, &AntechamberConfig::default()).unwrap();
+    let sp = parameterize_sdf(
+        distorted_sdf,
+        &AntechamberConfig {
+            optimize_geometry: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Input coordinates are preserved even when optimize_geometry = true
+    assert!((opt.molecule.atoms[1].position[0] - 1.75).abs() < 1e-6);
+    // Charges differ measurably when a distorted geometry is relaxed vs single-point
+    let max_diff = opt
+        .molecule
+        .atoms
+        .iter()
+        .zip(sp.molecule.atoms.iter())
+        .map(|(a, b)| (a.charge - b.charge).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_diff > 0.01,
+        "Expected geometry optimization to change charges on distorted methanol, max_diff={max_diff:.5}"
     );
 }
 

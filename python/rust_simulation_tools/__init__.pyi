@@ -3492,11 +3492,17 @@ class SystemBuilder:
         path: str,
         net_charge: int = 0,
         charge_method: str | None = "am1bcc",
+        optimize_geometry: bool = True,
+        auto_fallback: bool = True,
+        allow_attn: bool = False,
     ) -> System:
         """Load a small-molecule ligand (SDF/MOL/mol2) and parameterize with GAFF2.
 
         Runs the internal antechamber pipeline to perceive bond orders,
-        aromaticity, GAFF2 atom types, and partial charges in ``e``.
+        aromaticity, GAFF2 atom types, and partial charges in ``e``. By default,
+        optimizes ligand geometry with AM1 before computing AM1-BCC charges
+        (preserving input coordinates) and applies Empirical parameter fallback
+        (``parmchk2``) into this builder's ``ParameterSet``.
 
         Parameters
         ----------
@@ -3508,6 +3514,15 @@ class SystemBuilder:
         charge_method : str | None, optional
             Partial charge method: ``"am1bcc"`` (default) or ``"gasteiger"``.
             Passing ``None`` uses ``"am1bcc"``.
+        optimize_geometry : bool, optional
+            Optimize ligand geometry with AM1 before computing AM1-BCC charges
+            (default ``True``). Set to ``False`` for fast single-point charges.
+        auto_fallback : bool, optional
+            Automatically apply Empirical parameter fallback (``parmchk2``) for
+            missing GAFF2 bonded parameters (default ``True``).
+        allow_attn : bool, optional
+            Allow unresolved ``ATTN, need revision`` terms when ``auto_fallback``
+            is enabled instead of failing fast (default ``False``).
 
         Returns
         -------
@@ -3518,7 +3533,8 @@ class SystemBuilder:
         Raises
         ------
         ValueError
-            If ``charge_method`` is unknown or ligand parameterization fails.
+            If ``charge_method`` is unknown, ligand parameterization fails, or
+            an unresolved ``ATTN`` term is encountered with ``allow_attn=False``.
         """
         ...
 
@@ -3763,11 +3779,97 @@ class SystemBuilder:
 
     def __repr__(self) -> str: ...
 
+class EstimatedTerm:
+    """Provenance and penalty score for a single empirically estimated parameter."""
+
+    @property
+    def kind(self) -> str:
+        """Term category: ``"BOND"``, ``"ANGLE"``, ``"DIHE"``, or ``"IMPROPER"``."""
+        ...
+    @property
+    def atom_types(self) -> list[str]:
+        """GAFF2 atom types of the missing term."""
+        ...
+    @property
+    def penalty(self) -> float:
+        """Similarity penalty score (``0.0`` for exact or empirical rules)."""
+        ...
+    @property
+    def source(self) -> str:
+        """Human-readable provenance note (e.g. ``"same as ca-cc"`` or ``"ATTN, need revision"``)."""
+        ...
+    @property
+    def attn(self) -> bool:
+        """Whether no valid empirical analogue was found (``ATTN, need revision``)."""
+        ...
+    def __repr__(self) -> str: ...
+
+class Parmchk2Result:
+    """Result of standalone Empirical parameter fallback (``parmchk2``)."""
+
+    @property
+    def terms(self) -> list[EstimatedTerm]:
+        """Per-term provenance, penalty scores, and ``ATTN`` indicators."""
+        ...
+    @property
+    def has_attn(self) -> bool:
+        """Whether any estimated term is flagged ``ATTN, need revision``."""
+        ...
+    @property
+    def max_penalty(self) -> float:
+        """Maximum penalty score across all estimated terms (``0.0`` if none)."""
+        ...
+    def to_frcmod_string(self) -> str:
+        """Serialize the estimated parameters as an AMBER ``.frcmod`` string."""
+        ...
+    def write_frcmod(self, path: str) -> None:
+        """Write the estimated parameters to an AMBER ``.frcmod`` file."""
+        ...
+    def __repr__(self) -> str: ...
+
+class Am1OptResult:
+    """Result of an AM1 L-BFGS geometry optimization in AMBER units (Å, kcal/mol, e)."""
+
+    @property
+    def coords(self) -> NDArray[np.float64]:
+        """Optimized Cartesian coordinates of shape ``(n_atoms, 3)`` in Å."""
+        ...
+    @property
+    def charges(self) -> NDArray[np.float64]:
+        """AM1 Mulliken partial charges of shape ``(n_atoms,)`` in ``e``."""
+        ...
+    @property
+    def gradient(self) -> NDArray[np.float64]:
+        """Final analytical Cartesian gradient of shape ``(n_atoms, 3)`` in kcal/(mol·Å)."""
+        ...
+    @property
+    def heat_of_formation(self) -> float:
+        """Final AM1 heat of formation in kcal/mol."""
+        ...
+    @property
+    def rms_gradient(self) -> float:
+        """Final RMS gradient in kcal/(mol·Å)."""
+        ...
+    @property
+    def max_gradient(self) -> float:
+        """Final maximum absolute gradient component in kcal/(mol·Å)."""
+        ...
+    @property
+    def n_steps(self) -> int:
+        """Number of L-BFGS optimization steps performed."""
+        ...
+    @property
+    def converged(self) -> bool:
+        """Whether the gradient convergence criteria were satisfied."""
+        ...
+    def __repr__(self) -> str: ...
+
 def parameterize_ligand(
     input_path: str,
     output_path: str,
     net_charge: int = 0,
     charge_method: str = "am1bcc",
+    optimize_geometry: bool = True,
 ) -> None:
     """Assign GAFF2 atom types and partial charges to a ligand and write a mol2 file.
 
@@ -3786,6 +3888,9 @@ def parameterize_ligand(
         Defaults to ``0``.
     charge_method : str, optional
         Charge calculation method: ``"am1bcc"`` (default) or ``"gasteiger"``.
+    optimize_geometry : bool, optional
+        Optimize ligand geometry with AM1 before computing AM1-BCC charges
+        (default ``True``). Set to ``False`` for fast single-point charges.
 
     Raises
     ------
@@ -3793,6 +3898,44 @@ def parameterize_ligand(
         If reading ``input_path`` or writing ``output_path`` fails.
     ValueError
         If ``charge_method`` is unsupported or parameterization fails.
+    """
+    ...
+
+def parmchk2(
+    input_path: str,
+    output_path: str | None = None,
+    allow_attn: bool = False,
+) -> Parmchk2Result:
+    """Run Empirical parameter fallback (``parmchk2``) on a GAFF2-typed ``.mol2`` file.
+
+    Estimates missing GAFF2 bonded parameters (bonds, angles, proper dihedrals,
+    and planar impropers) using embedded ``PARMCHK2`` equivalence tables and
+    empirical rules. Fails fast by default if any missing term has no valid
+    empirical analogue (``ATTN, need revision``).
+
+    Parameters
+    ----------
+    input_path : str
+        Path to the GAFF2-typed input ``.mol2`` file.
+    output_path : str | None, optional
+        Optional path to write the generated ``.frcmod`` file.
+    allow_attn : bool, optional
+        Allow unresolved ``ATTN, need revision`` terms instead of raising
+        ``ValueError`` (default ``False``).
+
+    Returns
+    -------
+    Parmchk2Result
+        Estimated parameters, per-term penalty scores, and ``.frcmod``
+        serialization helpers.
+
+    Raises
+    ------
+    ValueError
+        If reading ``input_path`` fails or unresolved ``ATTN`` terms are found
+        when ``allow_attn=False``.
+    OSError
+        If writing ``output_path`` fails.
     """
     ...
 
@@ -3824,6 +3967,72 @@ def compute_am1_charges(
     ValueError
         If ``coords`` does not have shape ``(n_atoms, 3)`` or the AM1 SCF
         calculation fails to converge.
+    """
+    ...
+
+def compute_am1_gradient(
+    atomic_numbers: NDArray[np.int64],
+    coords: NDArray[np.float64],
+    charge: int = 0,
+) -> NDArray[np.float64]:
+    """Compute analytical AM1 Cartesian energy gradient in kcal/(mol·Å).
+
+    Parameters
+    ----------
+    atomic_numbers : NDArray[np.int64]
+        1D array of atomic numbers (shape ``(n_atoms,)``).
+    coords : NDArray[np.float64]
+        2D array of Cartesian coordinates of shape ``(n_atoms, 3)`` in Å.
+    charge : int, optional
+        Net molecular charge in elementary charge units (``e``). Defaults to
+        ``0``.
+
+    Returns
+    -------
+    NDArray[np.float64]
+        2D array of shape ``(n_atoms, 3)`` containing the analytical energy
+        gradient in kcal/(mol·Å).
+
+    Raises
+    ------
+    ValueError
+        If ``coords`` does not have shape ``(n_atoms, 3)`` or SCF fails.
+    """
+    ...
+
+def optimize_am1_geometry(
+    atomic_numbers: NDArray[np.int64],
+    coords: NDArray[np.float64],
+    charge: int = 0,
+    max_steps: int = 200,
+    grad_rms_tol: float = 0.05,
+) -> Am1OptResult:
+    """Optimize molecular geometry with AM1 using L-BFGS and analytical gradients.
+
+    Parameters
+    ----------
+    atomic_numbers : NDArray[np.int64]
+        1D array of atomic numbers (shape ``(n_atoms,)``).
+    coords : NDArray[np.float64]
+        2D array of initial Cartesian coordinates of shape ``(n_atoms, 3)`` in Å.
+    charge : int, optional
+        Net molecular charge in elementary charge units (``e``). Defaults to
+        ``0``.
+    max_steps : int, optional
+        Maximum L-BFGS optimization steps (default ``200``).
+    grad_rms_tol : float, optional
+        RMS gradient convergence threshold in kcal/(mol·Å) (default ``0.05``).
+
+    Returns
+    -------
+    Am1OptResult
+        Optimized coordinates (Å), Mulliken charges (``e``), final gradient
+        (kcal/(mol·Å)), heat of formation (kcal/mol), and convergence metadata.
+
+    Raises
+    ------
+    ValueError
+        If ``coords`` does not have shape ``(n_atoms, 3)`` or SCF fails.
     """
     ...
 

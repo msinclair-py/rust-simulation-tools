@@ -2588,27 +2588,41 @@ impl PySystemBuilder {
     /// Load a ligand file (SDF or mol2) and parameterize it with GAFF2.
     ///
     /// Runs the antechamber pipeline internally to assign GAFF2 atom types
-    /// and partial charges ("am1bcc" default or "gasteiger"), then returns
+    /// and partial charges ("am1bcc" default or "gasteiger"), optionally
+    /// auto-applies Empirical parameter fallback (`parmchk2`), and returns
     /// a System ready for simulation.
     ///
     /// # Arguments
     /// * `path` - Path to the input file (.sdf, .mol, or .mol2).
     /// * `net_charge` - Net molecular charge (default 0).
     /// * `charge_method` - Charge method: "am1bcc" (default) or "gasteiger" (`None` uses default).
-    #[pyo3(signature = (path, net_charge=0, charge_method="am1bcc"))]
+    /// * `optimize_geometry` - Optimize ligand geometry with AM1 before AM1-BCC charges (default True).
+    /// * `auto_fallback` - Automatically apply Empirical parameter fallback (default True).
+    /// * `allow_attn` - Allow unresolved `ATTN, need revision` terms instead of failing fast (default False).
+    #[pyo3(signature = (path, net_charge=0, charge_method="am1bcc", optimize_geometry=true, auto_fallback=true, allow_attn=false))]
     fn load_ligand(
-        &self,
+        &mut self,
         path: &str,
         net_charge: i32,
         charge_method: Option<&str>,
+        optimize_geometry: bool,
+        auto_fallback: bool,
+        allow_attn: bool,
     ) -> PyResult<PySystem> {
-        let method: Option<rst_tleap::ChargeMethod> = charge_method
-            .map(str::parse)
-            .transpose()
-            .map_err(PyValueError::new_err)?;
+        let method = match charge_method {
+            Some(s) => s.parse().map_err(PyValueError::new_err)?,
+            None => rst_tleap::ChargeMethod::Am1Bcc,
+        };
+        let options = rst_tleap::LigandOptions {
+            net_charge,
+            charge_method: method,
+            optimize_geometry,
+            auto_fallback,
+            allow_attn,
+        };
         let system = self
             .inner
-            .load_ligand(std::path::Path::new(path), net_charge, method)
+            .load_ligand_with_options(std::path::Path::new(path), &options)
             .map_err(PyValueError::new_err)?;
         Ok(PySystem { inner: system })
     }
@@ -3237,8 +3251,14 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(minimize_topology_py, m)?)?;
 
     // Antechamber / AM1
+    m.add_class::<PyEstimatedTerm>()?;
+    m.add_class::<PyParmchk2Result>()?;
+    m.add_class::<PyAm1OptResult>()?;
     m.add_function(wrap_pyfunction!(parameterize_ligand_py, m)?)?;
+    m.add_function(wrap_pyfunction!(parmchk2_py, m)?)?;
     m.add_function(wrap_pyfunction!(compute_am1_charges_py, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_am1_gradient_py, m)?)?;
+    m.add_function(wrap_pyfunction!(optimize_am1_geometry_py, m)?)?;
 
     Ok(())
 }
@@ -3258,17 +3278,20 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// * `output_path` - Path for the output mol2 file.
 /// * `net_charge` - Net molecular charge (default 0).
 /// * `charge_method` - Charge method: "am1bcc" (default) or "gasteiger".
+/// * `optimize_geometry` - Optimize ligand geometry with AM1 before AM1-BCC charges (default True).
 #[pyfunction]
-#[pyo3(name = "parameterize_ligand", signature = (input_path, output_path, net_charge=0, charge_method="am1bcc"))]
+#[pyo3(name = "parameterize_ligand", signature = (input_path, output_path, net_charge=0, charge_method="am1bcc", optimize_geometry=true))]
 fn parameterize_ligand_py(
     input_path: &str,
     output_path: &str,
     net_charge: i32,
     charge_method: &str,
+    optimize_geometry: bool,
 ) -> PyResult<()> {
     let config = rst_antechamber::AntechamberConfig {
         net_charge,
         charge_method: charge_method.parse().map_err(PyValueError::new_err)?,
+        optimize_geometry,
     };
 
     rst_antechamber::parameterize_file_to_mol2(
@@ -3285,26 +3308,111 @@ fn parameterize_ligand_py(
     Ok(())
 }
 
-/// Compute AM1 Mulliken charges for a molecule.
-///
-/// # Arguments
-/// * `atomic_numbers` - Array of atomic numbers.
-/// * `coords` - Nx3 array of Cartesian coordinates in Angstroms.
-/// * `charge` - Net molecular charge (default 0).
-///
-/// # Returns
-/// Array of Mulliken partial charges.
+/// Provenance and penalty score for a single estimated parameter term.
+#[pyclass(name = "EstimatedTerm")]
+#[derive(Clone)]
+struct PyEstimatedTerm {
+    #[pyo3(get)]
+    kind: String,
+    #[pyo3(get)]
+    atom_types: Vec<String>,
+    #[pyo3(get)]
+    penalty: f64,
+    #[pyo3(get)]
+    source: String,
+    #[pyo3(get)]
+    attn: bool,
+}
+
+#[pymethods]
+impl PyEstimatedTerm {
+    fn __repr__(&self) -> String {
+        format!(
+            "EstimatedTerm(kind={:?}, atom_types={:?}, penalty={:.1}, attn={})",
+            self.kind, self.atom_types, self.penalty, self.attn
+        )
+    }
+}
+
+/// Result of standalone Empirical parameter fallback (`parmchk2`).
+#[pyclass(name = "Parmchk2Result")]
+struct PyParmchk2Result {
+    inner: rst_antechamber::Parmchk2Result,
+}
+
+#[pymethods]
+impl PyParmchk2Result {
+    #[getter]
+    fn terms(&self) -> Vec<PyEstimatedTerm> {
+        self.inner
+            .terms
+            .iter()
+            .map(|t| PyEstimatedTerm {
+                kind: t.kind.to_string(),
+                atom_types: t.atom_types.clone(),
+                penalty: t.penalty,
+                source: t.source.clone(),
+                attn: t.attn,
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn has_attn(&self) -> bool {
+        self.inner.has_attn
+    }
+
+    #[getter]
+    fn max_penalty(&self) -> f64 {
+        self.inner.max_penalty
+    }
+
+    /// Format the estimated parameters as an AMBER `.frcmod` string.
+    fn to_frcmod_string(&self) -> String {
+        self.inner.to_frcmod_string()
+    }
+
+    /// Write the estimated parameters to an AMBER `.frcmod` file.
+    fn write_frcmod(&self, path: &str) -> PyResult<()> {
+        self.inner
+            .write_frcmod(std::path::Path::new(path))
+            .map_err(PyIOError::new_err)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Parmchk2Result(n_terms={}, has_attn={}, max_penalty={:.1})",
+            self.inner.terms.len(),
+            self.inner.has_attn,
+            self.inner.max_penalty
+        )
+    }
+}
+
+/// Run Empirical parameter fallback (`parmchk2`) on a GAFF2-typed `.mol2` file.
 #[pyfunction]
-#[pyo3(name = "compute_am1_charges", signature = (atomic_numbers, coords, charge=0))]
-fn compute_am1_charges_py<'py>(
-    py: Python<'py>,
-    atomic_numbers: PyReadonlyArray1<'py, i64>,
-    coords: PyReadonlyArray2<'py, f64>,
-    charge: i32,
-) -> PyResult<Bound<'py, PyArray1<f64>>> {
+#[pyo3(name = "parmchk2", signature = (input_path, output_path=None, allow_attn=false))]
+fn parmchk2_py(
+    input_path: &str,
+    output_path: Option<&str>,
+    allow_attn: bool,
+) -> PyResult<PyParmchk2Result> {
+    let cfg = rst_antechamber::Parmchk2Config { allow_attn };
+    let res = rst_antechamber::generate_frcmod_file(
+        std::path::Path::new(input_path),
+        output_path.map(std::path::Path::new),
+        &cfg,
+    )
+    .map_err(PyValueError::new_err)?;
+    Ok(PyParmchk2Result { inner: res })
+}
+
+fn extract_am1_inputs(
+    atomic_numbers: &PyReadonlyArray1<'_, i64>,
+    coords: &PyReadonlyArray2<'_, f64>,
+) -> PyResult<(Vec<u8>, Vec<[f64; 3]>)> {
     let an_view = atomic_numbers.as_array();
     let coord_view = coords.as_array();
-
     let n = an_view.len();
     if coord_view.shape()[0] != n || coord_view.shape()[1] != 3 {
         return Err(PyValueError::new_err(format!(
@@ -3314,13 +3422,132 @@ fn compute_am1_charges_py<'py>(
             coord_view.shape()[1]
         )));
     }
-
     let an: Vec<u8> = an_view.iter().map(|&x| x as u8).collect();
     let c: Vec<[f64; 3]> = (0..n)
         .map(|i| [coord_view[[i, 0]], coord_view[[i, 1]], coord_view[[i, 2]]])
         .collect();
+    Ok((an, c))
+}
 
+/// Compute AM1 Mulliken charges for a molecule.
+#[pyfunction]
+#[pyo3(name = "compute_am1_charges", signature = (atomic_numbers, coords, charge=0))]
+fn compute_am1_charges_py<'py>(
+    py: Python<'py>,
+    atomic_numbers: PyReadonlyArray1<'py, i64>,
+    coords: PyReadonlyArray2<'py, f64>,
+    charge: i32,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let (an, c) = extract_am1_inputs(&atomic_numbers, &coords)?;
     let charges = rst_am1::compute_am1_charges(&an, &c, charge).map_err(PyValueError::new_err)?;
-
     Ok(charges.to_pyarray(py))
+}
+
+fn vec3_to_pyarray2<'py>(
+    py: Python<'py>,
+    data: &[[f64; 3]],
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let n = data.len();
+    let mut flat = Vec::with_capacity(n * 3);
+    for v in data {
+        flat.extend_from_slice(v);
+    }
+    let arr = ndarray::Array2::from_shape_vec((n, 3), flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(arr.to_pyarray(py))
+}
+
+/// Compute analytical AM1 energy gradient in kcal/(mol * Angstrom).
+#[pyfunction]
+#[pyo3(name = "compute_am1_gradient", signature = (atomic_numbers, coords, charge=0))]
+fn compute_am1_gradient_py<'py>(
+    py: Python<'py>,
+    atomic_numbers: PyReadonlyArray1<'py, i64>,
+    coords: PyReadonlyArray2<'py, f64>,
+    charge: i32,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let (an, c) = extract_am1_inputs(&atomic_numbers, &coords)?;
+    let res =
+        rst_am1::compute_am1_gradient(&an, &c, charge, None).map_err(PyValueError::new_err)?;
+    vec3_to_pyarray2(py, &res.gradient_kcal)
+}
+
+/// Result of an AM1 L-BFGS geometry optimization.
+#[pyclass(name = "Am1OptResult")]
+struct PyAm1OptResult {
+    inner: rst_am1::Am1OptResult,
+}
+
+#[pymethods]
+impl PyAm1OptResult {
+    #[getter]
+    fn coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        vec3_to_pyarray2(py, &self.inner.coords)
+    }
+
+    #[getter]
+    fn charges<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.inner.scf.charges.to_pyarray(py)
+    }
+
+    #[getter]
+    fn gradient<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        vec3_to_pyarray2(py, &self.inner.gradient_kcal)
+    }
+
+    #[getter]
+    fn heat_of_formation(&self) -> f64 {
+        self.inner.scf.heat_of_formation
+    }
+
+    #[getter]
+    fn rms_gradient(&self) -> f64 {
+        self.inner.rms_gradient_kcal
+    }
+
+    #[getter]
+    fn max_gradient(&self) -> f64 {
+        self.inner.max_gradient_kcal
+    }
+
+    #[getter]
+    fn n_steps(&self) -> usize {
+        self.inner.n_steps
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Am1OptResult(converged={}, n_steps={}, rms_gradient={:.4}, heat_of_formation={:.3})",
+            self.inner.converged,
+            self.inner.n_steps,
+            self.inner.rms_gradient_kcal,
+            self.inner.scf.heat_of_formation
+        )
+    }
+}
+
+/// Optimize molecular geometry with AM1 using L-BFGS and analytical gradients.
+#[pyfunction]
+#[pyo3(name = "optimize_am1_geometry", signature = (atomic_numbers, coords, charge=0, max_steps=200, grad_rms_tol=0.05))]
+fn optimize_am1_geometry_py(
+    atomic_numbers: PyReadonlyArray1<'_, i64>,
+    coords: PyReadonlyArray2<'_, f64>,
+    charge: i32,
+    max_steps: usize,
+    grad_rms_tol: f64,
+) -> PyResult<PyAm1OptResult> {
+    let (an, c) = extract_am1_inputs(&atomic_numbers, &coords)?;
+    let cfg = rst_am1::Am1OptConfig {
+        max_steps,
+        grad_rms_tol,
+        ..Default::default()
+    };
+    let res = rst_am1::optimize_am1_geometry(&an, &c, charge, Some(cfg))
+        .map_err(PyValueError::new_err)?;
+    Ok(PyAm1OptResult { inner: res })
 }

@@ -21,7 +21,7 @@ API documentation is generated statically from the bundled PEP 561 type stubs (`
 | Domain | Description | Key entry points |
 | :--- | :--- | :--- |
 | [System Building & Topology](system-building.md) | Load a Parameter set, apply Frcmod overlays, solvate, add ions, and read/write `Prmtop`/`Inpcrd` | `BornRadiiSet`, `SystemBuilder`, `System`, `AmberTopology`, `read_prmtop`, `read_inpcrd`, `extract_subtopology` |
-| [Parameterization & AM1-BCC](parameterization.md) | `GAFF2` atom typing and `AM1-BCC` / Gasteiger partial charges for small-molecule ligands | `parameterize_ligand`, `compute_am1_charges` |
+| [Parameterization & AM1-BCC](parameterization.md) | `GAFF2` atom typing, Empirical parameter fallback (`parmchk2`), AM1 geometry optimization, and `AM1-BCC` / Gasteiger partial charges | `parameterize_ligand`, `parmchk2`, `Parmchk2Result`, `EstimatedTerm`, `compute_am1_charges`, `compute_am1_gradient`, `optimize_am1_geometry`, `Am1OptResult` |
 | [Minimization & Molecular Mechanics](minimization.md) | Steepest-descent and conjugate-gradient energy minimization with PME, CMAP, and restraints | `minimize`, `minimize_topology`, `MinimizeConfig`, `MinimizeResult`, `EnergyComponents` |
 | [Trajectories & Wrapping](trajectories.md) | `DCD`/`mdcrd` trajectory reading, whole-Fragment PBC unwrapping, and Kabsch alignment | `DcdReader`, `MdcrdReader`, `read_dcd_header`, `unwrap_system`, `unwrap_dcd`, `kabsch_align` |
 | [Selections, SASA & Fingerprints](selections-sasa-fingerprints.md) | VMD-style Subset selection queries, Shrake–Rupley SASA, and per-residue LJ/Coulomb fingerprints | `Selection`, `compute_sasa_from_topology`, `calculate_sasa`, `FingerprintSession`, `FingerprintMode`, `compute_fingerprints` |

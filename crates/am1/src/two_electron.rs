@@ -24,14 +24,7 @@
 //! Reference: Dewar & Thiel, JACS 99, 4899 (1977); Thiel, TCA 81, 391 (1992).
 
 use crate::molecule::Am1Molecule;
-use crate::params::{Am1Element, BOHR_TO_ANG};
-
-// --------------------------------------------------------------------------
-// MOPAC-compatible constant: AU_TO_EV = 27.21 eV per Hartree.
-// SQM and MOPAC use this truncated value for historical compatibility.
-// The AM1 parameters were fit with this value, so it must be used here.
-// --------------------------------------------------------------------------
-const AU_TO_EV: f64 = 27.21;
+use crate::params::{Am1Element, AU_TO_EV, BOHR_TO_ANG};
 
 /// Charge separation and additive-term parameters for an atom.
 ///
@@ -366,248 +359,217 @@ fn inv_sqrt(x: f64) -> f64 {
     1.0 / x.sqrt()
 }
 
+/// Shared 6-term SP-vs-S / S-vs-SP helper returning `(sqr[6], dsqr[6])` and
+/// combining them into `(dipole, linear_quad, square_quad)` integrals.
+fn combine_sp_s_terms(s: &[f64; 6], ri0: f64) -> (f64, f64, f64) {
+    let half_ev = 0.5 * AU_TO_EV;
+    let quarter_ev = 0.25 * AU_TO_EV;
+    let dipole = half_ev * s[0] - half_ev * s[1];
+    let lin_q = ri0 + quarter_ev * s[2] + quarter_ev * s[3] - half_ev * s[4];
+    let sq_q = ri0 + half_ev * s[5] - half_ev * s[4];
+    (dipole, lin_q, sq_q)
+}
+
+fn compute_sp_s_sqr_and_deriv(
+    sp_cp: &ChargeParams,
+    s_cp: &ChargeParams,
+    r: f64,
+    sp_on_left: bool,
+) -> ([f64; 6], [f64; 6]) {
+    let d = sp_cp.dd;
+    let q = sp_cp.qq * 2.0;
+    let ad2 = (sp_cp.ad + s_cp.am).powi(2);
+    let aq2 = (sp_cp.aq + s_cp.am).powi(2);
+    let (r_d1, r_d2) = if sp_on_left {
+        (r + d, r - d)
+    } else {
+        (r - d, r + d)
+    };
+
+    let pairs = [
+        inv_sqrt_and_deriv(r_d1, ad2),
+        inv_sqrt_and_deriv(r_d2, ad2),
+        inv_sqrt_and_deriv(r - q, aq2),
+        inv_sqrt_and_deriv(r + q, aq2),
+        inv_sqrt_and_deriv(r, aq2),
+        inv_sqrt_and_deriv(r, aq2 + q * q),
+    ];
+    let mut sqr = [0.0; 6];
+    let mut dsqr = [0.0; 6];
+    for i in 0..6 {
+        sqr[i] = pairs[i].0;
+        dsqr[i] = pairs[i].1;
+    }
+    (sqr, dsqr)
+}
+
 /// Compute local integrals for SP-atom(A) vs S-atom(B).
 ///
 /// Follows the SP-HYDROGEN branch of qm2_repp. Computes RI(2..4).
-fn compute_ri_sp_s(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, r: f64, rr2: f64) {
-    let da = cpa.dd;
-    let qa = cpa.qq * 2.0; // SQM convention: QA = multip_2c_elec_params(2,i) * 2
-
-    let ade = cpa.ad + cpb.am;
-    let ade2 = ade * ade;
-    let aqe = cpa.aq + cpb.am;
-    let aqe2 = aqe * aqe;
-
-    let arg1 = (r + da).powi(2) + ade2;
-    let arg2 = (r - da).powi(2) + ade2;
-    let arg3 = (r - qa).powi(2) + aqe2;
-    let arg4 = (r + qa).powi(2) + aqe2;
-    let arg5 = rr2 + aqe2;
-    let arg6 = arg5 + qa * qa;
-
-    let s1 = inv_sqrt(arg1);
-    let s2 = inv_sqrt(arg2);
-    let s3 = inv_sqrt(arg3);
-    let s4 = inv_sqrt(arg4);
-    let s5 = inv_sqrt(arg5);
-    let s6 = inv_sqrt(arg6);
-
-    let half_ev = 0.5 * AU_TO_EV;
-    let quarter_ev = 0.25 * AU_TO_EV;
-
-    // RI(2) = (s*sigma_A | s*s_B) -- dipole on A, monopole on B
-    // In SQM: RI(2) = HALF_AU*SQR(1) - HALF_AU*SQR(2)
-    // Note: SQM defines DZE = -HALF_AU*SQR(1) + HALF_AU*SQR(2), then RI(2) = -DZE
-    ri[1] = half_ev * s1 - half_ev * s2;
-
-    // RI(3) = (sigma*sigma_A | s*s_B) = (oo|ss) -- linear quadrupole on A
-    // = RI(1) + FOURTH_AU*(SQR(3)+SQR(4)) - HALF_AU*SQR(5)
-    ri[2] = ri[0] + quarter_ev * s3 + quarter_ev * s4 - half_ev * s5;
-
-    // RI(4) = (pi*pi_A | s*s_B) = (pp|ss) -- square quadrupole on A
-    // = RI(1) + HALF_AU*SQR(6) - HALF_AU*SQR(5)
-    ri[3] = ri[0] + half_ev * s6 - half_ev * s5;
+fn compute_ri_sp_s(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, r: f64, _rr2: f64) {
+    let (sqr, _) = compute_sp_s_sqr_and_deriv(cpa, cpb, r, true);
+    let (dip, lin_q, sq_q) = combine_sp_s_terms(&sqr, ri[0]);
+    ri[1] = dip;
+    ri[2] = lin_q;
+    ri[3] = sq_q;
 }
 
 /// Compute local integrals for S-atom(A) vs SP-atom(B).
 ///
 /// Follows the HYDROGEN-SP branch of qm2_repp. Computes RI(5), RI(11), RI(12).
-fn compute_ri_s_sp(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, r: f64, rr2: f64) {
-    let db = cpb.dd;
-    let qb = cpb.qq * 2.0;
-
-    let aed = cpa.am + cpb.ad;
-    let aed2 = aed * aed;
-    let aeq = cpa.am + cpb.aq;
-    let aeq2 = aeq * aeq;
-
-    let arg1 = (r - db).powi(2) + aed2;
-    let arg2 = (r + db).powi(2) + aed2;
-    let arg3 = (r - qb).powi(2) + aeq2;
-    let arg4 = (r + qb).powi(2) + aeq2;
-    let arg5 = rr2 + aeq2;
-    let arg6 = arg5 + qb * qb;
-
-    let s1 = inv_sqrt(arg1);
-    let s2 = inv_sqrt(arg2);
-    let s3 = inv_sqrt(arg3);
-    let s4 = inv_sqrt(arg4);
-    let s5 = inv_sqrt(arg5);
-    let s6 = inv_sqrt(arg6);
-
-    let half_ev = 0.5 * AU_TO_EV;
-    let quarter_ev = 0.25 * AU_TO_EV;
-
-    // RI(5) = (s*s_A | s*sigma_B) -- monopole on A, dipole on B
-    // In SQM: RI(5) = HALF_AU*SQR(1) - HALF_AU*SQR(2)
-    ri[4] = half_ev * s1 - half_ev * s2;
-
-    // RI(11) = (s*s_A | sigma*sigma_B) = (ss|oo)
-    ri[10] = ri[0] + quarter_ev * s3 + quarter_ev * s4 - half_ev * s5;
-
-    // RI(12) = (s*s_A | pi*pi_B) = (ss|pp)
-    ri[11] = ri[0] + half_ev * s6 - half_ev * s5;
+fn compute_ri_s_sp(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, r: f64, _rr2: f64) {
+    let (sqr, _) = compute_sp_s_sqr_and_deriv(cpb, cpa, r, false);
+    let (dip, lin_q, sq_q) = combine_sp_s_terms(&sqr, ri[0]);
+    ri[4] = dip;
+    ri[10] = lin_q;
+    ri[11] = sq_q;
 }
 
 /// Compute all 22 local-frame integrals for SP-atom(A) vs SP-atom(B).
 ///
-/// This is the most complex case, following the SP-SP branch of qm2_repp
-/// in SQM exactly.
-#[allow(clippy::too_many_lines)]
-fn compute_ri_sp_sp(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, r: f64, rr2: f64) {
+/// Follows the SP-SP branch of `qm2_repp` in SQM by sharing the single
+/// 71-term `ARG(1..71)` generator with the analytical radial derivative path.
+fn compute_ri_sp_sp(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, r: f64, _rr2: f64) {
+    let (sqr, _) = compute_sp_sp_sqr_and_deriv(cpa, cpb, r);
+    combine_ri_sp_sp(ri, &sqr);
+}
+
+/// Compute all 71 SP-SP inverse-square-root terms `1/sqrt(ARG(k))` and their
+/// radial derivatives `d/dR_bohr` (matching SQM's `qm2_repp` indexing `ARG(1..71)`).
+fn compute_sp_sp_sqr_and_deriv(
+    cpa: &ChargeParams,
+    cpb: &ChargeParams,
+    r: f64,
+) -> ([f64; 71], [f64; 71]) {
     let da = cpa.dd;
     let db = cpb.dd;
     // SQM convention: QA and QB are doubled for the first 52 ARG computations
     let mut qa = cpa.qq * 2.0;
     let mut qb = cpb.qq * 2.0;
 
-    // Additive-term combinations (squared)
-    let ade = cpa.ad + cpb.am; // dipole_A + monopole_B
-    let ade2 = ade * ade;
-    let aqe = cpa.aq + cpb.am; // quadrupole_A + monopole_B
-    let aqe2 = aqe * aqe;
-    let aed = cpa.am + cpb.ad; // monopole_A + dipole_B
-    let aed2 = aed * aed;
-    let aeq = cpa.am + cpb.aq; // monopole_A + quadrupole_B
-    let aeq2 = aeq * aeq;
-    let axx = cpa.ad + cpb.ad; // dipole_A + dipole_B
-    let axx2 = axx * axx;
-    let adq = cpa.ad + cpb.aq; // dipole_A + quadrupole_B
-    let adq2 = adq * adq;
-    let aqd = cpa.aq + cpb.ad; // quadrupole_A + dipole_B
-    let aqd2 = aqd * aqd;
-    let aqq = cpa.aq + cpb.aq; // quadrupole_A + quadrupole_B
-    let aqq2 = aqq * aqq;
+    let ade2 = (cpa.ad + cpb.am).powi(2);
+    let aqe2 = (cpa.aq + cpb.am).powi(2);
+    let aed2 = (cpa.am + cpb.ad).powi(2);
+    let aeq2 = (cpa.am + cpb.aq).powi(2);
+    let axx2 = (cpa.ad + cpb.ad).powi(2);
+    let adq2 = (cpa.ad + cpb.aq).powi(2);
+    let aqd2 = (cpa.aq + cpb.ad).powi(2);
+    let aqq2 = (cpa.aq + cpb.aq).powi(2);
 
-    // Compute all 71 ARG values (matching SQM indexing: ARG(1)..ARG(71))
-    // We use 0-based indexing here: arg[0]..arg[70].
-    let mut arg = [0.0_f64; 71];
+    let mut sqr = [0.0_f64; 71];
+    let mut dsqr = [0.0_f64; 71];
+    let mut set = |idx: usize, r_shift: f64, c2: f64| {
+        let (s, ds) = inv_sqrt_and_deriv(r_shift, c2);
+        sqr[idx] = s;
+        dsqr[idx] = ds;
+    };
 
     // ARG(1..6): dipole/quadrupole on A vs monopole on B
-    arg[0] = (r + da).powi(2) + ade2;
-    arg[1] = (r - da).powi(2) + ade2;
-    arg[2] = (r - qa).powi(2) + aqe2;
-    arg[3] = (r + qa).powi(2) + aqe2;
-    arg[4] = rr2 + aqe2;
-    arg[5] = arg[4] + qa * qa;
+    set(0, r + da, ade2);
+    set(1, r - da, ade2);
+    set(2, r - qa, aqe2);
+    set(3, r + qa, aqe2);
+    set(4, r, aqe2);
+    set(5, r, aqe2 + qa * qa);
 
     // ARG(7..12): monopole on A vs dipole/quadrupole on B
-    arg[6] = (r - db).powi(2) + aed2;
-    arg[7] = (r + db).powi(2) + aed2;
-    arg[8] = (r - qb).powi(2) + aeq2;
-    arg[9] = (r + qb).powi(2) + aeq2;
-    arg[10] = rr2 + aeq2;
-    arg[11] = arg[10] + qb * qb;
+    set(6, r - db, aed2);
+    set(7, r + db, aed2);
+    set(8, r - qb, aeq2);
+    set(9, r + qb, aeq2);
+    set(10, r, aeq2);
+    set(11, r, aeq2 + qb * qb);
 
     // ARG(13..18): dipole-dipole
-    arg[12] = rr2 + axx2 + (da - db).powi(2);
-    arg[13] = rr2 + axx2 + (da + db).powi(2);
-    arg[14] = (r + da - db).powi(2) + axx2;
-    arg[15] = (r - da + db).powi(2) + axx2;
-    arg[16] = (r - da - db).powi(2) + axx2;
-    arg[17] = (r + da + db).powi(2) + axx2;
+    set(12, r, axx2 + (da - db).powi(2));
+    set(13, r, axx2 + (da + db).powi(2));
+    set(14, r + da - db, axx2);
+    set(15, r - da + db, axx2);
+    set(16, r - da - db, axx2);
+    set(17, r + da + db, axx2);
 
     // ARG(19..22): dipole_A - quadrupole_B (square type)
-    arg[18] = (r + da).powi(2) + adq2;
-    arg[19] = arg[18] + qb * qb;
-    arg[20] = (r - da).powi(2) + adq2;
-    arg[21] = arg[20] + qb * qb;
+    set(18, r + da, adq2);
+    set(19, r + da, adq2 + qb * qb);
+    set(20, r - da, adq2);
+    set(21, r - da, adq2 + qb * qb);
 
     // ARG(23..26): quadrupole_A - dipole_B (square type)
-    arg[22] = (r - db).powi(2) + aqd2;
-    arg[23] = arg[22] + qa * qa;
-    arg[24] = (r + db).powi(2) + aqd2;
-    arg[25] = arg[24] + qa * qa;
+    set(22, r - db, aqd2);
+    set(23, r - db, aqd2 + qa * qa);
+    set(24, r + db, aqd2);
+    set(25, r + db, aqd2 + qa * qa);
 
     // ARG(27..30): dipole_A - quadrupole_B (linear type)
-    arg[26] = (r + da - qb).powi(2) + adq2;
-    arg[27] = (r - da - qb).powi(2) + adq2;
-    arg[28] = (r + da + qb).powi(2) + adq2;
-    arg[29] = (r - da + qb).powi(2) + adq2;
+    set(26, r + da - qb, adq2);
+    set(27, r - da - qb, adq2);
+    set(28, r + da + qb, adq2);
+    set(29, r - da + qb, adq2);
 
     // ARG(31..34): quadrupole_A - dipole_B (linear type)
-    arg[30] = (r + qa - db).powi(2) + aqd2;
-    arg[31] = (r + qa + db).powi(2) + aqd2;
-    arg[32] = (r - qa - db).powi(2) + aqd2;
-    arg[33] = (r - qa + db).powi(2) + aqd2;
+    set(30, r + qa - db, aqd2);
+    set(31, r + qa + db, aqd2);
+    set(32, r - qa - db, aqd2);
+    set(33, r - qa + db, aqd2);
 
     // ARG(35..52): quadrupole-quadrupole
-    arg[34] = rr2 + aqq2;
-    arg[35] = arg[34] + (qa - qb).powi(2);
-    arg[36] = arg[34] + (qa + qb).powi(2);
-    arg[37] = arg[34] + qa * qa;
-    arg[38] = arg[34] + qb * qb;
-    arg[39] = arg[37] + qb * qb;
-    arg[40] = (r - qb).powi(2) + aqq2;
-    arg[41] = arg[40] + qa * qa;
-    arg[42] = (r + qb).powi(2) + aqq2;
-    arg[43] = arg[42] + qa * qa;
-    arg[44] = (r + qa).powi(2) + aqq2;
-    arg[45] = arg[44] + qb * qb;
-    arg[46] = (r - qa).powi(2) + aqq2;
-    arg[47] = arg[46] + qb * qb;
-    arg[48] = (r + qa - qb).powi(2) + aqq2;
-    arg[49] = (r + qa + qb).powi(2) + aqq2;
-    arg[50] = (r - qa - qb).powi(2) + aqq2;
-    arg[51] = (r - qa + qb).powi(2) + aqq2;
+    set(34, r, aqq2);
+    set(35, r, aqq2 + (qa - qb).powi(2));
+    set(36, r, aqq2 + (qa + qb).powi(2));
+    set(37, r, aqq2 + qa * qa);
+    set(38, r, aqq2 + qb * qb);
+    set(39, r, aqq2 + qa * qa + qb * qb);
+    set(40, r - qb, aqq2);
+    set(41, r - qb, aqq2 + qa * qa);
+    set(42, r + qb, aqq2);
+    set(43, r + qb, aqq2 + qa * qa);
+    set(44, r + qa, aqq2);
+    set(45, r + qa, aqq2 + qb * qb);
+    set(46, r - qa, aqq2);
+    set(47, r - qa, aqq2 + qb * qb);
+    set(48, r + qa - qb, aqq2);
+    set(49, r + qa + qb, aqq2);
+    set(50, r - qa - qb, aqq2);
+    set(51, r - qa + qb, aqq2);
 
-    // Now redefine QA and QB to the non-doubled values for ARG(53..71)
+    // Non-doubled QA, QB for ARG(53..71)
     qa = cpa.qq;
     qb = cpb.qq;
 
-    // ARG(53..56): dipole_A crossed with quadrupole_B (3D geometry)
-    {
-        let da_m_qb_sq = (da - qb).powi(2);
-        let da_p_qb_sq = (da + qb).powi(2);
-        let r_m_qb_sq = (r - qb).powi(2);
-        let r_p_qb_sq = (r + qb).powi(2);
-        arg[52] = da_m_qb_sq + r_m_qb_sq + adq2;
-        arg[53] = da_m_qb_sq + r_p_qb_sq + adq2;
-        arg[54] = da_p_qb_sq + r_m_qb_sq + adq2;
-        arg[55] = da_p_qb_sq + r_p_qb_sq + adq2;
-    }
+    let da_m_qb_sq = (da - qb).powi(2);
+    let da_p_qb_sq = (da + qb).powi(2);
+    set(52, r - qb, da_m_qb_sq + adq2);
+    set(53, r + qb, da_m_qb_sq + adq2);
+    set(54, r - qb, da_p_qb_sq + adq2);
+    set(55, r + qb, da_p_qb_sq + adq2);
 
-    // ARG(57..60): quadrupole_A crossed with dipole_B
-    {
-        let qa_m_db_sq = (qa - db).powi(2);
-        let qa_p_db_sq = (qa + db).powi(2);
-        let r_p_qa_sq = (r + qa).powi(2);
-        let r_m_qa_sq = (r - qa).powi(2);
-        arg[56] = r_p_qa_sq + qa_m_db_sq + aqd2;
-        arg[57] = r_m_qa_sq + qa_m_db_sq + aqd2;
-        arg[58] = r_p_qa_sq + qa_p_db_sq + aqd2;
-        arg[59] = r_m_qa_sq + qa_p_db_sq + aqd2;
-    }
+    let qa_m_db_sq = (qa - db).powi(2);
+    let qa_p_db_sq = (qa + db).powi(2);
+    set(56, r + qa, qa_m_db_sq + aqd2);
+    set(57, r - qa, qa_m_db_sq + aqd2);
+    set(58, r + qa, qa_p_db_sq + aqd2);
+    set(59, r - qa, qa_p_db_sq + aqd2);
 
-    // ARG(61..71): quadrupole-quadrupole (3D geometry)
-    {
-        let qa_m_qb_sq = (qa - qb).powi(2);
-        let qa_p_qb_sq = (qa + qb).powi(2);
-        arg[60] = arg[34] + 2.0 * qa_m_qb_sq;
-        arg[61] = arg[34] + 2.0 * qa_p_qb_sq;
-        arg[62] = arg[34] + 2.0 * (qa * qa + qb * qb);
+    let qa_m_qb_sq = (qa - qb).powi(2);
+    let qa_p_qb_sq = (qa + qb).powi(2);
+    set(60, r, aqq2 + 2.0 * qa_m_qb_sq);
+    set(61, r, aqq2 + 2.0 * qa_p_qb_sq);
+    set(62, r, aqq2 + 2.0 * (qa * qa + qb * qb));
+    set(63, r + qa - qb, qa_m_qb_sq + aqq2);
+    set(64, r + qa - qb, qa_p_qb_sq + aqq2);
+    set(65, r + qa + qb, qa_m_qb_sq + aqq2);
+    set(66, r + qa + qb, qa_p_qb_sq + aqq2);
+    set(67, r - qa - qb, qa_m_qb_sq + aqq2);
+    set(68, r - qa - qb, qa_p_qb_sq + aqq2);
+    set(69, r - qa + qb, qa_m_qb_sq + aqq2);
+    set(70, r - qa + qb, qa_p_qb_sq + aqq2);
 
-        let r_pa_mq = r + qa - qb; // Note: qa here is the non-doubled value
-        let r_pa_pq = r + qa + qb;
-        let r_ma_mq = r - qa - qb;
-        let r_ma_pq = r - qa + qb;
+    (sqr, dsqr)
+}
 
-        arg[63] = r_pa_mq.powi(2) + qa_m_qb_sq + aqq2;
-        arg[64] = r_pa_mq.powi(2) + qa_p_qb_sq + aqq2;
-        arg[65] = r_pa_pq.powi(2) + qa_m_qb_sq + aqq2;
-        arg[66] = r_pa_pq.powi(2) + qa_p_qb_sq + aqq2;
-        arg[67] = r_ma_mq.powi(2) + qa_m_qb_sq + aqq2;
-        arg[68] = r_ma_mq.powi(2) + qa_p_qb_sq + aqq2;
-        arg[69] = r_ma_pq.powi(2) + qa_m_qb_sq + aqq2;
-        arg[70] = r_ma_pq.powi(2) + qa_p_qb_sq + aqq2;
-    }
-
-    // Compute all inverse square roots
-    let mut sqr = [0.0_f64; 71];
-    for i in 0..71 {
-        sqr[i] = inv_sqrt(arg[i]);
-    }
-
+/// Linear combination of the 71 `1/sqrt(arg)` values (or their radial derivatives)
+/// into the 22 local-frame SP-SP integrals (assuming `ri[0]` is already populated).
+fn combine_ri_sp_sp(ri: &mut [f64; 22], sqr: &[f64; 71]) {
     // Named intermediates (exactly matching SQM variable names)
     let half_ev = 0.5 * AU_TO_EV;
     let quarter_ev = 0.25 * AU_TO_EV;
@@ -711,6 +673,72 @@ fn compute_ri_sp_sp(ri: &mut [f64; 22], cpa: &ChargeParams, cpb: &ChargeParams, 
     ri[19] = qxzqxz; // 20: (po|po)
     ri[20] = ri[0] + eqxx + qxxe + qxxqyy; // 21: (pp|p*p*)
     ri[21] = 0.5 * (qxxqxx - qxxqyy); // 22: (p*p|p*p)
+}
+
+/// Helper: for `arg(r) = (r + shift)^2 + c2`, compute `1/sqrt(arg)` and
+/// `d(1/sqrt(arg))/dr = -(r + shift) / arg^(3/2)`.
+#[inline]
+fn inv_sqrt_and_deriv(r_shifted: f64, c2: f64) -> (f64, f64) {
+    let arg = r_shifted * r_shifted + c2;
+    let s = 1.0 / arg.sqrt();
+    let ds = -r_shifted * s * s * s;
+    (s, ds)
+}
+
+/// Compute the 22 local-frame two-electron integrals (eV) and their radial
+/// derivatives `d(ri)/d(R_ang)` (eV/Angstrom) for atom pair (A, B).
+pub(crate) fn compute_local_tei_and_deriv(
+    pa: &Am1Element,
+    pb: &Am1Element,
+    cpa: &ChargeParams,
+    cpb: &ChargeParams,
+    r_ang: f64,
+) -> ([f64; 22], [f64; 22]) {
+    let r = r_ang / BOHR_TO_ANG;
+    let inv_bohr_to_ang = 1.0 / BOHR_TO_ANG;
+    let mut ri = [0.0_f64; 22];
+    let mut dri = [0.0_f64; 22];
+
+    let bdd1_sum = cpa.am + cpb.am;
+    let (s0, ds0) = inv_sqrt_and_deriv(r, bdd1_sum * bdd1_sum);
+    ri[0] = AU_TO_EV * s0;
+    dri[0] = AU_TO_EV * ds0;
+
+    let a_is_sp = pa.n_orbitals == 4;
+    let b_is_sp = pb.n_orbitals == 4;
+
+    if a_is_sp && !b_is_sp {
+        let (sqr, dsqr) = compute_sp_s_sqr_and_deriv(cpa, cpb, r, true);
+        let (d, lq, sq) = combine_sp_s_terms(&sqr, ri[0]);
+        let (dd, dlq, dsq) = combine_sp_s_terms(&dsqr, dri[0]);
+        ri[1] = d;
+        ri[2] = lq;
+        ri[3] = sq;
+        dri[1] = dd;
+        dri[2] = dlq;
+        dri[3] = dsq;
+    } else if !a_is_sp && b_is_sp {
+        let (sqr, dsqr) = compute_sp_s_sqr_and_deriv(cpb, cpa, r, false);
+        let (d, lq, sq) = combine_sp_s_terms(&sqr, ri[0]);
+        let (dd, dlq, dsq) = combine_sp_s_terms(&dsqr, dri[0]);
+        ri[4] = d;
+        ri[10] = lq;
+        ri[11] = sq;
+        dri[4] = dd;
+        dri[10] = dlq;
+        dri[11] = dsq;
+    } else if a_is_sp && b_is_sp {
+        let (sqr, dsqr) = compute_sp_sp_sqr_and_deriv(cpa, cpb, r);
+        combine_ri_sp_sp(&mut ri, &sqr);
+        combine_ri_sp_sp(&mut dri, &dsqr);
+    }
+
+    // Convert d/dR_bohr to d/dR_ang
+    for v in &mut dri {
+        *v *= inv_bohr_to_ang;
+    }
+
+    (ri, dri)
 }
 
 // ==========================================================================
