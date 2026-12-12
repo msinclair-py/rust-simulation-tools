@@ -113,13 +113,13 @@ impl ResidueLibrary {
 // Writing (.lib / .off)
 // ---------------------------------------------------------------------------
 
-/// Format one or more [`ResidueTemplate`] units in AMBER `.lib`/`.off` format.
+/// Format one or more [`ResidueTemplate`] entries in AMBER `.lib`/`.off` format.
 ///
-/// The output includes all standard LEaP unit sections (`atoms`, `atomspertinfo`,
-/// `boundbox`, `childsequence`, `connect`, `connectivity`, `hierarchy`, `name`,
-/// `positions`, `residueconnect`, `residues`, `residuesPdbSequenceNumber`,
-/// `solventcap`, `velocities`) so it can be read by both [`parse_lib`] and
-/// AmberTools `tleap`'s `loadoff`.
+/// The output includes all standard LEaP residue template sections (`atoms`,
+/// `atomspertinfo`, `boundbox`, `childsequence`, `connect`, `connectivity`,
+/// `hierarchy`, `name`, `positions`, `residueconnect`, `residues`,
+/// `residuesPdbSequenceNumber`, `solventcap`, `velocities`) so it can be read
+/// by both [`parse_lib`] and AmberTools `tleap`'s `loadoff`.
 pub fn format_lib(templates: &[&ResidueTemplate]) -> String {
     let mut out = String::new();
     out.push_str("!!index array str\n");
@@ -279,7 +279,7 @@ pub fn format_lib(templates: &[&ResidueTemplate]) -> String {
     out
 }
 
-/// Write one or more [`ResidueTemplate`] units to an AMBER `.lib`/`.off` file on disk.
+/// Write one or more [`ResidueTemplate`] entries to an AMBER `.lib`/`.off` file on disk.
 pub fn write_lib_file(templates: &[&ResidueTemplate], path: &Path) -> Result<(), String> {
     let content = format_lib(templates);
     std::fs::write(path, content).map_err(|e| format!("Failed to write {}: {e}", path.display()))

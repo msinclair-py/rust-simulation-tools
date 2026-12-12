@@ -3345,7 +3345,7 @@ class System:
     def __repr__(self) -> str: ...
 
 class ResidueTemplate:
-    """In-memory AMBER residue template (``.lib`` / ``.off`` unit).
+    """In-memory AMBER residue template (``.lib`` / ``.off``).
 
     Produced by :func:`prepare_residue` and accepted by
     :meth:`SystemBuilder.register_residue_template` or :func:`write_lib`.

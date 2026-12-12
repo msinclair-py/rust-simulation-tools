@@ -66,31 +66,23 @@ pub fn prepare_residue(
         omit_set.insert(name);
     }
 
-    if let Some(ref head) = config.head_atom {
-        let h = head.trim();
-        if !atom_names.contains(h) {
-            return Err(format!(
-                "head_atom '{h}' not found in molecule '{}'",
-                molecule.name
-            ));
+    let validate_attachment = |role: &str, name_opt: &Option<String>| -> Result<(), String> {
+        if let Some(raw) = name_opt {
+            let atom = raw.trim();
+            if !atom_names.contains(atom) {
+                return Err(format!(
+                    "{role} '{atom}' not found in molecule '{}'",
+                    molecule.name
+                ));
+            }
+            if omit_set.contains(atom) {
+                return Err(format!("{role} '{atom}' cannot also be in omit_atoms"));
+            }
         }
-        if omit_set.contains(h) {
-            return Err(format!("head_atom '{h}' cannot also be in omit_atoms"));
-        }
-    }
-
-    if let Some(ref tail) = config.tail_atom {
-        let t = tail.trim();
-        if !atom_names.contains(t) {
-            return Err(format!(
-                "tail_atom '{t}' not found in molecule '{}'",
-                molecule.name
-            ));
-        }
-        if omit_set.contains(t) {
-            return Err(format!("tail_atom '{t}' cannot also be in omit_atoms"));
-        }
-    }
+        Ok(())
+    };
+    validate_attachment("head_atom", &config.head_atom)?;
+    validate_attachment("tail_atom", &config.tail_atom)?;
 
     // Build old_index -> new_index map for retained atoms.
     let mut old_to_new: HashMap<usize, usize> = HashMap::new();

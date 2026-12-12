@@ -358,68 +358,49 @@ impl SystemBuilder {
         Ok(self)
     }
 
-    /// Load the OPC water model and associated ion parameters.
-    pub fn load_water_opc(&mut self) -> Result<&mut Self, String> {
-        let opc = parse_frcmod(data::FRCMOD_OPC)?;
-        self.params.overlay(&opc);
-
-        let ions = parse_frcmod(data::FRCMOD_IONS_OPC)?;
-        self.params.overlay(&ions);
-
+    fn load_water_templates_and_ions(
+        &mut self,
+        water_template_name: &str,
+        model: WaterModel,
+    ) -> Result<(), String> {
         let solvents = parse_lib(data::SOLVENTS_LIB)?;
         self.residue_lib.merge(&solvents);
-        // As leaprc.water.opc does (`WAT = OPC`, `HOH = OPC`), so water read
-        // from a PDB gets the OPC template, including its virtual site.
-        let opc_tmpl = self
+        let tmpl = self
             .residue_lib
-            .get("OPC")
+            .get(water_template_name)
             .cloned()
-            .ok_or("solvents.lib has no OPC template")?;
+            .ok_or_else(|| format!("solvents.lib has no {water_template_name} template"))?;
         for alias in ["WAT", "HOH"] {
             self.residue_lib
                 .templates
-                .insert(alias.to_string(), opc_tmpl.clone());
+                .insert(alias.to_string(), tmpl.clone());
         }
 
         let atomic_ions = parse_lib(data::ATOMIC_IONS_LIB)?;
         self.residue_lib.merge(&atomic_ions);
 
-        self.water_model = Some(WaterModel::Opc);
+        self.water_model = Some(model);
+        Ok(())
+    }
+
+    /// Load the OPC water model and associated ion parameters.
+    pub fn load_water_opc(&mut self) -> Result<&mut Self, String> {
+        self.params.overlay(&parse_frcmod(data::FRCMOD_OPC)?);
+        self.params.overlay(&parse_frcmod(data::FRCMOD_IONS_OPC)?);
+        self.load_water_templates_and_ions("OPC", WaterModel::Opc)?;
         Ok(self)
     }
 
     /// Load the TIP3P water model and associated Joung–Cheatham / Li–Merz ion parameters.
     pub fn load_water_tip3p(&mut self) -> Result<&mut Self, String> {
-        let tip3p = parse_frcmod(data::FRCMOD_TIP3P)?;
-        self.params.overlay(&tip3p);
-
-        let ions_1lm = parse_frcmod(data::FRCMOD_IONS1LM_TIP3P)?;
-        self.params.overlay(&ions_1lm);
-
-        let ions_jc = parse_frcmod(data::FRCMOD_IONSJC_TIP3P)?;
-        self.params.overlay(&ions_jc);
-
-        let ions_234lm = parse_frcmod(data::FRCMOD_IONS234LM_TIP3P)?;
-        self.params.overlay(&ions_234lm);
-
-        let solvents = parse_lib(data::SOLVENTS_LIB)?;
-        self.residue_lib.merge(&solvents);
-        // As leaprc.water.tip3p does (`WAT = TP3`, `HOH = TP3`).
-        let tp3_tmpl = self
-            .residue_lib
-            .get("TP3")
-            .cloned()
-            .ok_or("solvents.lib has no TP3 template")?;
-        for alias in ["WAT", "HOH"] {
-            self.residue_lib
-                .templates
-                .insert(alias.to_string(), tp3_tmpl.clone());
-        }
-
-        let atomic_ions = parse_lib(data::ATOMIC_IONS_LIB)?;
-        self.residue_lib.merge(&atomic_ions);
-
-        self.water_model = Some(WaterModel::Tip3p);
+        self.params.overlay(&parse_frcmod(data::FRCMOD_TIP3P)?);
+        self.params
+            .overlay(&parse_frcmod(data::FRCMOD_IONS1LM_TIP3P)?);
+        self.params
+            .overlay(&parse_frcmod(data::FRCMOD_IONSJC_TIP3P)?);
+        self.params
+            .overlay(&parse_frcmod(data::FRCMOD_IONS234LM_TIP3P)?);
+        self.load_water_templates_and_ions("TP3", WaterModel::Tip3p)?;
         Ok(self)
     }
 

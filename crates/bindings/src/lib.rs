@@ -2475,24 +2475,7 @@ impl PySystem {
     }
 }
 
-/// High-level molecular system builder (tleap replacement).
-///
-/// Provides a programmatic API for building molecular systems:
-/// load force fields, load structures, combine, solvate, add ions,
-/// and write AMBER prmtop/inpcrd/PDB output files.
-///
-/// # Example
-///
-/// ```python
-/// builder = SystemBuilder()
-/// builder.load_protein_ff19sb()
-/// builder.load_water_opc()
-///
-/// system = builder.load_pdb("protein.pdb")
-/// builder.solvate_box(system, buffer=12.0)
-/// builder.add_ions(system, "Na+", count="neutralize")
-/// builder.write_amber(system, "system.prmtop", "system.inpcrd")
-/// In-memory AMBER residue template (`.lib` / `.off` unit).
+/// In-memory AMBER residue template (`.lib` / `.off`).
 #[pyclass(name = "ResidueTemplate")]
 #[derive(Clone)]
 struct PyResidueTemplate {
@@ -2571,6 +2554,23 @@ impl PyResidueTemplate {
     }
 }
 
+/// High-level molecular system builder (tleap replacement).
+///
+/// Provides a programmatic API for building molecular systems:
+/// load force fields, load structures, combine, solvate, add ions,
+/// and write AMBER prmtop/inpcrd/PDB output files.
+///
+/// # Example
+///
+/// ```python
+/// builder = SystemBuilder()
+/// builder.load_protein_ff19sb()
+/// builder.load_water_opc()
+///
+/// system = builder.load_pdb("protein.pdb")
+/// builder.solvate_box(system, buffer=12.0)
+/// builder.add_ions(system, "Na+", count="neutralize")
+/// builder.write_amber(system, "system.prmtop", "system.inpcrd")
 /// ```
 #[pyclass(name = "SystemBuilder")]
 struct PySystemBuilder {

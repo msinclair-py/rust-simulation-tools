@@ -354,9 +354,11 @@ quit
         mol2.atoms[16 + k].name = (*new_name).to_string();
         mol2.atoms[16 + k].residue_name = "COV".to_string();
     }
-    // Perturb cap charges slightly so non-zero omitted charge must be redistributed
-    mol2.atoms[0].charge += 0.03;
-    mol2.atoms[16].charge -= 0.01;
+    // Transfer 0.05 e from an omitted cap atom onto a retained atom so the
+    // capped molecule remains neutral while retained_sum = +0.05 != 0.0,
+    // genuinely exercising charge redistribution parity against prepgen.
+    mol2.atoms[0].charge -= 0.05;
+    mol2.atoms[8].charge += 0.05;
     // Write single-residue capped_unique.mol2 for prepgen
     mol2.substructures.clear();
     rst_core::mol2::write_mol2_file(&mol2, &dir.join("capped_unique.mol2")).unwrap();
@@ -439,8 +441,22 @@ quit
     )
     .expect("prepare_residue");
 
-    // Also verify writing to .lib/.off works and can be loaded by tleap!
+    // Also verify writing to .lib/.off works and is accepted by AmberTools tleap!
     write_lib_file(&[&tmpl], &dir.join("cov.lib")).unwrap();
+    run_tleap(
+        &tleap,
+        &dir,
+        "\
+source leaprc.protein.ff14SB
+loadoff cov.lib
+u = loadpdb input.pdb
+saveamberparm u lib_ref.prmtop lib_ref.inpcrd
+quit
+",
+    );
+    let e_ref = run_sander(&sander, &dir, "ref.prmtop", "ref.inpcrd");
+    let e_lib_ref = run_sander(&sander, &dir, "lib_ref.prmtop", "ref.inpcrd");
+    assert_energies_match("prepgen_lib_tleap_parity", &e_lib_ref, &e_ref, 2e-3);
 
     // 5. Register template in-memory on SystemBuilder, load input.pdb, parameterize
     let mut builder = SystemBuilder::new();
@@ -451,7 +467,6 @@ quit
     let top = builder.parameterize(&sys, "prepgen_parity").unwrap();
     write_prmtop(&top, &dir.join("ours.prmtop")).unwrap();
 
-    let e_ref = run_sander(&sander, &dir, "ref.prmtop", "ref.inpcrd");
     let e_ours = run_sander(&sander, &dir, "ours.prmtop", "ref.inpcrd");
     assert_energies_match("prepgen_parity", &e_ours, &e_ref, 2e-3);
 }
