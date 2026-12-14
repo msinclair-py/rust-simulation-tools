@@ -533,7 +533,7 @@ for section in ("RADII", "SCREEN"):
     if bad:
         print(f"{rset} {section} mismatch: {bad[:5]}", file=sys.stderr)
         sys.exit(1)
-if ours.parm_data["RADIUS_SET"][0].strip() != ref.parm_data["RADIUS_SET"][0].strip():
+if ours.parm_data["RADIUS_SET"][0] != ref.parm_data["RADIUS_SET"][0]:
     print(f"{rset} RADIUS_SET mismatch: {ours.parm_data['RADIUS_SET']} vs {ref.parm_data['RADIUS_SET']}", file=sys.stderr)
     sys.exit(1)
 "#;
