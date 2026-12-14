@@ -23,7 +23,7 @@ use rst_core::fingerprint::{
 };
 use rst_core::kabsch::kabsch_align;
 use rst_core::selection::{Selection, SubsetSelection};
-use rst_core::topology::Topology;
+use rst_core::topology::{BornRadiiSet, Topology, DEFAULT_HMR_MASS};
 use rst_core::trajectory::dcd::{read_dcd_header, DcdReader, ReadAllError};
 use rst_core::trajectory::{FrameRange, MdcrdReader, TrajectoryFormat};
 
@@ -36,13 +36,17 @@ use rst_minimize::force::EnergyComponents;
 use rst_minimize::minimizer;
 use rst_minimize::{minimize_with_options, CoordinatesInput, MinimizeFileError, TopologyInput};
 
-use rst_mmpbsa::binding::{self, BindingSpec, SolvationMethod, TrajectoryOptions};
+use rst_mmpbsa::alanine_scan::{self, AlanineScanOptions};
+use rst_mmpbsa::binding::{
+    self, BindingSpec, SolvationMethod, SubsystemTrajectoryInput, ThreeTrajectorySpec,
+    TrajectoryOptions,
+};
 use rst_mmpbsa::decomposition;
 use rst_mmpbsa::entropy;
 use rst_mmpbsa::gb_energy::{self, GbModel, GbParams};
 use rst_mmpbsa::mm_energy::compute_mm_energy_subset;
 use rst_mmpbsa::pb_energy::{self, PbParams};
-use rst_mmpbsa::sa_energy::{self, SaParams};
+use rst_mmpbsa::sa_energy::{self, NonpolarModel, SaParams};
 use rst_mmpbsa::CovalentCutWarning;
 
 // ============================================================================
@@ -431,6 +435,27 @@ impl PySelection {
 // AMBER PRMTOP
 // ============================================================================
 
+/// Named Born radii set for Generalized Born / Poisson-Boltzmann solvation.
+#[pyclass(name = "BornRadiiSet", eq, eq_int, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PyBornRadiiSet {
+    Bondi = 0,
+    Mbondi = 1,
+    Mbondi2 = 2,
+    Mbondi3 = 3,
+}
+
+impl PyBornRadiiSet {
+    fn to_rust(self) -> BornRadiiSet {
+        match self {
+            PyBornRadiiSet::Bondi => BornRadiiSet::Bondi,
+            PyBornRadiiSet::Mbondi => BornRadiiSet::Mbondi,
+            PyBornRadiiSet::Mbondi2 => BornRadiiSet::Mbondi2,
+            PyBornRadiiSet::Mbondi3 => BornRadiiSet::Mbondi3,
+        }
+    }
+}
+
 /// A Topology. Python keeps the historical class name `AmberTopology`
 /// so existing scripts keep working (ADR-0001: bindings only translate).
 #[pyclass(name = "AmberTopology")]
@@ -473,6 +498,49 @@ impl PyTopology {
     /// Per-atom LJ ε in kcal/mol.
     fn epsilons<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.inner.epsilons())
+    }
+
+    /// Per-atom masses in amu.
+    fn masses<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.inner.masses().to_vec())
+    }
+
+    /// Per-atom intrinsic Born radii in Å.
+    fn radii<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.inner.radii().to_vec())
+    }
+
+    /// Per-atom Generalized Born screening factors.
+    fn screen<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.inner.screen().to_vec())
+    }
+
+    /// Return a new AmberTopology with intrinsic Born radii and GB screening factors
+    /// assigned according to `radius_set`.
+    fn with_born_radii(&self, radius_set: PyBornRadiiSet) -> PyTopology {
+        PyTopology {
+            inner: self.inner.with_born_radii(radius_set.to_rust()),
+        }
+    }
+
+    /// Return a new AmberTopology with hydrogen masses repartitioned to `target_h_mass`
+    /// (default 3.024 amu), conserving total molecular mass.
+    #[pyo3(signature = (target_h_mass=DEFAULT_HMR_MASS, repartition_water=false))]
+    fn repartition_hydrogen_masses(
+        &self,
+        target_h_mass: f64,
+        repartition_water: bool,
+    ) -> PyResult<PyTopology> {
+        let inner = self
+            .inner
+            .repartition_hydrogen_masses(target_h_mass, repartition_water)
+            .map_err(PyValueError::new_err)?;
+        Ok(PyTopology { inner })
+    }
+
+    /// Serialize this topology directly to an AMBER7-format prmtop file.
+    fn write_prmtop(&self, path: &str) -> PyResult<()> {
+        self.inner.write_prmtop(path).map_err(PyIOError::new_err)
     }
 
     fn atom_residue_indices<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
@@ -994,6 +1062,7 @@ enum PyGbModel {
     Hct = 0,
     ObcI = 1,
     ObcII = 2,
+    GbNeck2 = 3,
 }
 
 impl PyGbModel {
@@ -1002,6 +1071,7 @@ impl PyGbModel {
             PyGbModel::Hct => GbModel::Hct,
             PyGbModel::ObcI => GbModel::ObcI,
             PyGbModel::ObcII => GbModel::ObcII,
+            PyGbModel::GbNeck2 => GbModel::GbNeck2,
         }
     }
 
@@ -1010,6 +1080,7 @@ impl PyGbModel {
             GbModel::Hct => PyGbModel::Hct,
             GbModel::ObcI => PyGbModel::ObcI,
             GbModel::ObcII => PyGbModel::ObcII,
+            GbModel::GbNeck2 => PyGbModel::GbNeck2,
         }
     }
 }
@@ -1036,10 +1107,9 @@ impl PyGbParams {
         rgbmax: Option<f64>,
         cutoff: Option<f64>,
     ) -> Self {
-        let mut params = GbParams::default();
-        if let Some(m) = model {
-            params.model = m.to_rust();
-        }
+        let mut params = model
+            .map(|m| GbParams::for_model(m.to_rust()))
+            .unwrap_or_default();
         if let Some(v) = solute_dielectric {
             params.solute_dielectric = v;
         }
@@ -1214,6 +1284,30 @@ impl PyPbParams {
     }
 }
 
+/// Non-polar solvation model (`LinearSasa` / `inp=1` or `CavityDispersion` / `inp=2`).
+#[pyclass(name = "NonpolarModel", eq, eq_int, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PyNonpolarModel {
+    LinearSasa = 1,
+    CavityDispersion = 2,
+}
+
+impl PyNonpolarModel {
+    fn to_rust(self) -> NonpolarModel {
+        match self {
+            PyNonpolarModel::LinearSasa => NonpolarModel::LinearSasa,
+            PyNonpolarModel::CavityDispersion => NonpolarModel::CavityDispersion,
+        }
+    }
+
+    fn from_rust(model: NonpolarModel) -> Self {
+        match model {
+            NonpolarModel::LinearSasa => PyNonpolarModel::LinearSasa,
+            NonpolarModel::CavityDispersion => PyNonpolarModel::CavityDispersion,
+        }
+    }
+}
+
 /// Non-polar surface-area solvation parameters (`surface_tension` in kcal/(mol·Å²),
 /// `offset` in kcal/mol, `probe_radius` in Å).
 #[pyclass(name = "SaParams")]
@@ -1225,14 +1319,18 @@ struct PySaParams {
 #[pymethods]
 impl PySaParams {
     #[new]
-    #[pyo3(signature = (surface_tension=None, offset=None, probe_radius=None, n_sphere_points=None))]
+    #[pyo3(signature = (surface_tension=None, offset=None, probe_radius=None, n_sphere_points=None, nonpolar_model=None))]
     fn new(
         surface_tension: Option<f64>,
         offset: Option<f64>,
         probe_radius: Option<f64>,
         n_sphere_points: Option<usize>,
+        nonpolar_model: Option<PyNonpolarModel>,
     ) -> Self {
-        let mut params = SaParams::default();
+        let mut params = match nonpolar_model {
+            Some(m) => SaParams::from_model(m.to_rust()),
+            None => SaParams::default(),
+        };
         if let Some(v) = surface_tension {
             params.surface_tension = v;
         }
@@ -1246,6 +1344,14 @@ impl PySaParams {
             params.n_sphere_points = v;
         }
         PySaParams { inner: params }
+    }
+
+    /// Construct `SaParams` configured for AMBER `inp=2` (`CavityDispersion`) defaults.
+    #[staticmethod]
+    fn cavity_dispersion() -> Self {
+        PySaParams {
+            inner: SaParams::cavity_dispersion(),
+        }
     }
 
     #[getter]
@@ -1263,6 +1369,10 @@ impl PySaParams {
     #[getter]
     fn n_sphere_points(&self) -> usize {
         self.inner.n_sphere_points
+    }
+    #[getter]
+    fn nonpolar_model(&self) -> PyNonpolarModel {
+        PyNonpolarModel::from_rust(self.inner.nonpolar_model)
     }
 }
 
@@ -1351,9 +1461,21 @@ impl PySaEnergy {
     fn total_sasa(&self) -> f64 {
         self.inner.total_sasa
     }
+    #[getter]
+    fn cavity(&self) -> f64 {
+        self.inner.cavity
+    }
+    #[getter]
+    fn dispersion(&self) -> f64 {
+        self.inner.dispersion
+    }
 
     fn per_atom_sasa<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.inner.per_atom_sasa.clone())
+    }
+
+    fn per_atom_dispersion<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.inner.per_atom_dispersion.clone())
     }
 }
 
@@ -1516,6 +1638,234 @@ impl PyBindingResult {
     /// Stripped complex coordinates `(n_complex_atoms, 3)` of the last analyzed frame in Å.
     fn last_frame_coords<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
         coords_to_array2(&self.inner.last_frame_coords).to_pyarray(py)
+    }
+}
+
+/// Single-frame energy terms (kcal/mol) for one subsystem (complex, receptor, or ligand).
+#[pyclass(name = "SubsystemEnergy")]
+struct PySubsystemEnergy {
+    inner: binding::SubsystemEnergy,
+}
+
+#[pymethods]
+impl PySubsystemEnergy {
+    #[getter]
+    fn mm(&self) -> f64 {
+        self.inner.mm
+    }
+    #[getter]
+    fn polar(&self) -> f64 {
+        self.inner.polar
+    }
+    #[getter]
+    fn sa(&self) -> f64 {
+        self.inner.sa
+    }
+    fn total(&self) -> f64 {
+        self.inner.total()
+    }
+}
+
+/// Per-subsystem trajectory summary for 3-trajectory MM-PBSA/GBSA (energies in kcal/mol).
+#[pyclass(name = "SubsystemTrajectoryResult")]
+struct PySubsystemTrajectoryResult {
+    inner: binding::SubsystemTrajectoryResult,
+}
+
+#[pymethods]
+impl PySubsystemTrajectoryResult {
+    #[getter]
+    fn frames(&self) -> Vec<PySubsystemEnergy> {
+        self.inner
+            .frames
+            .iter()
+            .map(|f| PySubsystemEnergy { inner: f.clone() })
+            .collect()
+    }
+    #[getter]
+    fn mean_mm(&self) -> f64 {
+        self.inner.mean_mm
+    }
+    #[getter]
+    fn mean_polar(&self) -> f64 {
+        self.inner.mean_polar
+    }
+    #[getter]
+    fn mean_sa(&self) -> f64 {
+        self.inner.mean_sa
+    }
+    #[getter]
+    fn mean_total(&self) -> f64 {
+        self.inner.mean_total
+    }
+    #[getter]
+    fn std_mm(&self) -> f64 {
+        self.inner.std_mm
+    }
+    #[getter]
+    fn std_polar(&self) -> f64 {
+        self.inner.std_polar
+    }
+    #[getter]
+    fn std_sa(&self) -> f64 {
+        self.inner.std_sa
+    }
+    #[getter]
+    fn std_total(&self) -> f64 {
+        self.inner.std_total
+    }
+    #[getter]
+    fn sem_mm(&self) -> f64 {
+        self.inner.sem_mm
+    }
+    #[getter]
+    fn sem_polar(&self) -> f64 {
+        self.inner.sem_polar
+    }
+    #[getter]
+    fn sem_sa(&self) -> f64 {
+        self.inner.sem_sa
+    }
+    #[getter]
+    fn sem_total(&self) -> f64 {
+        self.inner.sem_total
+    }
+    fn last_frame_coords<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        coords_to_array2(&self.inner.last_frame_coords).to_pyarray(py)
+    }
+}
+
+/// Result of a 3-trajectory MM-PBSA/GBSA binding free energy calculation (energies in kcal/mol).
+#[pyclass(name = "ThreeTrajectoryBindingResult")]
+struct PyThreeTrajectoryBindingResult {
+    inner: binding::ThreeTrajectoryBindingResult,
+}
+
+#[pymethods]
+impl PyThreeTrajectoryBindingResult {
+    #[getter]
+    fn complex(&self) -> PySubsystemTrajectoryResult {
+        PySubsystemTrajectoryResult {
+            inner: self.inner.complex.clone(),
+        }
+    }
+    #[getter]
+    fn receptor(&self) -> PySubsystemTrajectoryResult {
+        PySubsystemTrajectoryResult {
+            inner: self.inner.receptor.clone(),
+        }
+    }
+    #[getter]
+    fn ligand(&self) -> PySubsystemTrajectoryResult {
+        PySubsystemTrajectoryResult {
+            inner: self.inner.ligand.clone(),
+        }
+    }
+    #[getter]
+    fn mean_delta_mm(&self) -> f64 {
+        self.inner.mean_delta_mm
+    }
+    #[getter]
+    fn mean_delta_polar(&self) -> f64 {
+        self.inner.mean_delta_polar
+    }
+    #[getter]
+    fn mean_delta_sa(&self) -> f64 {
+        self.inner.mean_delta_sa
+    }
+    #[getter]
+    fn mean_delta_total(&self) -> f64 {
+        self.inner.mean_delta_total
+    }
+    #[getter]
+    fn std_delta_mm(&self) -> f64 {
+        self.inner.std_delta_mm
+    }
+    #[getter]
+    fn std_delta_polar(&self) -> f64 {
+        self.inner.std_delta_polar
+    }
+    #[getter]
+    fn std_delta_sa(&self) -> f64 {
+        self.inner.std_delta_sa
+    }
+    #[getter]
+    fn std_delta_total(&self) -> f64 {
+        self.inner.std_delta_total
+    }
+    #[getter]
+    fn sem_delta_mm(&self) -> f64 {
+        self.inner.sem_delta_mm
+    }
+    #[getter]
+    fn sem_delta_polar(&self) -> f64 {
+        self.inner.sem_delta_polar
+    }
+    #[getter]
+    fn sem_delta_sa(&self) -> f64 {
+        self.inner.sem_delta_sa
+    }
+    #[getter]
+    fn sem_delta_total(&self) -> f64 {
+        self.inner.sem_delta_total
+    }
+}
+
+/// Result of an in-memory alanine scanning calculation (energies in kcal/mol).
+#[pyclass(name = "AlanineScanResult")]
+struct PyAlanineScanResult {
+    inner: alanine_scan::AlanineScanResult,
+}
+
+#[pymethods]
+impl PyAlanineScanResult {
+    #[getter]
+    fn residue_index(&self) -> usize {
+        self.inner.residue_index
+    }
+    #[getter]
+    fn original_residue(&self) -> &str {
+        &self.inner.original_residue
+    }
+    #[getter]
+    fn mutant_residue(&self) -> &str {
+        &self.inner.mutant_residue
+    }
+    #[getter]
+    fn wild_type(&self) -> PyBindingResult {
+        PyBindingResult {
+            inner: self.inner.wild_type.clone(),
+        }
+    }
+    #[getter]
+    fn mutant(&self) -> PyBindingResult {
+        PyBindingResult {
+            inner: self.inner.mutant.clone(),
+        }
+    }
+    #[getter]
+    fn delta_delta_mm(&self) -> f64 {
+        self.inner.delta_delta_mm
+    }
+    #[getter]
+    fn delta_delta_polar(&self) -> f64 {
+        self.inner.delta_delta_polar
+    }
+    #[getter]
+    fn delta_delta_sa(&self) -> f64 {
+        self.inner.delta_delta_sa
+    }
+    #[getter]
+    fn delta_delta_total(&self) -> f64 {
+        self.inner.delta_delta_total
+    }
+    #[getter]
+    fn std_delta_delta_total(&self) -> f64 {
+        self.inner.std_delta_delta_total
+    }
+    #[getter]
+    fn sem_delta_delta_total(&self) -> f64 {
+        self.inner.sem_delta_delta_total
     }
 }
 
@@ -1874,9 +2224,9 @@ fn compute_binding_energy_single_frame_py(
     Ok(PyFrameEnergy { inner })
 }
 
-/// Decompose single-frame MM-GBSA binding energy (kcal/mol) per residue for `coords` in Å.
+/// Decompose single-frame MM-GBSA or MM-PBSA binding energy (kcal/mol) per residue for `coords` in Å.
 #[pyfunction]
-#[pyo3(name = "decompose_binding_energy", signature = (topology, coords, receptor_residues=None, ligand_residues=None, gb_params=None, sa_params=None, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false))]
+#[pyo3(name = "decompose_binding_energy", signature = (topology, coords, receptor_residues=None, ligand_residues=None, gb_params=None, pb_params=None, sa_params=None, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false))]
 fn decompose_binding_energy_py(
     py: Python<'_>,
     topology: &PyTopology,
@@ -1884,6 +2234,7 @@ fn decompose_binding_energy_py(
     receptor_residues: Option<&Bound<'_, PyAny>>,
     ligand_residues: Option<&Bound<'_, PyAny>>,
     gb_params: Option<&PyGbParams>,
+    pb_params: Option<&PyPbParams>,
     sa_params: Option<&PySaParams>,
     receptor_selection: Option<&Bound<'_, PyAny>>,
     ligand_selection: Option<&Bound<'_, PyAny>>,
@@ -1892,20 +2243,238 @@ fn decompose_binding_energy_py(
     let coords_vec = array2_to_coords(&coords.as_array());
     let rec_target = extract_partner_target(receptor_residues, receptor_selection, "receptor")?;
     let lig_target = extract_partner_target(ligand_residues, ligand_selection, "ligand")?;
-    let gb = gb_params.map(|p| p.inner.clone()).unwrap_or_default();
+    let solvation = build_solvation_method(gb_params, pb_params);
     let sa = sa_params.map(|p| p.inner.clone()).unwrap_or_default();
     let inner = decomposition::decompose_binding_energy_selections(
         &topology.inner,
         &coords_vec,
         &rec_target,
         &lig_target,
-        &gb,
+        solvation,
         &sa,
         allow_covalent_cuts,
     )
     .map_err(|e| PyValueError::new_err(e.to_string()))?;
     emit_py_warnings(py, &inner.warnings)?;
     Ok(PyDecompositionResult { inner })
+}
+
+fn extract_topology_arg(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Topology> {
+    if let Ok(t) = obj.extract::<PyRef<PyTopology>>() {
+        Ok(t.inner.clone())
+    } else if let Ok(path) = obj.extract::<&str>() {
+        parse_prmtop(path).map_err(PyIOError::new_err)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "{name} must be an AmberTopology object or a path string"
+        )))
+    }
+}
+
+fn extract_single_residue_target(obj: &Bound<'_, PyAny>) -> PyResult<SubsetSelection> {
+    if let Ok(idx) = obj.extract::<usize>() {
+        Ok(SubsetSelection::Residues(vec![idx]))
+    } else if let Some(target) = extract_selection_or_expr(obj) {
+        Ok(target)
+    } else {
+        Ok(SubsetSelection::Residues(extract_usize_vec(
+            obj,
+            "target_residue",
+        )?))
+    }
+}
+
+/// Compute 3-trajectory MM-PBSA/GBSA binding energy (kcal/mol) from independent
+/// complex, receptor, and ligand topologies and trajectories.
+#[pyfunction]
+#[pyo3(name = "compute_binding_energy_three_trajectory", signature = (complex_topology, complex_trajectory, receptor_topology, receptor_trajectory, ligand_topology, ligand_trajectory, gb_params=None, pb_params=None, sa_params=None, trajectory_format=None, has_box=false, stride=1, start_frame=0, end_frame=None, complex_selection=None, receptor_selection=None, ligand_selection=None))]
+fn compute_binding_energy_three_trajectory_py(
+    py: Python<'_>,
+    complex_topology: &Bound<'_, PyAny>,
+    complex_trajectory: &str,
+    receptor_topology: &Bound<'_, PyAny>,
+    receptor_trajectory: &str,
+    ligand_topology: &Bound<'_, PyAny>,
+    ligand_trajectory: &str,
+    gb_params: Option<&PyGbParams>,
+    pb_params: Option<&PyPbParams>,
+    sa_params: Option<&PySaParams>,
+    trajectory_format: Option<&str>,
+    has_box: bool,
+    stride: usize,
+    start_frame: usize,
+    end_frame: Option<usize>,
+    complex_selection: Option<&Bound<'_, PyAny>>,
+    receptor_selection: Option<&Bound<'_, PyAny>>,
+    ligand_selection: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyThreeTrajectoryBindingResult> {
+    let com_top = extract_topology_arg(complex_topology, "complex_topology")?;
+    let rec_top = extract_topology_arg(receptor_topology, "receptor_topology")?;
+    let lig_top = extract_topology_arg(ligand_topology, "ligand_topology")?;
+
+    let range = FrameRange {
+        start: start_frame,
+        end: end_frame,
+        stride,
+    };
+    let make_opts = |path: &str| -> PyResult<TrajectoryOptions> {
+        let format =
+            TrajectoryFormat::resolve(std::path::Path::new(path), trajectory_format, has_box)
+                .map_err(PyValueError::new_err)?;
+        Ok(TrajectoryOptions { format, range })
+    };
+
+    let mut com_in = SubsystemTrajectoryInput::new(
+        &com_top,
+        std::path::Path::new(complex_trajectory),
+        make_opts(complex_trajectory)?,
+    );
+    if let Some(sel) = extract_optional_subset_selection(complex_selection, None)? {
+        com_in = com_in.with_selection(sel);
+    }
+
+    let mut rec_in = SubsystemTrajectoryInput::new(
+        &rec_top,
+        std::path::Path::new(receptor_trajectory),
+        make_opts(receptor_trajectory)?,
+    );
+    if let Some(sel) = extract_optional_subset_selection(receptor_selection, None)? {
+        rec_in = rec_in.with_selection(sel);
+    }
+
+    let mut lig_in = SubsystemTrajectoryInput::new(
+        &lig_top,
+        std::path::Path::new(ligand_trajectory),
+        make_opts(ligand_trajectory)?,
+    );
+    if let Some(sel) = extract_optional_subset_selection(ligand_selection, None)? {
+        lig_in = lig_in.with_selection(sel);
+    }
+
+    let spec = ThreeTrajectorySpec {
+        solvation_method: build_solvation_method(gb_params, pb_params),
+        sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
+    };
+    let inner = binding::compute_binding_energy_three_trajectory(&com_in, &rec_in, &lig_in, &spec)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    emit_py_warnings(py, &inner.complex.warnings)?;
+    emit_py_warnings(py, &inner.receptor.warnings)?;
+    emit_py_warnings(py, &inner.ligand.warnings)?;
+    Ok(PyThreeTrajectoryBindingResult { inner })
+}
+
+/// Run in-memory alanine scanning over a trajectory file (energies in kcal/mol).
+#[pyfunction]
+#[pyo3(name = "compute_alanine_scan", signature = (topology, trajectory_path, target_residue, receptor_residues=None, ligand_residues=None, gb_params=None, pb_params=None, sa_params=None, trajectory_format=None, has_box=false, stride=1, start_frame=0, end_frame=None, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false, mutant_topology=None))]
+fn compute_alanine_scan_py(
+    py: Python<'_>,
+    topology: &Bound<'_, PyAny>,
+    trajectory_path: &str,
+    target_residue: &Bound<'_, PyAny>,
+    receptor_residues: Option<&Bound<'_, PyAny>>,
+    ligand_residues: Option<&Bound<'_, PyAny>>,
+    gb_params: Option<&PyGbParams>,
+    pb_params: Option<&PyPbParams>,
+    sa_params: Option<&PySaParams>,
+    trajectory_format: Option<&str>,
+    has_box: bool,
+    stride: usize,
+    start_frame: usize,
+    end_frame: Option<usize>,
+    receptor_selection: Option<&Bound<'_, PyAny>>,
+    ligand_selection: Option<&Bound<'_, PyAny>>,
+    allow_covalent_cuts: bool,
+    mutant_topology: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyAlanineScanResult> {
+    let topo = extract_topology_arg(topology, "topology")?;
+    let mut_topo = match mutant_topology {
+        Some(obj) => Some(extract_topology_arg(obj, "mutant_topology")?),
+        None => None,
+    };
+    let target = extract_single_residue_target(target_residue)?;
+    let spec = BindingSpec {
+        receptor: extract_partner_target(receptor_residues, receptor_selection, "receptor")?,
+        ligand: extract_partner_target(ligand_residues, ligand_selection, "ligand")?,
+        allow_covalent_cuts,
+        solvation_method: build_solvation_method(gb_params, pb_params),
+        sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
+    };
+    let format = TrajectoryFormat::resolve(
+        std::path::Path::new(trajectory_path),
+        trajectory_format,
+        has_box,
+    )
+    .map_err(PyValueError::new_err)?;
+    let traj_opts = TrajectoryOptions {
+        format,
+        range: FrameRange {
+            start: start_frame,
+            end: end_frame,
+            stride,
+        },
+    };
+    let opts = AlanineScanOptions {
+        mutant_topology: mut_topo.as_ref(),
+    };
+    let inner = alanine_scan::compute_alanine_scan(
+        &topo,
+        std::path::Path::new(trajectory_path),
+        &target,
+        &spec,
+        &traj_opts,
+        &opts,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    emit_py_warnings(py, &inner.wild_type.warnings)?;
+    emit_py_warnings(py, &inner.mutant.warnings)?;
+    Ok(PyAlanineScanResult { inner })
+}
+
+/// Run in-memory alanine scanning on a single coordinate frame (coords in Å, energies in kcal/mol).
+#[pyfunction]
+#[pyo3(name = "compute_alanine_scan_single_frame", signature = (topology, coords, target_residue, receptor_residues=None, ligand_residues=None, gb_params=None, pb_params=None, sa_params=None, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false, mutant_topology=None))]
+fn compute_alanine_scan_single_frame_py(
+    py: Python<'_>,
+    topology: &PyTopology,
+    coords: PyReadonlyArray2<f64>,
+    target_residue: &Bound<'_, PyAny>,
+    receptor_residues: Option<&Bound<'_, PyAny>>,
+    ligand_residues: Option<&Bound<'_, PyAny>>,
+    gb_params: Option<&PyGbParams>,
+    pb_params: Option<&PyPbParams>,
+    sa_params: Option<&PySaParams>,
+    receptor_selection: Option<&Bound<'_, PyAny>>,
+    ligand_selection: Option<&Bound<'_, PyAny>>,
+    allow_covalent_cuts: bool,
+    mutant_topology: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyAlanineScanResult> {
+    let coords_vec = array2_to_coords(&coords.as_array());
+    let mut_topo = match mutant_topology {
+        Some(obj) => Some(extract_topology_arg(obj, "mutant_topology")?),
+        None => None,
+    };
+    let target = extract_single_residue_target(target_residue)?;
+    let spec = BindingSpec {
+        receptor: extract_partner_target(receptor_residues, receptor_selection, "receptor")?,
+        ligand: extract_partner_target(ligand_residues, ligand_selection, "ligand")?,
+        allow_covalent_cuts,
+        solvation_method: build_solvation_method(gb_params, pb_params),
+        sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
+    };
+    let opts = AlanineScanOptions {
+        mutant_topology: mut_topo.as_ref(),
+    };
+    let inner = alanine_scan::compute_alanine_scan_single_frame(
+        &topology.inner,
+        &coords_vec,
+        &target,
+        &spec,
+        &opts,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    emit_py_warnings(py, &inner.wild_type.warnings)?;
+    emit_py_warnings(py, &inner.mutant.warnings)?;
+    Ok(PyAlanineScanResult { inner })
 }
 
 /// Estimate `-TΔS` (kcal/mol) via interaction entropy from `FrameEnergy` samples at `temperature` (K).
@@ -2401,12 +2970,112 @@ impl PySystem {
         coords_to_array2(&self.inner.positions()).to_pyarray(py)
     }
 
+    /// Add an explicit covalent bond between two 0-based global atom indices.
+    fn add_bond(&mut self, atom1: usize, atom2: usize) -> PyResult<()> {
+        self.inner
+            .add_bond_checked(atom1, atom2)
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Add an explicit covalent bond between two atoms specified by 0-based
+    /// residue index and atom name.
+    fn add_bond_by_name(
+        &mut self,
+        res1: usize,
+        atom1: &str,
+        res2: usize,
+        atom2: &str,
+    ) -> PyResult<()> {
+        self.inner
+            .add_bond_by_name(res1, atom1, res2, atom2)
+            .map_err(PyValueError::new_err)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "<System: {} atoms, {} residues, charge={:.2}>",
             self.inner.n_atoms(),
             self.inner.n_residues(),
             self.inner.total_charge()
+        )
+    }
+}
+
+/// In-memory AMBER residue template (`.lib` / `.off`).
+#[pyclass(name = "ResidueTemplate")]
+#[derive(Clone)]
+struct PyResidueTemplate {
+    inner: rst_core::forcefield::residue_lib::ResidueTemplate,
+}
+
+#[pymethods]
+impl PyResidueTemplate {
+    /// Residue template name (e.g. `"COV"`, `"MSE"`).
+    #[getter]
+    fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    /// Number of atoms in the template.
+    #[getter]
+    fn n_atoms(&self) -> usize {
+        self.inner.atoms.len()
+    }
+
+    /// Atom names in template order.
+    #[getter]
+    fn atom_names(&self) -> Vec<String> {
+        self.inner.atoms.iter().map(|a| a.name.clone()).collect()
+    }
+
+    /// Force-field atom types in template order.
+    #[getter]
+    fn atom_types(&self) -> Vec<String> {
+        self.inner
+            .atoms
+            .iter()
+            .map(|a| a.atom_type.clone())
+            .collect()
+    }
+
+    /// Partial charges in elementary charge units (`e`).
+    #[getter]
+    fn charges<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        let q: Vec<f64> = self.inner.atoms.iter().map(|a| a.charge).collect();
+        q.to_pyarray(py)
+    }
+
+    /// 0-based index of the polymer head attachment atom, if any.
+    #[getter]
+    fn head_atom(&self) -> Option<usize> {
+        self.inner.head_atom
+    }
+
+    /// 0-based index of the polymer tail attachment atom, if any.
+    #[getter]
+    fn tail_atom(&self) -> Option<usize> {
+        self.inner.tail_atom
+    }
+
+    /// Format this template in AMBER `.lib` / `.off` text format.
+    fn to_lib_string(&self) -> String {
+        rst_core::forcefield::residue_lib::format_lib(&[&self.inner])
+    }
+
+    /// Write this template to an AMBER `.lib` / `.off` file on disk.
+    fn write_lib(&self, path: &str) -> PyResult<()> {
+        rst_core::forcefield::residue_lib::write_lib_file(
+            &[&self.inner],
+            std::path::Path::new(path),
+        )
+        .map_err(PyIOError::new_err)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ResidueTemplate(name='{}', n_atoms={})",
+            self.inner.name,
+            self.inner.atoms.len()
         )
     }
 }
@@ -2429,6 +3098,44 @@ impl PySystem {
 /// builder.add_ions(system, "Na+", count="neutralize")
 /// builder.write_amber(system, "system.prmtop", "system.inpcrd")
 /// ```
+/// Invoke a `SystemBuilder` loader with an optional Python residue-renaming callback.
+fn load_with_optional_renamer(
+    residue_renamer: Option<&Bound<'_, PyAny>>,
+    load_plain: impl FnOnce() -> Result<rst_tleap::System, String>,
+    load_with_hook: impl FnOnce(
+        &mut dyn FnMut(char, i32, &str) -> Option<String>,
+    ) -> Result<rst_tleap::System, String>,
+) -> PyResult<rst_tleap::System> {
+    if let Some(cb) = residue_renamer {
+        if !cb.is_callable() {
+            return Err(PyTypeError::new_err("residue_renamer must be callable"));
+        }
+        let mut py_err: Option<PyErr> = None;
+        let mut hook = |chain: char, seq: i32, name: &str| {
+            if py_err.is_some() {
+                return None;
+            }
+            match cb
+                .call1((chain.to_string(), seq, name))
+                .and_then(|v| v.extract::<Option<String>>())
+            {
+                Ok(opt) => opt,
+                Err(e) => {
+                    py_err = Some(e);
+                    None
+                }
+            }
+        };
+        let res = load_with_hook(&mut hook);
+        if let Some(err) = py_err {
+            return Err(err);
+        }
+        res.map_err(PyIOError::new_err)
+    } else {
+        load_plain().map_err(PyIOError::new_err)
+    }
+}
+
 #[pyclass(name = "SystemBuilder")]
 struct PySystemBuilder {
     inner: rst_tleap::SystemBuilder,
@@ -2453,6 +3160,46 @@ impl PySystemBuilder {
         Ok(())
     }
 
+    /// Load the ff14SB protein force field.
+    fn load_protein_ff14sb(&mut self) -> PyResult<()> {
+        self.inner
+            .load_protein_ff14sb()
+            .map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
+    /// Load phosphorylated amino acid parameters (`phosaa19SB`).
+    fn load_phosaa19sb(&mut self) -> PyResult<()> {
+        self.inner
+            .load_phosaa19sb()
+            .map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
+    /// Load the DNA.OL15 nucleic acid force field.
+    fn load_dna_ol15(&mut self) -> PyResult<()> {
+        self.inner.load_dna_ol15().map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
+    /// Load the DNA.OL21 nucleic acid force field.
+    fn load_dna_ol21(&mut self) -> PyResult<()> {
+        self.inner.load_dna_ol21().map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
+    /// Load the RNA.OL3 nucleic acid force field.
+    fn load_rna_ol3(&mut self) -> PyResult<()> {
+        self.inner.load_rna_ol3().map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
+    /// Load the RNA.Shaw nucleic acid force field.
+    fn load_rna_shaw(&mut self) -> PyResult<()> {
+        self.inner.load_rna_shaw().map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
     /// Load the Lipid21 force field.
     fn load_lipid21(&mut self) -> PyResult<()> {
         self.inner.load_lipid21().map_err(PyValueError::new_err)?;
@@ -2471,12 +3218,34 @@ impl PySystemBuilder {
         Ok(())
     }
 
+    /// Load the TIP3P water model and associated Joung–Cheatham / Li–Merz ion parameters.
+    fn load_water_tip3p(&mut self) -> PyResult<()> {
+        self.inner
+            .load_water_tip3p()
+            .map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
+    /// Active water model name (`"opc"`, `"tip3p"`, or `None`).
+    #[getter]
+    fn water_model(&self) -> Option<&'static str> {
+        self.inner.water_model().map(|m| match m {
+            rst_tleap::WaterModel::Opc => "opc",
+            rst_tleap::WaterModel::Tip3p => "tip3p",
+        })
+    }
+
     /// Load a custom `.lib` or `.off` residue library file from disk.
     fn load_custom_lib(&mut self, path: &str) -> PyResult<()> {
         self.inner
             .load_custom_lib(std::path::Path::new(path))
             .map_err(PyIOError::new_err)?;
         Ok(())
+    }
+
+    /// Register an in-memory `ResidueTemplate` directly on this builder.
+    fn register_residue_template(&mut self, template: &PyResidueTemplate) {
+        self.inner.register_residue_template(template.inner.clone());
     }
 
     /// Load a custom `frcmod` parameter modification file from disk.
@@ -2487,14 +3256,40 @@ impl PySystemBuilder {
         Ok(())
     }
 
+    /// Set the Born radii set assigned during parameterization (default: `BornRadiiSet.Mbondi`).
+    fn set_born_radii(&mut self, radius_set: PyBornRadiiSet) {
+        self.inner.set_born_radii(radius_set.to_rust());
+    }
+
+    /// Whether automatic disulfide detection (`SSBOND` / `SG`–`SG < 2.5 Å`) is enabled.
+    #[getter]
+    fn auto_detect_disulfides(&self) -> bool {
+        self.inner.auto_detect_disulfides()
+    }
+
+    /// Enable or disable automatic disulfide detection on `load_pdb` / `load_mmcif` (default: `True`).
+    fn set_auto_detect_disulfides(&mut self, enabled: bool) {
+        self.inner.set_auto_detect_disulfides(enabled);
+    }
+
     // -- Structure loading --
 
     /// Load a PDB file and return a System.
-    fn load_pdb(&self, path: &str) -> PyResult<PySystem> {
-        let system = self
-            .inner
-            .load_pdb(std::path::Path::new(path))
-            .map_err(PyIOError::new_err)?;
+    ///
+    /// Optional `residue_renamer` callable `(chain_id: str, res_seq: int, res_name: str) -> str | None`
+    /// overrides residue names before disulfide detection and template matching.
+    #[pyo3(signature = (path, residue_renamer=None))]
+    fn load_pdb(
+        &self,
+        path: &str,
+        residue_renamer: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PySystem> {
+        let p = std::path::Path::new(path);
+        let system = load_with_optional_renamer(
+            residue_renamer,
+            || self.inner.load_pdb(p),
+            |hook| self.inner.load_pdb_with_renamer(p, hook),
+        )?;
         Ok(PySystem { inner: system })
     }
 
@@ -2508,40 +3303,87 @@ impl PySystemBuilder {
     }
 
     /// Load an mmCIF file and return a System.
-    fn load_mmcif(&self, path: &str) -> PyResult<PySystem> {
-        let system = self
-            .inner
-            .load_mmcif(std::path::Path::new(path))
-            .map_err(PyIOError::new_err)?;
+    ///
+    /// Optional `residue_renamer` callable `(chain_id: str, res_seq: int, res_name: str) -> str | None`
+    /// overrides residue names before disulfide detection and template matching.
+    #[pyo3(signature = (path, residue_renamer=None))]
+    fn load_mmcif(
+        &self,
+        path: &str,
+        residue_renamer: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PySystem> {
+        let p = std::path::Path::new(path);
+        let system = load_with_optional_renamer(
+            residue_renamer,
+            || self.inner.load_mmcif(p),
+            |hook| self.inner.load_mmcif_with_renamer(p, hook),
+        )?;
         Ok(PySystem { inner: system })
     }
 
     /// Load a ligand file (SDF or mol2) and parameterize it with GAFF2.
     ///
     /// Runs the antechamber pipeline internally to assign GAFF2 atom types
-    /// and partial charges ("am1bcc" default or "gasteiger"), then returns
+    /// and partial charges ("am1bcc" default or "gasteiger"), optionally
+    /// auto-applies Empirical parameter fallback (`parmchk2`), and returns
     /// a System ready for simulation.
     ///
     /// # Arguments
     /// * `path` - Path to the input file (.sdf, .mol, or .mol2).
     /// * `net_charge` - Net molecular charge (default 0).
     /// * `charge_method` - Charge method: "am1bcc" (default) or "gasteiger" (`None` uses default).
-    #[pyo3(signature = (path, net_charge=0, charge_method="am1bcc"))]
+    /// * `optimize_geometry` - Optimize ligand geometry with AM1 before AM1-BCC charges (default True).
+    /// * `auto_fallback` - Automatically apply Empirical parameter fallback (default True).
+    /// * `allow_attn` - Allow unresolved `ATTN, need revision` terms instead of failing fast (default False).
+    #[pyo3(signature = (path, net_charge=0, charge_method="am1bcc", optimize_geometry=true, auto_fallback=true, allow_attn=false))]
     fn load_ligand(
-        &self,
+        &mut self,
         path: &str,
         net_charge: i32,
         charge_method: Option<&str>,
+        optimize_geometry: bool,
+        auto_fallback: bool,
+        allow_attn: bool,
     ) -> PyResult<PySystem> {
-        let method: Option<rst_tleap::ChargeMethod> = charge_method
-            .map(str::parse)
-            .transpose()
-            .map_err(PyValueError::new_err)?;
+        let method = match charge_method {
+            Some(s) => s.parse().map_err(PyValueError::new_err)?,
+            None => rst_tleap::ChargeMethod::Am1Bcc,
+        };
+        let options = rst_tleap::LigandOptions {
+            net_charge,
+            charge_method: method,
+            optimize_geometry,
+            auto_fallback,
+            allow_attn,
+        };
         let system = self
             .inner
-            .load_ligand(std::path::Path::new(path), net_charge, method)
+            .load_ligand_with_options(std::path::Path::new(path), &options)
             .map_err(PyValueError::new_err)?;
         Ok(PySystem { inner: system })
+    }
+
+    /// Add an explicit covalent bond between two 0-based global atom indices
+    /// (matching `tleap`'s `bond` command).
+    fn add_bond(&self, system: &mut PySystem, atom1: usize, atom2: usize) -> PyResult<()> {
+        self.inner
+            .add_bond(&mut system.inner, atom1, atom2)
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Add an explicit covalent bond between two atoms identified by 0-based
+    /// residue index and atom name.
+    fn add_bond_by_name(
+        &self,
+        system: &mut PySystem,
+        res1: usize,
+        atom1: &str,
+        res2: usize,
+        atom2: &str,
+    ) -> PyResult<()> {
+        self.inner
+            .add_bond_by_name(&mut system.inner, res1, atom1, res2, atom2)
+            .map_err(PyValueError::new_err)
     }
 
     /// Combine multiple systems into one.
@@ -2739,6 +3581,7 @@ impl PyMinimizeConfig {
         restraint_weight=None,
         initial_step_size=None,
         restraint_mask=None,
+        gb_params=None,
     ))]
     fn new(
         max_cycles: Option<usize>,
@@ -2749,6 +3592,7 @@ impl PyMinimizeConfig {
         restraint_weight: Option<f64>,
         initial_step_size: Option<f64>,
         restraint_mask: Option<String>,
+        gb_params: Option<&PyGbParams>,
     ) -> PyResult<Self> {
         let restraints_sel = match (restraints, restraint_mask) {
             (Some(_), Some(_)) => {
@@ -2781,6 +3625,7 @@ impl PyMinimizeConfig {
         if let Some(v) = initial_step_size {
             config.initial_step_size = v;
         }
+        config.gb_params = gb_params.map(|p| p.inner.clone());
         Ok(PyMinimizeConfig { inner: config })
     }
 
@@ -2832,6 +3677,13 @@ impl PyMinimizeConfig {
     #[getter]
     fn initial_step_size(&self) -> f64 {
         self.inner.initial_step_size
+    }
+    #[getter]
+    fn gb_params(&self) -> Option<PyGbParams> {
+        self.inner
+            .gb_params
+            .clone()
+            .map(|inner| PyGbParams { inner })
     }
 
     fn __repr__(&self) -> String {
@@ -2891,6 +3743,10 @@ impl PyEnergyComponents {
     #[getter]
     fn elec_14(&self) -> f64 {
         self.inner.elec_14
+    }
+    #[getter]
+    fn gb(&self) -> f64 {
+        self.inner.gb
     }
     #[getter]
     fn restraint(&self) -> f64 {
@@ -3127,6 +3983,7 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGbModel>()?;
     m.add_class::<PyGbParams>()?;
     m.add_class::<PyPbParams>()?;
+    m.add_class::<PyNonpolarModel>()?;
     m.add_class::<PySaParams>()?;
     m.add_class::<PyPbEnergy>()?;
     m.add_class::<PyMmEnergy>()?;
@@ -3134,6 +3991,10 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySaEnergy>()?;
     m.add_class::<PyFrameEnergy>()?;
     m.add_class::<PyBindingResult>()?;
+    m.add_class::<PySubsystemEnergy>()?;
+    m.add_class::<PySubsystemTrajectoryResult>()?;
+    m.add_class::<PyThreeTrajectoryBindingResult>()?;
+    m.add_class::<PyAlanineScanResult>()?;
     m.add_class::<PyResidueContribution>()?;
     m.add_class::<PyDecompositionResult>()?;
     m.add_class::<PyEntropyEstimate>()?;
@@ -3144,6 +4005,12 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_pb_energy_py, m)?)?;
     m.add_function(wrap_pyfunction!(compute_binding_energy_py, m)?)?;
     m.add_function(wrap_pyfunction!(compute_binding_energy_single_frame_py, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        compute_binding_energy_three_trajectory_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(compute_alanine_scan_py, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_alanine_scan_single_frame_py, m)?)?;
     m.add_function(wrap_pyfunction!(decompose_binding_energy_py, m)?)?;
     m.add_function(wrap_pyfunction!(interaction_entropy_py, m)?)?;
     m.add_function(wrap_pyfunction!(quasi_harmonic_entropy_py, m)?)?;
@@ -3156,8 +4023,12 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_ipsae2_from_arrays_py, m)?)?;
 
     // tleap (System Builder)
+    m.add_class::<PyBornRadiiSet>()?;
+    m.add_class::<PyResidueTemplate>()?;
     m.add_class::<PySystem>()?;
     m.add_class::<PySystemBuilder>()?;
+    m.add_function(wrap_pyfunction!(prepare_residue_py, m)?)?;
+    m.add_function(wrap_pyfunction!(write_lib_py, m)?)?;
 
     // Minimize
     m.add_class::<PyMinimizeConfig>()?;
@@ -3167,8 +4038,14 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(minimize_topology_py, m)?)?;
 
     // Antechamber / AM1
+    m.add_class::<PyEstimatedTerm>()?;
+    m.add_class::<PyParmchk2Result>()?;
+    m.add_class::<PyAm1OptResult>()?;
     m.add_function(wrap_pyfunction!(parameterize_ligand_py, m)?)?;
+    m.add_function(wrap_pyfunction!(parmchk2_py, m)?)?;
     m.add_function(wrap_pyfunction!(compute_am1_charges_py, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_am1_gradient_py, m)?)?;
+    m.add_function(wrap_pyfunction!(optimize_am1_geometry_py, m)?)?;
 
     Ok(())
 }
@@ -3188,17 +4065,20 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// * `output_path` - Path for the output mol2 file.
 /// * `net_charge` - Net molecular charge (default 0).
 /// * `charge_method` - Charge method: "am1bcc" (default) or "gasteiger".
+/// * `optimize_geometry` - Optimize ligand geometry with AM1 before AM1-BCC charges (default True).
 #[pyfunction]
-#[pyo3(name = "parameterize_ligand", signature = (input_path, output_path, net_charge=0, charge_method="am1bcc"))]
+#[pyo3(name = "parameterize_ligand", signature = (input_path, output_path, net_charge=0, charge_method="am1bcc", optimize_geometry=true))]
 fn parameterize_ligand_py(
     input_path: &str,
     output_path: &str,
     net_charge: i32,
     charge_method: &str,
+    optimize_geometry: bool,
 ) -> PyResult<()> {
     let config = rst_antechamber::AntechamberConfig {
         net_charge,
         charge_method: charge_method.parse().map_err(PyValueError::new_err)?,
+        optimize_geometry,
     };
 
     rst_antechamber::parameterize_file_to_mol2(
@@ -3215,26 +4095,148 @@ fn parameterize_ligand_py(
     Ok(())
 }
 
-/// Compute AM1 Mulliken charges for a molecule.
-///
-/// # Arguments
-/// * `atomic_numbers` - Array of atomic numbers.
-/// * `coords` - Nx3 array of Cartesian coordinates in Angstroms.
-/// * `charge` - Net molecular charge (default 0).
-///
-/// # Returns
-/// Array of Mulliken partial charges.
+/// Prepare an in-memory `ResidueTemplate` from a parameterized `.mol2` file.
 #[pyfunction]
-#[pyo3(name = "compute_am1_charges", signature = (atomic_numbers, coords, charge=0))]
-fn compute_am1_charges_py<'py>(
-    py: Python<'py>,
-    atomic_numbers: PyReadonlyArray1<'py, i64>,
-    coords: PyReadonlyArray2<'py, f64>,
-    charge: i32,
-) -> PyResult<Bound<'py, PyArray1<f64>>> {
+#[pyo3(
+    name = "prepare_residue",
+    signature = (mol2_path, residue_name, head_atom=None, tail_atom=None, omit_atoms=None, net_charge=0.0)
+)]
+fn prepare_residue_py(
+    mol2_path: &str,
+    residue_name: &str,
+    head_atom: Option<String>,
+    tail_atom: Option<String>,
+    omit_atoms: Option<Vec<String>>,
+    net_charge: f64,
+) -> PyResult<PyResidueTemplate> {
+    let config = rst_antechamber::PrepareResidueConfig {
+        residue_name: residue_name.to_string(),
+        head_atom,
+        tail_atom,
+        omit_atoms: omit_atoms.unwrap_or_default(),
+        net_charge,
+    };
+    let inner =
+        rst_antechamber::prepare_residue_from_mol2_file(std::path::Path::new(mol2_path), &config)
+            .map_err(PyValueError::new_err)?;
+    Ok(PyResidueTemplate { inner })
+}
+
+/// Write one or more `ResidueTemplate` objects to an AMBER `.lib` / `.off` file.
+#[pyfunction]
+#[pyo3(name = "write_lib")]
+fn write_lib_py(templates: Vec<PyRef<'_, PyResidueTemplate>>, path: &str) -> PyResult<()> {
+    let refs: Vec<&rst_core::forcefield::residue_lib::ResidueTemplate> =
+        templates.iter().map(|t| &t.inner).collect();
+    rst_core::forcefield::residue_lib::write_lib_file(&refs, std::path::Path::new(path))
+        .map_err(PyIOError::new_err)
+}
+
+/// Provenance and penalty score for a single estimated parameter term.
+#[pyclass(name = "EstimatedTerm")]
+#[derive(Clone)]
+struct PyEstimatedTerm {
+    #[pyo3(get)]
+    kind: String,
+    #[pyo3(get)]
+    atom_types: Vec<String>,
+    #[pyo3(get)]
+    penalty: f64,
+    #[pyo3(get)]
+    source: String,
+    #[pyo3(get)]
+    attn: bool,
+}
+
+#[pymethods]
+impl PyEstimatedTerm {
+    fn __repr__(&self) -> String {
+        format!(
+            "EstimatedTerm(kind={:?}, atom_types={:?}, penalty={:.1}, attn={})",
+            self.kind, self.atom_types, self.penalty, self.attn
+        )
+    }
+}
+
+/// Result of standalone Empirical parameter fallback (`parmchk2`).
+#[pyclass(name = "Parmchk2Result")]
+struct PyParmchk2Result {
+    inner: rst_antechamber::Parmchk2Result,
+}
+
+#[pymethods]
+impl PyParmchk2Result {
+    #[getter]
+    fn terms(&self) -> Vec<PyEstimatedTerm> {
+        self.inner
+            .terms
+            .iter()
+            .map(|t| PyEstimatedTerm {
+                kind: t.kind.to_string(),
+                atom_types: t.atom_types.clone(),
+                penalty: t.penalty,
+                source: t.source.clone(),
+                attn: t.attn,
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn has_attn(&self) -> bool {
+        self.inner.has_attn
+    }
+
+    #[getter]
+    fn max_penalty(&self) -> f64 {
+        self.inner.max_penalty
+    }
+
+    /// Format the estimated parameters as an AMBER `.frcmod` string.
+    fn to_frcmod_string(&self) -> String {
+        self.inner.to_frcmod_string()
+    }
+
+    /// Write the estimated parameters to an AMBER `.frcmod` file.
+    fn write_frcmod(&self, path: &str) -> PyResult<()> {
+        self.inner
+            .write_frcmod(std::path::Path::new(path))
+            .map_err(PyIOError::new_err)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Parmchk2Result(n_terms={}, has_attn={}, max_penalty={:.1})",
+            self.inner.terms.len(),
+            self.inner.has_attn,
+            self.inner.max_penalty
+        )
+    }
+}
+
+/// Run Empirical parameter fallback (`parmchk2`) on a GAFF2-typed `.mol2` file.
+#[pyfunction]
+#[pyo3(name = "parmchk2", signature = (input_path, output_path=None, allow_attn=false))]
+fn parmchk2_py(
+    input_path: &str,
+    output_path: Option<&str>,
+    allow_attn: bool,
+) -> PyResult<PyParmchk2Result> {
+    let cfg = rst_antechamber::Parmchk2Config { allow_attn };
+    let res = rst_antechamber::generate_frcmod_file(
+        std::path::Path::new(input_path),
+        output_path.map(std::path::Path::new),
+        &cfg,
+    )
+    .map_err(PyValueError::new_err)?;
+    Ok(PyParmchk2Result { inner: res })
+}
+
+fn extract_am1_inputs(
+    atomic_numbers: &PyReadonlyArray1<'_, i64>,
+    coords: &PyReadonlyArray2<'_, f64>,
+) -> PyResult<(Vec<u8>, Vec<[f64; 3]>)> {
     let an_view = atomic_numbers.as_array();
     let coord_view = coords.as_array();
-
     let n = an_view.len();
     if coord_view.shape()[0] != n || coord_view.shape()[1] != 3 {
         return Err(PyValueError::new_err(format!(
@@ -3244,13 +4246,132 @@ fn compute_am1_charges_py<'py>(
             coord_view.shape()[1]
         )));
     }
-
     let an: Vec<u8> = an_view.iter().map(|&x| x as u8).collect();
     let c: Vec<[f64; 3]> = (0..n)
         .map(|i| [coord_view[[i, 0]], coord_view[[i, 1]], coord_view[[i, 2]]])
         .collect();
+    Ok((an, c))
+}
 
+/// Compute AM1 Mulliken charges for a molecule.
+#[pyfunction]
+#[pyo3(name = "compute_am1_charges", signature = (atomic_numbers, coords, charge=0))]
+fn compute_am1_charges_py<'py>(
+    py: Python<'py>,
+    atomic_numbers: PyReadonlyArray1<'py, i64>,
+    coords: PyReadonlyArray2<'py, f64>,
+    charge: i32,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let (an, c) = extract_am1_inputs(&atomic_numbers, &coords)?;
     let charges = rst_am1::compute_am1_charges(&an, &c, charge).map_err(PyValueError::new_err)?;
-
     Ok(charges.to_pyarray(py))
+}
+
+fn vec3_to_pyarray2<'py>(
+    py: Python<'py>,
+    data: &[[f64; 3]],
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let n = data.len();
+    let mut flat = Vec::with_capacity(n * 3);
+    for v in data {
+        flat.extend_from_slice(v);
+    }
+    let arr = ndarray::Array2::from_shape_vec((n, 3), flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(arr.to_pyarray(py))
+}
+
+/// Compute analytical AM1 energy gradient in kcal/(mol * Angstrom).
+#[pyfunction]
+#[pyo3(name = "compute_am1_gradient", signature = (atomic_numbers, coords, charge=0))]
+fn compute_am1_gradient_py<'py>(
+    py: Python<'py>,
+    atomic_numbers: PyReadonlyArray1<'py, i64>,
+    coords: PyReadonlyArray2<'py, f64>,
+    charge: i32,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let (an, c) = extract_am1_inputs(&atomic_numbers, &coords)?;
+    let res =
+        rst_am1::compute_am1_gradient(&an, &c, charge, None).map_err(PyValueError::new_err)?;
+    vec3_to_pyarray2(py, &res.gradient_kcal)
+}
+
+/// Result of an AM1 L-BFGS geometry optimization.
+#[pyclass(name = "Am1OptResult")]
+struct PyAm1OptResult {
+    inner: rst_am1::Am1OptResult,
+}
+
+#[pymethods]
+impl PyAm1OptResult {
+    #[getter]
+    fn coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        vec3_to_pyarray2(py, &self.inner.coords)
+    }
+
+    #[getter]
+    fn charges<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.inner.scf.charges.to_pyarray(py)
+    }
+
+    #[getter]
+    fn gradient<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        vec3_to_pyarray2(py, &self.inner.gradient_kcal)
+    }
+
+    #[getter]
+    fn heat_of_formation(&self) -> f64 {
+        self.inner.scf.heat_of_formation
+    }
+
+    #[getter]
+    fn rms_gradient(&self) -> f64 {
+        self.inner.rms_gradient_kcal
+    }
+
+    #[getter]
+    fn max_gradient(&self) -> f64 {
+        self.inner.max_gradient_kcal
+    }
+
+    #[getter]
+    fn n_steps(&self) -> usize {
+        self.inner.n_steps
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Am1OptResult(converged={}, n_steps={}, rms_gradient={:.4}, heat_of_formation={:.3})",
+            self.inner.converged,
+            self.inner.n_steps,
+            self.inner.rms_gradient_kcal,
+            self.inner.scf.heat_of_formation
+        )
+    }
+}
+
+/// Optimize molecular geometry with AM1 using L-BFGS and analytical gradients.
+#[pyfunction]
+#[pyo3(name = "optimize_am1_geometry", signature = (atomic_numbers, coords, charge=0, max_steps=200, grad_rms_tol=0.05))]
+fn optimize_am1_geometry_py(
+    atomic_numbers: PyReadonlyArray1<'_, i64>,
+    coords: PyReadonlyArray2<'_, f64>,
+    charge: i32,
+    max_steps: usize,
+    grad_rms_tol: f64,
+) -> PyResult<PyAm1OptResult> {
+    let (an, c) = extract_am1_inputs(&atomic_numbers, &coords)?;
+    let cfg = rst_am1::Am1OptConfig {
+        max_steps,
+        grad_rms_tol,
+        ..Default::default()
+    };
+    let res = rst_am1::optimize_am1_geometry(&an, &c, charge, Some(cfg))
+        .map_err(PyValueError::new_err)?;
+    Ok(PyAm1OptResult { inner: res })
 }

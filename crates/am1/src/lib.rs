@@ -24,15 +24,19 @@
 
 pub(crate) mod charges;
 pub(crate) mod fock;
+pub(crate) mod gradient;
 pub(crate) mod hamiltonian;
 pub(crate) mod molecule;
 pub(crate) mod nuclear;
+pub(crate) mod optimize;
 pub(crate) mod overlap;
 pub(crate) mod params;
 pub(crate) mod scf;
 pub(crate) mod two_electron;
 
+pub use gradient::{compute_am1_gradient, Am1GradientResult};
 use molecule::Am1Molecule;
+pub use optimize::{optimize_am1_geometry, Am1OptConfig, Am1OptResult};
 pub use scf::{Am1Result, ScfConfig};
 
 /// Compute AM1 Mulliken charges for a molecule.

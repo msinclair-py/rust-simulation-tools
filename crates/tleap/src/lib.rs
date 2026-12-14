@@ -10,11 +10,13 @@
 pub mod builder;
 pub mod ions;
 pub mod parameterize;
+pub(crate) mod reconstruct;
 pub mod solvate;
 pub mod system;
 
-pub use builder::SystemBuilder;
+pub use builder::{LigandOptions, SystemBuilder, WaterModel};
 pub use ions::{IonConfig, IonCount};
 pub use rst_antechamber::ChargeMethod;
+pub use rst_core::topology::BornRadiiSet;
 pub use solvate::SolvateConfig;
 pub use system::System;

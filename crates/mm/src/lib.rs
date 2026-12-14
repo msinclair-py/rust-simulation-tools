@@ -14,6 +14,8 @@
 
 pub mod bonded;
 pub mod exclusions;
+pub mod gb;
+mod gb_neck_tables;
 pub mod nonbonded;
 
 use std::collections::HashMap;

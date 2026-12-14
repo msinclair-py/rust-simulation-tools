@@ -94,6 +94,13 @@ pub fn parse_prmtop_str(text: &str) -> Result<Topology, String> {
 
     let mut b = TopologyBuilder::new(p.title().trim());
     b.set_lj_table(read_lj_table(&p, n_types)?);
+    if let Ok(lines) = p.lines("RADIUS_SET") {
+        let label = lines.join(" ");
+        let trimmed = label.trim();
+        if !trimmed.is_empty() {
+            b.set_radius_set_label(trimmed);
+        }
+    }
 
     let mut next_residue = 0;
     for i in 0..n_atoms {

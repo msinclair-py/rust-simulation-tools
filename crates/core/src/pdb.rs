@@ -94,6 +94,29 @@ pub struct UnitCell {
     pub gamma: f64,
 }
 
+/// A disulfide bond record from a PDB `SSBOND` line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdbSsbond {
+    /// Chain identifier of the first cysteine residue.
+    pub chain1: char,
+    /// Residue sequence number of the first cysteine residue.
+    pub res_seq1: i32,
+    /// Insertion code of the first cysteine residue (`' '` if none).
+    pub i_code1: char,
+    /// Chain identifier of the second cysteine residue.
+    pub chain2: char,
+    /// Residue sequence number of the second cysteine residue.
+    pub res_seq2: i32,
+    /// Insertion code of the second cysteine residue (`' '` if none).
+    pub i_code2: char,
+    /// Optional symmetry operator for residue 1 (columns 60-65).
+    pub sym1: Option<String>,
+    /// Optional symmetry operator for residue 2 (columns 67-72).
+    pub sym2: Option<String>,
+    /// Optional disulfide bond length in Angstroms (columns 74-78).
+    pub length: Option<f64>,
+}
+
 /// Complete PDB structure.
 #[derive(Debug, Clone)]
 pub struct PdbStructure {
@@ -105,6 +128,8 @@ pub struct PdbStructure {
     pub chains: Vec<PdbChain>,
     /// Explicit bonds from CONECT records
     pub conect_bonds: Vec<PdbBond>,
+    /// Disulfide bonds from SSBOND records
+    pub ssbonds: Vec<PdbSsbond>,
     /// Unit cell (from CRYST1, if present)
     pub unit_cell: Option<UnitCell>,
 }
@@ -369,6 +394,59 @@ fn parse_conect_line(line: &str) -> Result<(usize, Vec<usize>), String> {
     Ok((central, bonded))
 }
 
+/// Parse an SSBOND record line into a [`PdbSsbond`].
+///
+/// PDB column layout (1-based, converted to 0-based internally):
+///  16     Chain ID 1
+///  18-21  Residue sequence number 1
+///  22     Insertion code 1
+///  30     Chain ID 2
+///  32-35  Residue sequence number 2
+///  36     Insertion code 2
+///  60-65  Symmetry operator 1 (optional)
+///  67-72  Symmetry operator 2 (optional)
+///  74-78  Disulfide bond length in Angstroms (optional)
+fn parse_ssbond_line(line: &str) -> Result<PdbSsbond, String> {
+    let chain1 = col_char(line, 15);
+    let res_seq1 = col_i32(line, 17, 21).map_err(|e| format!("SSBOND res_seq1: {}", e))?;
+    let i_code1 = col_char(line, 21);
+
+    let chain2 = col_char(line, 29);
+    let res_seq2 = col_i32(line, 31, 35).map_err(|e| format!("SSBOND res_seq2: {}", e))?;
+    let i_code2 = col_char(line, 35);
+
+    let sym1_str = col(line, 59, 65).trim();
+    let sym1 = if sym1_str.is_empty() {
+        None
+    } else {
+        Some(sym1_str.to_string())
+    };
+    let sym2_str = col(line, 66, 72).trim();
+    let sym2 = if sym2_str.is_empty() {
+        None
+    } else {
+        Some(sym2_str.to_string())
+    };
+    let len_str = col(line, 73, 78).trim();
+    let length = if len_str.is_empty() {
+        None
+    } else {
+        len_str.parse::<f64>().ok()
+    };
+
+    Ok(PdbSsbond {
+        chain1,
+        res_seq1,
+        i_code1,
+        chain2,
+        res_seq2,
+        i_code2,
+        sym1,
+        sym2,
+        length,
+    })
+}
+
 // ============================================================================
 // Alternate Location Resolution
 // ============================================================================
@@ -594,6 +672,7 @@ fn build_conect_bonds(
 pub fn parse_pdb(content: &str) -> Result<PdbStructure, String> {
     let mut raw_atoms: Vec<RawAtom> = Vec::new();
     let mut conect_records: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut ssbonds: Vec<PdbSsbond> = Vec::new();
     let mut unit_cell: Option<UnitCell> = None;
     let mut segment_id: usize = 0;
     let mut segment_has_atoms = false;
@@ -718,6 +797,17 @@ pub fn parse_pdb(content: &str) -> Result<PdbStructure, String> {
             continue;
         }
 
+        // SSBOND
+        if line.starts_with("SSBOND") {
+            match parse_ssbond_line(line) {
+                Ok(ss) => ssbonds.push(ss),
+                Err(e) => {
+                    return Err(format!("line {}: {}", line_num, e));
+                }
+            }
+            continue;
+        }
+
         // CRYST1
         if line.starts_with("CRYST1") && unit_cell.is_none() {
             match parse_cryst1_line(line) {
@@ -762,6 +852,7 @@ pub fn parse_pdb(content: &str) -> Result<PdbStructure, String> {
         residues,
         chains,
         conect_bonds,
+        ssbonds,
         unit_cell,
     })
 }
@@ -837,5 +928,45 @@ impl PdbStructure {
             .collect();
         names.sort();
         names
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ssbond_records_full_and_truncated() {
+        let pdb_text = "\
+SSBOND   1 CYS A    6    CYS A  127                          1555   1555  2.05
+SSBOND   2 CYS B   30A   CYS B  115B
+ATOM      1  SG  CYS A   6       0.000   0.000   0.000  1.00  0.00           S
+ATOM      2  SG  CYS A 127       2.050   0.000   0.000  1.00  0.00           S
+END
+";
+        let structure = parse_pdb(pdb_text).expect("parse pdb with SSBOND");
+        assert_eq!(structure.ssbonds.len(), 2);
+
+        let s1 = &structure.ssbonds[0];
+        assert_eq!(s1.chain1, 'A');
+        assert_eq!(s1.res_seq1, 6);
+        assert_eq!(s1.i_code1, ' ');
+        assert_eq!(s1.chain2, 'A');
+        assert_eq!(s1.res_seq2, 127);
+        assert_eq!(s1.i_code2, ' ');
+        assert_eq!(s1.sym1.as_deref(), Some("1555"));
+        assert_eq!(s1.sym2.as_deref(), Some("1555"));
+        assert!((s1.length.unwrap() - 2.05).abs() < 1e-6);
+
+        let s2 = &structure.ssbonds[1];
+        assert_eq!(s2.chain1, 'B');
+        assert_eq!(s2.res_seq1, 30);
+        assert_eq!(s2.i_code1, 'A');
+        assert_eq!(s2.chain2, 'B');
+        assert_eq!(s2.res_seq2, 115);
+        assert_eq!(s2.i_code2, 'B');
+        assert_eq!(s2.sym1, None);
+        assert_eq!(s2.sym2, None);
+        assert_eq!(s2.length, None);
     }
 }

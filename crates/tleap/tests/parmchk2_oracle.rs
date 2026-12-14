@@ -140,18 +140,19 @@ fn run_sander_sp(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParameterizationMode {
     /// Parameterizes natively via `rst-tleap`'s embedded `gaff2.dat` + wildcard
-    /// matching without loading `parmchk2`'s `.frcmod`.
+    /// matching without needing Empirical parameter fallback.
     NativeGaff2,
-    /// Requires loading `parmchk2`'s empirical `.frcmod` via `load_custom_frcmod`
-    /// for parameters absent from `gaff2.dat`.
-    FrcmodFallback,
+    /// Parameterizes natively via `rst-tleap` + `rst-antechamber`'s native
+    /// Empirical parameter fallback (`parmchk2`), without loading AmberTools's
+    /// `.frcmod`.
+    NativeEmpiricalFallback,
 }
 
 impl ParameterizationMode {
     fn label(self) -> &'static str {
         match self {
             Self::NativeGaff2 => "gaff2-wildcards",
-            Self::FrcmodFallback => "gaff2+frcmod",
+            Self::NativeEmpiricalFallback => "native-empirical-fallback",
         }
     }
 }
@@ -182,6 +183,7 @@ fn run_parmchk2_parity(cases: &[ParmchkCase], tier_label: &str) {
         let cfg = AntechamberConfig {
             net_charge: case.net_charge,
             charge_method: ChargeMethod::Am1Bcc,
+            ..Default::default()
         };
         if let Err(e) = parameterize_file_to_mol2(&sdf_path, &mol2_path, &cfg) {
             failures.push(format!("[{}] rst-antechamber failed: {e}", case.name));
@@ -265,27 +267,33 @@ fn run_parmchk2_parity(cases: &[ParmchkCase], tier_label: &str) {
                 let _ = std::fs::remove_dir_all(&dir);
                 continue;
             }
-            (ParameterizationMode::FrcmodFallback, Ok(_)) => {
+            (ParameterizationMode::NativeEmpiricalFallback, Ok(_)) => {
                 failures.push(format!(
-                    "[{}] expected FrcmodFallback, but rst-tleap parameterized natively \
+                    "[{}] expected NativeEmpiricalFallback, but rst-tleap parameterized purely \
                      via gaff2.dat — promote expected_mode to ParameterizationMode::NativeGaff2",
                     case.name
                 ));
                 let _ = std::fs::remove_dir_all(&dir);
                 continue;
             }
-            (ParameterizationMode::FrcmodFallback, Err(pure_err)) => {
+            (ParameterizationMode::NativeEmpiricalFallback, Err(pure_err)) => {
                 let mut builder_fc = SystemBuilder::new();
                 builder_fc.load_gaff2().unwrap();
-                builder_fc
-                    .load_custom_frcmod(&dir.join("lig.frcmod"))
-                    .unwrap();
+                let mol = rst_antechamber::read_ligand(&mol2_path).unwrap();
+                if let Err(fb_err) = builder_fc.apply_empirical_fallback(&mol, has_attn) {
+                    failures.push(format!(
+                        "[{}] native empirical parameter fallback failed (pure: {pure_err}; fallback: {fb_err})",
+                        case.name
+                    ));
+                    let _ = std::fs::remove_dir_all(&dir);
+                    continue;
+                }
                 let sys_fc = builder_fc.load_mol2(&mol2_path).unwrap();
                 match builder_fc.parameterize(&sys_fc, case.name) {
                     Ok(top) => (top, builder_fc.generate_inpcrd(&sys_fc, case.name)),
                     Err(fc_err) => {
                         failures.push(format!(
-                            "[{}] rst-tleap failed (pure: {pure_err}; with frcmod: {fc_err})",
+                            "[{}] rst-tleap failed after native empirical fallback (pure: {pure_err}; fallback: {fc_err})",
                             case.name
                         ));
                         let _ = std::fs::remove_dir_all(&dir);
@@ -350,7 +358,7 @@ fn run_parmchk2_parity(cases: &[ParmchkCase], tier_label: &str) {
 /// `gaff2.dat` + wildcards, 1 empirical `.frcmod` fallback).
 #[test]
 fn parmchk2_fallback_parity_smoke() {
-    use ParameterizationMode::{FrcmodFallback, NativeGaff2};
+    use ParameterizationMode::{NativeEmpiricalFallback, NativeGaff2};
     let cases = [
         ParmchkCase {
             name: "aspirin",
@@ -370,7 +378,7 @@ fn parmchk2_fallback_parity_smoke() {
         ParmchkCase {
             name: "thiophene",
             net_charge: 0,
-            expected_mode: FrcmodFallback,
+            expected_mode: NativeEmpiricalFallback,
         },
         ParmchkCase {
             name: "dmso",
@@ -387,12 +395,12 @@ fn parmchk2_fallback_parity_smoke() {
 }
 
 /// Expanded nightly fallback parameter parity check (15 ligands: 9 native
-/// `gaff2.dat` + wildcards, 6 empirical `.frcmod` fallbacks including
+/// `gaff2.dat` + wildcards, 6 native Empirical parameter fallback including
 /// sulfonamides, fused heterocycles, pyridone tautomer, and guanidinium).
 #[test]
 #[ignore = "nightly parmchk2 parity suite; run with `cargo test -p rst-tleap --test parmchk2_oracle -- --ignored`"]
 fn parmchk2_fallback_parity_nightly() {
-    use ParameterizationMode::{FrcmodFallback, NativeGaff2};
+    use ParameterizationMode::{NativeEmpiricalFallback, NativeGaff2};
     let cases = [
         ParmchkCase {
             name: "aspirin",
@@ -402,7 +410,7 @@ fn parmchk2_fallback_parity_nightly() {
         ParmchkCase {
             name: "acetaminophen",
             net_charge: 0,
-            expected_mode: FrcmodFallback,
+            expected_mode: NativeEmpiricalFallback,
         },
         ParmchkCase {
             name: "nitrobenzene",
@@ -412,12 +420,12 @@ fn parmchk2_fallback_parity_nightly() {
         ParmchkCase {
             name: "benzenesulfonamide",
             net_charge: 0,
-            expected_mode: FrcmodFallback,
+            expected_mode: NativeEmpiricalFallback,
         },
         ParmchkCase {
             name: "methanesulfonamide",
             net_charge: 0,
-            expected_mode: FrcmodFallback,
+            expected_mode: NativeEmpiricalFallback,
         },
         ParmchkCase {
             name: "trimethyl_phosphate",
@@ -437,7 +445,7 @@ fn parmchk2_fallback_parity_nightly() {
         ParmchkCase {
             name: "indole",
             net_charge: 0,
-            expected_mode: FrcmodFallback,
+            expected_mode: NativeEmpiricalFallback,
         },
         ParmchkCase {
             name: "benzimidazole",
@@ -452,7 +460,7 @@ fn parmchk2_fallback_parity_nightly() {
         ParmchkCase {
             name: "pyridone_2",
             net_charge: 0,
-            expected_mode: FrcmodFallback,
+            expected_mode: NativeEmpiricalFallback,
         },
         ParmchkCase {
             name: "oxalate",
@@ -467,7 +475,7 @@ fn parmchk2_fallback_parity_nightly() {
         ParmchkCase {
             name: "guanidinium",
             net_charge: 1,
-            expected_mode: FrcmodFallback,
+            expected_mode: NativeEmpiricalFallback,
         },
     ];
     run_parmchk2_parity(&cases, "nightly");

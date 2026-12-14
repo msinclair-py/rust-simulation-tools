@@ -9,6 +9,8 @@
 //! `atomic_ions.lib`, `solvents.lib`, `lipid21.lib`, and custom `.off` files.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::Path;
 
 /// An atom within a residue template.
 #[derive(Debug, Clone)]
@@ -100,6 +102,187 @@ impl ResidueLibrary {
             self.templates.insert(name.clone(), template.clone());
         }
     }
+
+    /// Insert or replace a single [`ResidueTemplate`].
+    pub fn insert(&mut self, template: ResidueTemplate) {
+        self.templates.insert(template.name.clone(), template);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writing (.lib / .off)
+// ---------------------------------------------------------------------------
+
+/// Format one or more [`ResidueTemplate`] entries in AMBER `.lib`/`.off` format.
+///
+/// The output includes all standard LEaP residue template sections (`atoms`,
+/// `atomspertinfo`, `boundbox`, `childsequence`, `connect`, `connectivity`,
+/// `hierarchy`, `name`, `positions`, `residueconnect`, `residues`,
+/// `residuesPdbSequenceNumber`, `solventcap`, `velocities`) so it can be read
+/// by both [`parse_lib`] and AmberTools `tleap`'s `loadoff`.
+pub fn format_lib(templates: &[&ResidueTemplate]) -> String {
+    let mut out = String::new();
+    out.push_str("!!index array str\n");
+    for tmpl in templates {
+        let _ = writeln!(out, " \"{}\"", tmpl.name);
+    }
+
+    for tmpl in templates {
+        let u = &tmpl.name;
+        let n_atoms = tmpl.atoms.len();
+        let head_1 = tmpl.head_atom.map_or(0, |i| i + 1);
+        let tail_1 = tmpl.tail_atom.map_or(0, |i| i + 1);
+
+        // atoms
+        let _ = writeln!(
+            out,
+            "!entry.{u}.unit.atoms table  str name  str type  int typex  int resx  int flags  int seq  int elmnt  dbl chg"
+        );
+        for (idx, atom) in tmpl.atoms.iter().enumerate() {
+            let resx = atom.residue_index.max(1);
+            let _ = writeln!(
+                out,
+                " \"{}\" \"{}\" 0 {} 131072 {} {} {:.6}",
+                atom.name,
+                atom.atom_type,
+                resx,
+                idx + 1,
+                atom.element_number,
+                atom.charge,
+            );
+        }
+
+        // atomspertinfo
+        let _ = writeln!(
+            out,
+            "!entry.{u}.unit.atomspertinfo table  str pname  str ptype  int ptypex  int pelmnt  dbl pchg"
+        );
+        for atom in &tmpl.atoms {
+            let _ = writeln!(out, " \"{}\" \"{}\" 0 -1 0.0", atom.name, atom.atom_type);
+        }
+
+        // boundbox
+        let _ = writeln!(out, "!entry.{u}.unit.boundbox array dbl");
+        if let Some([bx, by, bz]) = tmpl.box_dimensions {
+            let angle = tmpl.box_angle.unwrap_or(std::f64::consts::FRAC_PI_2);
+            let _ = writeln!(out, " 1.000000");
+            let _ = writeln!(out, " {angle:.6}");
+            let _ = writeln!(out, " {bx:.6}");
+            let _ = writeln!(out, " {by:.6}");
+            let _ = writeln!(out, " {bz:.6}");
+        } else {
+            out.push_str(" -1.000000\n 0.0\n 0.0\n 0.0\n 0.0\n");
+        }
+
+        // childsequence
+        let n_res = tmpl.residues.len().max(1);
+        let _ = writeln!(
+            out,
+            "!entry.{u}.unit.childsequence single int\n {}",
+            n_res + 1
+        );
+
+        // connect
+        let _ = writeln!(
+            out,
+            "!entry.{u}.unit.connect array int\n {head_1}\n {tail_1}"
+        );
+
+        // connectivity
+        let _ = writeln!(
+            out,
+            "!entry.{u}.unit.connectivity table  int atom1x  int atom2x  int flags"
+        );
+        for bond in &tmpl.bonds {
+            let _ = writeln!(out, " {} {} 1", bond.atom1 + 1, bond.atom2 + 1);
+        }
+
+        // hierarchy
+        let _ = writeln!(
+            out,
+            "!entry.{u}.unit.hierarchy table  str abovetype  int abovex  str belowtype  int belowx"
+        );
+        if tmpl.residues.is_empty() {
+            let _ = writeln!(out, " \"U\" 0 \"R\" 1");
+            for idx in 0..n_atoms {
+                let _ = writeln!(out, " \"R\" 1 \"A\" {}", idx + 1);
+            }
+        } else {
+            for (r_idx, res) in tmpl.residues.iter().enumerate() {
+                let r1 = r_idx + 1;
+                let _ = writeln!(out, " \"U\" 0 \"R\" {r1}");
+                for a_idx in res.start_atom..(res.start_atom + res.atom_count) {
+                    let _ = writeln!(out, " \"R\" {r1} \"A\" {}", a_idx + 1);
+                }
+            }
+        }
+
+        // name
+        let _ = writeln!(out, "!entry.{u}.unit.name single str\n \"{u}\"");
+
+        // positions
+        let _ = writeln!(out, "!entry.{u}.unit.positions table  dbl x  dbl y  dbl z");
+        for i in 0..n_atoms {
+            let p = tmpl.positions.get(i).copied().unwrap_or([0.0, 0.0, 0.0]);
+            let _ = writeln!(out, " {:.6} {:.6} {:.6}", p[0], p[1], p[2]);
+        }
+
+        // residueconnect
+        let _ = writeln!(
+            out,
+            "!entry.{u}.unit.residueconnect table  int c1x  int c2x  int c3x  int c4x  int c5x  int c6x"
+        );
+        for _ in 0..n_res {
+            let _ = writeln!(out, " {head_1} {tail_1} 0 0 0 0");
+        }
+
+        // residues
+        let _ = writeln!(
+            out,
+            "!entry.{u}.unit.residues table  str name  int seq  int childseq  int startatomx  str restype  int imagingx"
+        );
+        if tmpl.residues.is_empty() {
+            let _ = writeln!(out, " \"{u}\" 1 {} 1 \"?\" 0", n_atoms + 1);
+        } else {
+            for (r_idx, res) in tmpl.residues.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    " \"{}\" {} {} {} \"{}\" 0",
+                    res.name,
+                    r_idx + 1,
+                    res.atom_count + 1,
+                    res.start_atom + 1,
+                    res.res_type,
+                );
+            }
+        }
+
+        // residuesPdbSequenceNumber
+        let _ = writeln!(out, "!entry.{u}.unit.residuesPdbSequenceNumber array int");
+        for _ in 0..n_res {
+            out.push_str(" 0\n");
+        }
+
+        // solventcap
+        let _ = writeln!(
+            out,
+            "!entry.{u}.unit.solventcap array dbl\n -1.000000\n 0.0\n 0.0\n 0.0\n 0.0"
+        );
+
+        // velocities
+        let _ = writeln!(out, "!entry.{u}.unit.velocities table  dbl x  dbl y  dbl z");
+        for _ in 0..n_atoms {
+            out.push_str(" 0.0 0.0 0.0\n");
+        }
+    }
+
+    out
+}
+
+/// Write one or more [`ResidueTemplate`] entries to an AMBER `.lib`/`.off` file on disk.
+pub fn write_lib_file(templates: &[&ResidueTemplate], path: &Path) -> Result<(), String> {
+    let content = format_lib(templates);
+    std::fs::write(path, content).map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }
 
 // ---------------------------------------------------------------------------
@@ -642,4 +825,77 @@ fn tokenize_line(line: &str) -> Vec<String> {
     }
 
     tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_and_parse_lib_round_trips_template() {
+        let tmpl = ResidueTemplate {
+            name: "COV".to_string(),
+            atoms: vec![
+                TemplateAtom {
+                    name: "N".to_string(),
+                    atom_type: "N".to_string(),
+                    charge: -0.4157,
+                    element_number: 7,
+                    residue_index: 1,
+                },
+                TemplateAtom {
+                    name: "CA".to_string(),
+                    atom_type: "CX".to_string(),
+                    charge: 0.0337,
+                    element_number: 6,
+                    residue_index: 1,
+                },
+                TemplateAtom {
+                    name: "C".to_string(),
+                    atom_type: "C".to_string(),
+                    charge: 0.3820,
+                    element_number: 6,
+                    residue_index: 1,
+                },
+            ],
+            bonds: vec![
+                TemplateBond { atom1: 0, atom2: 1 },
+                TemplateBond { atom1: 1, atom2: 2 },
+            ],
+            positions: vec![[0.0, 0.0, 0.0], [1.45, 0.0, 0.0], [2.2, 1.3, 0.0]],
+            head_atom: Some(0),
+            tail_atom: Some(2),
+            residues: vec![TemplateResidue {
+                name: "COV".to_string(),
+                res_type: 'p',
+                start_atom: 0,
+                atom_count: 3,
+            }],
+            box_dimensions: None,
+            box_angle: None,
+        };
+
+        let text = format_lib(&[&tmpl]);
+        assert!(text.starts_with("!!index array str\n"));
+        assert!(text.contains("!entry.COV.unit.atoms"));
+        assert!(text.contains("!entry.COV.unit.connect "));
+        assert!(text.contains("!entry.COV.unit.connectivity"));
+
+        let parsed = parse_lib(&text).expect("parse written lib");
+        let rt = parsed.get("COV").expect("COV unit present");
+        assert_eq!(rt.atoms.len(), 3);
+        assert_eq!(rt.atoms[0].name, "N");
+        assert_eq!(rt.atoms[0].atom_type, "N");
+        assert!((rt.atoms[0].charge - (-0.4157)).abs() < 1e-6);
+        assert_eq!(rt.atoms[0].element_number, 7);
+        assert_eq!(rt.bonds.len(), 2);
+        assert_eq!((rt.bonds[0].atom1, rt.bonds[0].atom2), (0, 1));
+        assert_eq!((rt.bonds[1].atom1, rt.bonds[1].atom2), (1, 2));
+        assert_eq!(rt.head_atom, Some(0));
+        assert_eq!(rt.tail_atom, Some(2));
+        assert!((rt.positions[1][0] - 1.45).abs() < 1e-6);
+        assert_eq!(rt.residues.len(), 1);
+        assert_eq!(rt.residues[0].name, "COV");
+        assert_eq!(rt.residues[0].res_type, 'p');
+    }
 }

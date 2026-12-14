@@ -105,7 +105,7 @@ pub fn write_prmtop_string(top: &Topology) -> Result<String, String> {
 
     out.push_str("%VERSION  VERSION_STAMP = V0001.000  DATE = 01/01/00  00:00:00\n");
 
-    write_flag_format(&mut out, "TITLE", "(20a4)");
+    write_flag_format(&mut out, "TITLE", "20a4");
     write_title_line(&mut out, top.title());
 
     write_integer_section(&mut out, "POINTERS", &build_pointers(top, &enc));
@@ -207,8 +207,8 @@ pub fn write_prmtop_string(top: &Topology) -> Result<String, String> {
         write_float_section(&mut out, "BOX_DIMENSIONS", &dims);
     }
 
-    write_flag_format(&mut out, "RADIUS_SET", "(1a80)");
-    let _ = writeln!(out, "{:<80}", "modified Bondi radii (mbondi)");
+    write_flag_format(&mut out, "RADIUS_SET", "1a80");
+    let _ = writeln!(out, "{:<80}", top.radius_set_label());
     write_float_section(&mut out, "RADII", top.radii());
     write_float_section(&mut out, "SCREEN", top.screen());
     write_integer_section(&mut out, "IPOL", &[0]);
@@ -323,6 +323,10 @@ fn write_cmap_sections(out: &mut String, top: &Topology) {
 
 /// Write a `%FLAG` and `%FORMAT` header pair.
 fn write_flag_format(out: &mut String, flag: &str, format: &str) {
+    debug_assert!(
+        !format.starts_with('(') && !format.ends_with(')'),
+        "write_flag_format adds parentheses itself; got {format:?} for {flag}"
+    );
     let _ = writeln!(out, "%FLAG {}", flag);
     let _ = writeln!(out, "%FORMAT({})", format);
 }
@@ -473,5 +477,93 @@ mod tests {
             write_amber_float(&mut s, v);
             assert_eq!(s, want);
         }
+    }
+
+    #[test]
+    fn topology_write_prmtop_round_trips_subset_born_radii_and_hmr() {
+        use crate::amber::prmtop::parse_prmtop;
+        use crate::topology::{
+            Atom, Bond, BondType, BornRadiiSet, LjTable, TopologyBuilder, DEFAULT_HMR_MASS,
+        };
+
+        let mut b = TopologyBuilder::new("roundtrip");
+        b.set_lj_table(LjTable::from_rmin_half_epsilon(&[(1.9, 0.1)]));
+        let bt = b.add_bond_type(BondType { k: 300.0, r0: 1.0 });
+
+        b.add_residue("ARG");
+        let ne = b.add_atom(Atom {
+            name: "NE".into(),
+            amber_type: "N2".into(),
+            lj_type: 0,
+            charge: -0.5,
+            atomic_number: 7,
+            mass: 14.01,
+            radius: 1.55,
+            screen: 0.79,
+        });
+        let he = b.add_atom(Atom {
+            name: "HE".into(),
+            amber_type: "H".into(),
+            lj_type: 0,
+            charge: 0.5,
+            atomic_number: 1,
+            mass: 1.008,
+            radius: 1.30,
+            screen: 0.85,
+        });
+        b.add_bond(Bond {
+            i: ne,
+            j: he,
+            ty: bt,
+        });
+
+        b.add_residue("WAT");
+        let _ow = b.add_atom(Atom {
+            name: "O".into(),
+            amber_type: "OW".into(),
+            lj_type: 0,
+            charge: 0.0,
+            atomic_number: 8,
+            mass: 16.0,
+            radius: 1.5,
+            screen: 0.85,
+        });
+
+        let top = b.build().unwrap();
+        let transformed = top
+            .subset(&[0, 1])
+            .unwrap()
+            .with_born_radii(BornRadiiSet::Mbondi3)
+            .repartition_hydrogen_masses(DEFAULT_HMR_MASS, false)
+            .unwrap();
+
+        let content = write_prmtop_string(&transformed).unwrap();
+        assert!(
+            content.contains("%FORMAT(20a4)\n"),
+            "TITLE must use %FORMAT(20a4)"
+        );
+        assert!(
+            content.contains("%FORMAT(1a80)\n"),
+            "RADIUS_SET must use %FORMAT(1a80)"
+        );
+        assert!(
+            !content.contains("%FORMAT(("),
+            "prmtop must not emit double-parenthesized %FORMAT headers"
+        );
+
+        let path = std::env::temp_dir().join("rst_topology_write_prmtop_roundtrip.prmtop");
+        transformed.write_prmtop(&path).unwrap();
+        let reloaded = parse_prmtop(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(reloaded.n_atoms(), 2);
+        assert_eq!(
+            reloaded.radius_set_label(),
+            BornRadiiSet::Mbondi3.prmtop_label()
+        );
+        assert!((reloaded.radii()[1] - 1.17).abs() < 1e-6);
+        assert!((reloaded.screen()[0] - 0.79).abs() < 1e-6);
+        assert!((reloaded.masses()[1] - DEFAULT_HMR_MASS).abs() < 1e-6);
+        assert!((reloaded.masses()[0] - (14.01 - (DEFAULT_HMR_MASS - 1.008))).abs() < 1e-6);
     }
 }

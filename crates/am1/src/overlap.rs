@@ -8,7 +8,7 @@
 //! then rotate to the global Cartesian frame.
 
 use crate::molecule::Am1Molecule;
-use crate::params::ANG_TO_BOHR;
+use crate::params::{Am1Element, ANG_TO_BOHR};
 use nalgebra::DMatrix;
 
 // ============================================================================
@@ -403,12 +403,12 @@ pub fn compute_overlap_matrix(mol: &Am1Molecule) -> DMatrix<f64> {
 /// - pp_sigma: <p_sigma_A | p_sigma_B>
 /// - pp_pi: <p_pi_A | p_pi_B>
 #[derive(Debug, Clone)]
-struct LocalOverlaps {
-    ss: f64,
-    sp: f64,
-    ps: f64,
-    pp_sigma: f64,
-    pp_pi: f64,
+pub(crate) struct LocalOverlaps {
+    pub(crate) ss: f64,
+    pub(crate) sp: f64,
+    pub(crate) ps: f64,
+    pub(crate) pp_sigma: f64,
+    pub(crate) pp_pi: f64,
 }
 
 /// Compute the local-frame overlap integrals between two atoms.
@@ -503,6 +503,112 @@ fn compute_local_overlaps(
         pp_sigma,
         pp_pi,
     }
+}
+
+/// Helper: compute a single overlap integral and its derivative dS/dR_bohr.
+#[allow(clippy::too_many_arguments)]
+fn overlap_val_and_deriv_bohr(
+    na: usize,
+    la: usize,
+    mm: i32,
+    nb: usize,
+    lb: usize,
+    zeta_a: f64,
+    zeta_b: f64,
+    r_bohr: f64,
+) -> (f64, f64) {
+    let ntotal = na + nb;
+    let alpha = zeta_a * r_bohr;
+    let beta = zeta_b * r_bohr;
+    let p = 0.5 * (alpha + beta);
+    let q = 0.5 * (alpha - beta);
+    let dp_dr = 0.5 * (zeta_a + zeta_b);
+    let dq_dr = 0.5 * (zeta_a - zeta_b);
+
+    let a = compute_a_integrals(ntotal + 1, p);
+    let b = compute_b_integrals(ntotal + 1, q);
+
+    let mut da = vec![0.0; ntotal + 2];
+    let mut db = vec![0.0; ntotal + 2];
+    for k in 1..=(ntotal + 1) {
+        da[k] = -dp_dr * a[k + 1];
+        db[k] = -dq_dr * b[k + 1];
+    }
+
+    let val = calculate_overlap(na, la, mm, nb, lb, alpha, beta, &a, &b);
+    let term_a = calculate_overlap(na, la, mm, nb, lb, alpha, beta, &da, &b);
+    let term_b = calculate_overlap(na, la, mm, nb, lb, alpha, beta, &a, &db);
+    let dval_dr_bohr = ((na + nb + 1) as f64 / r_bohr) * val + term_a + term_b;
+    (val, dval_dr_bohr)
+}
+
+/// Compute local-frame overlap integrals and their derivatives dS/dR_ang (1/Angstrom).
+pub(crate) fn compute_local_overlaps_and_deriv(
+    pa: &Am1Element,
+    nqn_a: usize,
+    pb: &Am1Element,
+    nqn_b: usize,
+    r_ang: f64,
+) -> (LocalOverlaps, LocalOverlaps) {
+    let r_bohr = r_ang * ANG_TO_BOHR;
+    if r_bohr < 1.0e-10 {
+        return (
+            LocalOverlaps {
+                ss: 1.0,
+                sp: 0.0,
+                ps: 0.0,
+                pp_sigma: 1.0,
+                pp_pi: 1.0,
+            },
+            LocalOverlaps {
+                ss: 0.0,
+                sp: 0.0,
+                ps: 0.0,
+                pp_sigma: 0.0,
+                pp_pi: 0.0,
+            },
+        );
+    }
+
+    let (ss, dss) = overlap_val_and_deriv_bohr(nqn_a, 0, 0, nqn_b, 0, pa.zeta_s, pb.zeta_s, r_bohr);
+
+    let (sp, dsp) = if pb.n_orbitals >= 4 {
+        overlap_val_and_deriv_bohr(nqn_a, 0, 0, nqn_b, 1, pa.zeta_s, pb.zeta_p, r_bohr)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let (ps, dps) = if pa.n_orbitals >= 4 {
+        overlap_val_and_deriv_bohr(nqn_a, 1, 0, nqn_b, 0, pa.zeta_p, pb.zeta_s, r_bohr)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let ((pp_sigma, dpp_sigma), (pp_pi, dpp_pi)) = if pa.n_orbitals >= 4 && pb.n_orbitals >= 4 {
+        (
+            overlap_val_and_deriv_bohr(nqn_a, 1, 0, nqn_b, 1, pa.zeta_p, pb.zeta_p, r_bohr),
+            overlap_val_and_deriv_bohr(nqn_a, 1, 1, nqn_b, 1, pa.zeta_p, pb.zeta_p, r_bohr),
+        )
+    } else {
+        ((0.0, 0.0), (0.0, 0.0))
+    };
+
+    (
+        LocalOverlaps {
+            ss,
+            sp,
+            ps,
+            pp_sigma,
+            pp_pi,
+        },
+        LocalOverlaps {
+            ss: dss * ANG_TO_BOHR,
+            sp: dsp * ANG_TO_BOHR,
+            ps: dps * ANG_TO_BOHR,
+            pp_sigma: dpp_sigma * ANG_TO_BOHR,
+            pp_pi: dpp_pi * ANG_TO_BOHR,
+        },
+    )
 }
 
 /// Rotate local-frame overlap integrals to the global Cartesian frame.

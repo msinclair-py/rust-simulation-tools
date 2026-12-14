@@ -15,7 +15,7 @@ All APIs in ``rust_simulation_tools`` follow AMBER unit conventions end to end:
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, Literal
 
 import numpy as np
@@ -230,6 +230,27 @@ class Selection:
     def __len__(self) -> int: ...
     def __repr__(self) -> str: ...
 
+class BornRadiiSet:
+    """Named Born radii set for continuum solvation (Generalized Born / Poisson-Boltzmann).
+
+    Selects the intrinsic atomic radii (in Å) and GB screening factors assigned
+    to a Topology, matching AMBER ``tleap`` (``set default PBradii``) and
+    ParmEd (``changeRadii``).
+    """
+
+    Bondi: ClassVar[BornRadiiSet]
+    """Standard Bondi radii (``bondi``)."""
+    Mbondi: ClassVar[BornRadiiSet]
+    """Modified Bondi radii (``mbondi``), AMBER ``tleap`` default."""
+    Mbondi2: ClassVar[BornRadiiSet]
+    """H(N)-modified Bondi radii (``mbondi2``), standard for GB-OBC (``igb=2``, ``igb=5``)."""
+    Mbondi3: ClassVar[BornRadiiSet]
+    """Arg-H and Asp/Glu/C-term O modified Bondi2 radii (``mbondi3``), standard for GB-Neck2 (``igb=8``)."""
+
+    def __eq__(self, other: object) -> bool: ...
+    def __ne__(self, other: object) -> bool: ...
+    def __int__(self) -> int: ...
+
 class AmberTopology:
     """In-memory Topology holding atoms, connectivity, and force-field terms.
 
@@ -320,6 +341,105 @@ class AmberTopology:
         NDArray[np.float64]
             1D array of shape ``(n_atoms,)`` with ``epsilon`` values in
             kcal/mol.
+        """
+        ...
+
+    def masses(self) -> NDArray[np.float64]:
+        """Return per-atom atomic masses in amu.
+
+        Returns
+        -------
+        NDArray[np.float64]
+            1D array of shape ``(n_atoms,)`` with atomic masses in amu.
+        """
+        ...
+
+    def radii(self) -> NDArray[np.float64]:
+        """Return per-atom intrinsic Born radii in Å.
+
+        Returns
+        -------
+        NDArray[np.float64]
+            1D array of shape ``(n_atoms,)`` with intrinsic Born radii in Å.
+        """
+        ...
+
+    def screen(self) -> NDArray[np.float64]:
+        """Return per-atom Generalized Born screening factors.
+
+        Returns
+        -------
+        NDArray[np.float64]
+            1D array of shape ``(n_atoms,)`` with dimensionless GB screening
+            factors.
+        """
+        ...
+
+    def with_born_radii(self, radius_set: BornRadiiSet) -> AmberTopology:
+        """Return a new Topology with intrinsic Born radii and GB screening factors reassigned.
+
+        Equivalent to ParmEd's ``changeRadii``. The original ``AmberTopology``
+        is left unchanged.
+
+        Parameters
+        ----------
+        radius_set : BornRadiiSet
+            Target Born radii set (``Bondi``, ``Mbondi``, ``Mbondi2``, or
+            ``Mbondi3``).
+
+        Returns
+        -------
+        AmberTopology
+            New Topology with updated ``RADII``, ``SCREEN``, and ``RADIUS_SET``
+            metadata.
+        """
+        ...
+
+    def repartition_hydrogen_masses(
+        self,
+        target_h_mass: float = 3.024,
+        repartition_water: bool = False,
+    ) -> AmberTopology:
+        """Return a new Topology with Hydrogen mass repartitioning (HMR) applied.
+
+        Transfers mass from each repartitioned hydrogen's bonded heavy atom so
+        total molecular mass is conserved exactly (matching ParmEd's
+        ``HMassRepartition``). The original ``AmberTopology`` is left unchanged.
+
+        Parameters
+        ----------
+        target_h_mass : float, optional
+            Target mass for repartitioned hydrogen atoms in amu. Defaults to
+            ``3.024``.
+        repartition_water : bool, optional
+            Whether to repartition hydrogens belonging to water residues.
+            Defaults to ``False``.
+
+        Returns
+        -------
+        AmberTopology
+            New Topology with repartitioned atomic masses in amu.
+
+        Raises
+        ------
+        ValueError
+            If ``target_h_mass`` is non-finite or non-positive, or if any
+            bonded heavy atom would be left with a non-positive mass.
+        """
+        ...
+
+    def write_prmtop(self, path: str) -> None:
+        """Serialize this Topology directly to an AMBER7-format Prmtop file.
+
+        Parameters
+        ----------
+        path : str
+            Output Prmtop file path.
+
+        Raises
+        ------
+        OSError
+            If writing or serializing the Prmtop file fails.
         """
         ...
 
@@ -1666,7 +1786,8 @@ class GbModel:
     """Generalized Born implicit-solvent model variant.
 
     Selects the effective Born-radius parameterization used in MM-GBSA
-    calculations (``Hct`` = igb=1, ``ObcI`` = igb=2, ``ObcII`` = igb=5).
+    and implicit-solvent minimization calculations (``Hct`` = igb=1,
+    ``ObcI`` = igb=2, ``ObcII`` = igb=5, ``GbNeck2`` = igb=8).
     """
 
     Hct: ClassVar[GbModel]
@@ -1675,6 +1796,8 @@ class GbModel:
     """Onufriev–Bashford–Case I Generalized Born model (AMBER ``igb=2``)."""
     ObcII: ClassVar[GbModel]
     """Onufriev–Bashford–Case II Generalized Born model (AMBER ``igb=5``)."""
+    GbNeck2: ClassVar[GbModel]
+    """GB-Neck2 Generalized Born model with neck correction (AMBER ``igb=8``)."""
 
     def __eq__(self, other: object) -> bool: ...
     def __ne__(self, other: object) -> bool: ...
@@ -1703,20 +1826,20 @@ class GbParams:
         Parameters
         ----------
         model : GbModel | None, optional
-            Generalized Born model (``GbModel.Hct``, ``GbModel.ObcI``, or
-            ``GbModel.ObcII``). Defaults to ``GbModel.ObcII``.
+            Generalized Born model (``GbModel.Hct``, ``GbModel.ObcI``,
+            ``GbModel.ObcII``, or ``GbModel.GbNeck2``). Defaults to ``GbModel.ObcI``.
         solute_dielectric : float | None, optional
             Interior solute dielectric constant. Defaults to ``1.0``.
         solvent_dielectric : float | None, optional
-            Exterior solvent dielectric constant. Defaults to ``78.5``.
+            Exterior solvent dielectric constant. Defaults to ``78.3``.
         salt_concentration : float | None, optional
             Monovalent salt concentration in mol/L (M) for Debye-Hückel
-            screening. Defaults to ``0.0``.
+            screening. Defaults to ``0.15``.
         temperature : float | None, optional
-            Temperature in K. Defaults to ``298.15``.
+            Temperature in K. Defaults to ``300.0``.
         offset : float | None, optional
             Intrinsic radius offset in Å subtracted before Born integration.
-            Defaults to ``0.09``.
+            Defaults to ``0.09`` (``0.195141`` for ``GbModel.GbNeck2``).
         rgbmax : float | None, optional
             Maximum distance cutoff in Å for Born-radius integration.
         cutoff : float | None, optional
@@ -1998,11 +2121,21 @@ class PbParams:
         """
         ...
 
-class SaParams:
-    """Configuration parameters for non-polar surface-area solvation energy.
+class NonpolarModel:
+    """Non-polar solvation model selection (AMBER ``inp=1`` vs ``inp=2``)."""
 
-    Computes ``E_SA = surface_tension * SASA + offset`` with
-    ``surface_tension`` in kcal/(mol·Å²), ``offset`` in kcal/mol, and
+    LinearSasa: ClassVar[NonpolarModel]
+    """Linear SASA model (``inp=1``): ``ΔG_np = γ · SASA + β``."""
+
+    CavityDispersion: ClassVar[NonpolarModel]
+    """Cavity SASA + WCA attractive dispersion model (``inp=2``)."""
+
+class SaParams:
+    """Configuration parameters for non-polar solvation energy.
+
+    Supports ``LinearSasa`` (``inp=1``: ``E_SA = surface_tension * SASA + offset``)
+    and ``CavityDispersion`` (``inp=2``: cavity SASA + WCA attractive dispersion).
+    ``surface_tension`` is in kcal/(mol·Å²), ``offset`` in kcal/mol, and
     ``probe_radius`` in Å.
     """
 
@@ -2012,8 +2145,9 @@ class SaParams:
         offset: float | None = None,
         probe_radius: float | None = None,
         n_sphere_points: int | None = None,
+        nonpolar_model: NonpolarModel | None = None,
     ) -> None:
-        """Create a non-polar surface-area solvation configuration.
+        """Create a non-polar solvation configuration.
 
         Parameters
         ----------
@@ -2025,6 +2159,20 @@ class SaParams:
             Solvent probe radius in Å.
         n_sphere_points : int | None, optional
             Number of Fibonacci sphere points per atom for SASA quadrature.
+        nonpolar_model : NonpolarModel | None, optional
+            Non-polar solvation model (``LinearSasa`` default, or ``CavityDispersion``).
+        """
+        ...
+
+    @staticmethod
+    def cavity_dispersion() -> SaParams:
+        """Construct ``SaParams`` with AMBER ``inp=2`` cavity + dispersion defaults.
+
+        Returns
+        -------
+        SaParams
+            Configured with ``NonpolarModel.CavityDispersion``,
+            ``surface_tension=0.0378``, and ``offset=-0.5692``.
         """
         ...
 
@@ -2069,6 +2217,17 @@ class SaParams:
         -------
         int
             Sphere point count.
+        """
+        ...
+
+    @property
+    def nonpolar_model(self) -> NonpolarModel:
+        """Non-polar solvation model (``LinearSasa`` or ``CavityDispersion``).
+
+        Returns
+        -------
+        NonpolarModel
+            Active non-polar model.
         """
         ...
 
@@ -2247,6 +2406,28 @@ class SaEnergy:
         """
         ...
 
+    @property
+    def cavity(self) -> float:
+        """Cavity energy (``gamma * SASA + offset``) in kcal/mol.
+
+        Returns
+        -------
+        float
+            Cavity energy in kcal/mol.
+        """
+        ...
+
+    @property
+    def dispersion(self) -> float:
+        """WCA attractive dispersion energy in kcal/mol (``0.0`` for ``LinearSasa``).
+
+        Returns
+        -------
+        float
+            Dispersion energy in kcal/mol.
+        """
+        ...
+
     def per_atom_sasa(self) -> NDArray[np.float64]:
         """Return per-atom solvent-accessible surface areas in Å².
 
@@ -2254,6 +2435,16 @@ class SaEnergy:
         -------
         NDArray[np.float64]
             1D array of shape ``(n_atoms,)`` with per-atom SASA in Å².
+        """
+        ...
+
+    def per_atom_dispersion(self) -> NDArray[np.float64]:
+        """Return per-atom WCA dispersion energies in kcal/mol.
+
+        Returns
+        -------
+        NDArray[np.float64]
+            1D array of shape ``(n_atoms,)`` with per-atom dispersion in kcal/mol.
         """
         ...
 
@@ -2633,6 +2824,196 @@ class BindingResult:
         NDArray[np.float64]
             2D array of shape ``(n_complex_atoms, 3)`` in Å.
         """
+        ...
+
+class SubsystemEnergy:
+    """Single-frame energy terms (kcal/mol) for one subsystem."""
+
+    @property
+    def mm(self) -> float:
+        """Gas-phase MM energy in kcal/mol."""
+        ...
+    @property
+    def polar(self) -> float:
+        """Polar solvation energy (GB or PB) in kcal/mol."""
+        ...
+    @property
+    def sa(self) -> float:
+        """Non-polar solvation energy in kcal/mol."""
+        ...
+    def total(self) -> float:
+        """Total subsystem energy (``mm + polar + sa``) in kcal/mol."""
+        ...
+
+class SubsystemTrajectoryResult:
+    """Per-subsystem trajectory summary for 3-trajectory MM-PBSA/GBSA (kcal/mol)."""
+
+    @property
+    def frames(self) -> list[SubsystemEnergy]:
+        """Per-frame subsystem energies in kcal/mol."""
+        ...
+    @property
+    def mean_mm(self) -> float:
+        """Mean gas-phase MM energy in kcal/mol."""
+        ...
+    @property
+    def mean_polar(self) -> float:
+        """Mean polar solvation energy in kcal/mol."""
+        ...
+    @property
+    def mean_sa(self) -> float:
+        """Mean non-polar solvation energy in kcal/mol."""
+        ...
+    @property
+    def mean_total(self) -> float:
+        """Mean total energy in kcal/mol."""
+        ...
+    @property
+    def std_mm(self) -> float:
+        """Sample standard deviation of MM energy in kcal/mol."""
+        ...
+    @property
+    def std_polar(self) -> float:
+        """Sample standard deviation of polar solvation energy in kcal/mol."""
+        ...
+    @property
+    def std_sa(self) -> float:
+        """Sample standard deviation of non-polar solvation energy in kcal/mol."""
+        ...
+    @property
+    def std_total(self) -> float:
+        """Sample standard deviation of total energy in kcal/mol."""
+        ...
+    @property
+    def sem_mm(self) -> float:
+        """Standard error of the mean of MM energy in kcal/mol."""
+        ...
+    @property
+    def sem_polar(self) -> float:
+        """Standard error of the mean of polar solvation energy in kcal/mol."""
+        ...
+    @property
+    def sem_sa(self) -> float:
+        """Standard error of the mean of non-polar solvation energy in kcal/mol."""
+        ...
+    @property
+    def sem_total(self) -> float:
+        """Standard error of the mean of total energy in kcal/mol."""
+        ...
+    def last_frame_coords(self) -> NDArray[np.float64]:
+        """Coordinates ``(n_atoms, 3)`` of the last evaluated frame in Å."""
+        ...
+
+class ThreeTrajectoryBindingResult:
+    """Result of a 3-trajectory MM-PBSA/GBSA binding free energy calculation (kcal/mol)."""
+
+    @property
+    def complex(self) -> SubsystemTrajectoryResult:
+        """Complex trajectory statistics in kcal/mol."""
+        ...
+    @property
+    def receptor(self) -> SubsystemTrajectoryResult:
+        """Receptor trajectory statistics in kcal/mol."""
+        ...
+    @property
+    def ligand(self) -> SubsystemTrajectoryResult:
+        """Ligand trajectory statistics in kcal/mol."""
+        ...
+    @property
+    def mean_delta_mm(self) -> float:
+        """Ensemble-mean ΔMM energy in kcal/mol."""
+        ...
+    @property
+    def mean_delta_polar(self) -> float:
+        """Ensemble-mean ΔPolar solvation energy in kcal/mol."""
+        ...
+    @property
+    def mean_delta_sa(self) -> float:
+        """Ensemble-mean ΔSA non-polar solvation energy in kcal/mol."""
+        ...
+    @property
+    def mean_delta_total(self) -> float:
+        """Ensemble-mean ΔG_bind total energy in kcal/mol."""
+        ...
+    @property
+    def std_delta_mm(self) -> float:
+        """Propagated standard deviation of ΔMM in kcal/mol."""
+        ...
+    @property
+    def std_delta_polar(self) -> float:
+        """Propagated standard deviation of ΔPolar in kcal/mol."""
+        ...
+    @property
+    def std_delta_sa(self) -> float:
+        """Propagated standard deviation of ΔSA in kcal/mol."""
+        ...
+    @property
+    def std_delta_total(self) -> float:
+        """Propagated standard deviation of ΔG_bind in kcal/mol."""
+        ...
+    @property
+    def sem_delta_mm(self) -> float:
+        """Propagated standard error of the mean of ΔMM in kcal/mol."""
+        ...
+    @property
+    def sem_delta_polar(self) -> float:
+        """Propagated standard error of the mean of ΔPolar in kcal/mol."""
+        ...
+    @property
+    def sem_delta_sa(self) -> float:
+        """Propagated standard error of the mean of ΔSA in kcal/mol."""
+        ...
+    @property
+    def sem_delta_total(self) -> float:
+        """Propagated standard error of the mean of ΔG_bind in kcal/mol."""
+        ...
+
+class AlanineScanResult:
+    """Result of an in-memory alanine scanning calculation (kcal/mol)."""
+
+    @property
+    def residue_index(self) -> int:
+        """0-based index of the mutated residue."""
+        ...
+    @property
+    def original_residue(self) -> str:
+        """Wild-type residue name (e.g. ``'GLU'``)."""
+        ...
+    @property
+    def mutant_residue(self) -> str:
+        """Mutant residue name (e.g. ``'ALA'``)."""
+        ...
+    @property
+    def wild_type(self) -> BindingResult:
+        """Wild-type binding energy result in kcal/mol."""
+        ...
+    @property
+    def mutant(self) -> BindingResult:
+        """Alanine mutant binding energy result in kcal/mol."""
+        ...
+    @property
+    def delta_delta_mm(self) -> float:
+        """ΔΔG_MM = ΔG_MM(mutant) - ΔG_MM(wild_type) in kcal/mol."""
+        ...
+    @property
+    def delta_delta_polar(self) -> float:
+        """ΔΔG_polar = ΔG_polar(mutant) - ΔG_polar(wild_type) in kcal/mol."""
+        ...
+    @property
+    def delta_delta_sa(self) -> float:
+        """ΔΔG_SA = ΔG_SA(mutant) - ΔG_SA(wild_type) in kcal/mol."""
+        ...
+    @property
+    def delta_delta_total(self) -> float:
+        """ΔΔG_total = ΔG_bind(mutant) - ΔG_bind(wild_type) in kcal/mol."""
+        ...
+    @property
+    def std_delta_delta_total(self) -> float:
+        """Sample standard deviation of per-frame ΔΔG_total in kcal/mol."""
+        ...
+    @property
+    def sem_delta_delta_total(self) -> float:
+        """Standard error of the mean of per-frame ΔΔG_total in kcal/mol."""
         ...
 
 class ResidueContribution:
@@ -3051,18 +3432,203 @@ def compute_binding_energy_single_frame(
     """
     ...
 
+def compute_binding_energy_three_trajectory(
+    complex_topology: AmberTopology | str,
+    complex_trajectory: str,
+    receptor_topology: AmberTopology | str,
+    receptor_trajectory: str,
+    ligand_topology: AmberTopology | str,
+    ligand_trajectory: str,
+    gb_params: GbParams | None = None,
+    pb_params: PbParams | None = None,
+    sa_params: SaParams | None = None,
+    trajectory_format: str | None = None,
+    has_box: bool = False,
+    stride: int = 1,
+    start_frame: int = 0,
+    end_frame: int | None = None,
+    complex_selection: _SubsetSelectionArg | None = None,
+    receptor_selection: _SubsetSelectionArg | None = None,
+    ligand_selection: _SubsetSelectionArg | None = None,
+) -> ThreeTrajectoryBindingResult:
+    """Compute 3-trajectory MM-PBSA or MM-GBSA binding free energy in kcal/mol.
+
+    Evaluates independent complex, receptor, and ligand trajectories (supporting
+    differing frame counts and non-canceling bonded MM terms) and propagates
+    ensemble uncertainties in quadrature.
+
+    Parameters
+    ----------
+    complex_topology : AmberTopology | str
+        Complex ``AmberTopology`` or path to a Prmtop file.
+    complex_trajectory : str
+        Path to the complex trajectory (DCD or AMBER ASCII ``.mdcrd``).
+    receptor_topology : AmberTopology | str
+        Receptor ``AmberTopology`` or path to a Prmtop file.
+    receptor_trajectory : str
+        Path to the receptor trajectory.
+    ligand_topology : AmberTopology | str
+        Ligand ``AmberTopology`` or path to a Prmtop file.
+    ligand_trajectory : str
+        Path to the ligand trajectory.
+    gb_params : GbParams | None, optional
+        Generalized Born parameters (used when ``pb_params`` is ``None``).
+    pb_params : PbParams | None, optional
+        Poisson-Boltzmann parameters (enables MM-PBSA mode).
+    sa_params : SaParams | None, optional
+        Non-polar solvation parameters (``LinearSasa`` or ``CavityDispersion``).
+    trajectory_format : str | None, optional
+        Explicit trajectory format (``"dcd"`` or ``"mdcrd"``); inferred if ``None``.
+    has_box : bool, optional
+        Whether ASCII ``.mdcrd`` trajectories include periodic box lines.
+    stride : int, optional
+        Frame stride (>= 1). Defaults to ``1``.
+    start_frame : int, optional
+        0-based starting frame index. Defaults to ``0``.
+    end_frame : int | None, optional
+        Exclusive 0-based ending frame index, or ``None`` for EOF.
+    complex_selection : _SubsetSelectionArg | None, optional
+        Optional subset selection for the complex subsystem.
+    receptor_selection : _SubsetSelectionArg | None, optional
+        Optional subset selection for the receptor subsystem.
+    ligand_selection : _SubsetSelectionArg | None, optional
+        Optional subset selection for the ligand subsystem.
+
+    Returns
+    -------
+    ThreeTrajectoryBindingResult
+        Per-subsystem statistics and propagated ΔG_bind mean, std, and SEM in kcal/mol.
+    """
+    ...
+
+def compute_alanine_scan(
+    topology: AmberTopology | str,
+    trajectory_path: str,
+    target_residue: int | _SubsetSelectionArg,
+    receptor_residues: _SubsetSelectionArg | None = None,
+    ligand_residues: _SubsetSelectionArg | None = None,
+    gb_params: GbParams | None = None,
+    pb_params: PbParams | None = None,
+    sa_params: SaParams | None = None,
+    trajectory_format: str | None = None,
+    has_box: bool = False,
+    stride: int = 1,
+    start_frame: int = 0,
+    end_frame: int | None = None,
+    receptor_selection: _SubsetSelectionArg | None = None,
+    ligand_selection: _SubsetSelectionArg | None = None,
+    allow_covalent_cuts: bool = False,
+    mutant_topology: AmberTopology | str | None = None,
+) -> AlanineScanResult:
+    """Run in-memory alanine scanning over a trajectory file (kcal/mol).
+
+    Parameters
+    ----------
+    topology : AmberTopology | str
+        Wild-type complex ``AmberTopology`` or path to a Prmtop file.
+    trajectory_path : str
+        Path to the complex trajectory (DCD or AMBER ASCII ``.mdcrd``).
+    target_residue : int | _SubsetSelectionArg
+        0-based residue index or single-residue Subset selection to mutate to alanine.
+    receptor_residues : _SubsetSelectionArg | None, optional
+        Receptor residue indices (mutually exclusive with ``receptor_selection``).
+    ligand_residues : _SubsetSelectionArg | None, optional
+        Ligand residue indices (mutually exclusive with ``ligand_selection``).
+    gb_params : GbParams | None, optional
+        Generalized Born parameters (used when ``pb_params`` is ``None``).
+    pb_params : PbParams | None, optional
+        Poisson-Boltzmann parameters (enables MM-PBSA mode).
+    sa_params : SaParams | None, optional
+        Non-polar solvation parameters.
+    trajectory_format : str | None, optional
+        Explicit trajectory format (``"dcd"`` or ``"mdcrd"``); inferred if ``None``.
+    has_box : bool, optional
+        Whether ASCII ``.mdcrd`` trajectories include periodic box lines.
+    stride : int, optional
+        Frame stride (>= 1). Defaults to ``1``.
+    start_frame : int, optional
+        0-based starting frame index. Defaults to ``0``.
+    end_frame : int | None, optional
+        Exclusive 0-based ending frame index, or ``None`` for EOF.
+    receptor_selection : _SubsetSelectionArg | None, optional
+        Receptor Subset selection.
+    ligand_selection : _SubsetSelectionArg | None, optional
+        Ligand Subset selection.
+    allow_covalent_cuts : bool, optional
+        Allow covalent cuts between receptor and ligand. Defaults to ``False``.
+    mutant_topology : AmberTopology | str | None, optional
+        Optional explicit mutant complex Topology override for custom force fields.
+
+    Returns
+    -------
+    AlanineScanResult
+        Wild-type, mutant, and ΔΔG binding free energy results in kcal/mol.
+    """
+    ...
+
+def compute_alanine_scan_single_frame(
+    topology: AmberTopology,
+    coords: NDArray[np.float64],
+    target_residue: int | _SubsetSelectionArg,
+    receptor_residues: _SubsetSelectionArg | None = None,
+    ligand_residues: _SubsetSelectionArg | None = None,
+    gb_params: GbParams | None = None,
+    pb_params: PbParams | None = None,
+    sa_params: SaParams | None = None,
+    receptor_selection: _SubsetSelectionArg | None = None,
+    ligand_selection: _SubsetSelectionArg | None = None,
+    allow_covalent_cuts: bool = False,
+    mutant_topology: AmberTopology | str | None = None,
+) -> AlanineScanResult:
+    """Run in-memory alanine scanning on a single coordinate frame (Å, kcal/mol).
+
+    Parameters
+    ----------
+    topology : AmberTopology
+        Wild-type complex ``AmberTopology``.
+    coords : NDArray[np.float64]
+        Atomic coordinates of shape ``(n_atoms, 3)`` in Å.
+    target_residue : int | _SubsetSelectionArg
+        0-based residue index or single-residue Subset selection to mutate to alanine.
+    receptor_residues : _SubsetSelectionArg | None, optional
+        Receptor residue indices (mutually exclusive with ``receptor_selection``).
+    ligand_residues : _SubsetSelectionArg | None, optional
+        Ligand residue indices (mutually exclusive with ``ligand_selection``).
+    gb_params : GbParams | None, optional
+        Generalized Born parameters (used when ``pb_params`` is ``None``).
+    pb_params : PbParams | None, optional
+        Poisson-Boltzmann parameters (enables MM-PBSA mode).
+    sa_params : SaParams | None, optional
+        Non-polar solvation parameters.
+    receptor_selection : _SubsetSelectionArg | None, optional
+        Receptor Subset selection.
+    ligand_selection : _SubsetSelectionArg | None, optional
+        Ligand Subset selection.
+    allow_covalent_cuts : bool, optional
+        Allow covalent cuts between receptor and ligand. Defaults to ``False``.
+    mutant_topology : AmberTopology | str | None, optional
+        Optional explicit mutant complex Topology override for custom force fields.
+
+    Returns
+    -------
+    AlanineScanResult
+        Wild-type, mutant, and ΔΔG binding free energy results in kcal/mol.
+    """
+    ...
+
 def decompose_binding_energy(
     topology: AmberTopology,
     coords: NDArray[np.float64],
     receptor_residues: _SubsetSelectionArg | None = None,
     ligand_residues: _SubsetSelectionArg | None = None,
     gb_params: GbParams | None = None,
+    pb_params: PbParams | None = None,
     sa_params: SaParams | None = None,
     receptor_selection: _SubsetSelectionArg | None = None,
     ligand_selection: _SubsetSelectionArg | None = None,
     allow_covalent_cuts: bool = False,
 ) -> DecompositionResult:
-    """Decompose single-frame MM-GBSA binding free energy per residue in kcal/mol.
+    """Decompose single-frame MM-GBSA or MM-PBSA binding free energy per residue in kcal/mol.
 
     Parameters
     ----------
@@ -3075,7 +3641,9 @@ def decompose_binding_energy(
     ligand_residues : Selection | str | Sequence[int] | NDArray[np.integer] | None, optional
         0-based ligand residue indices (or Subset selection).
     gb_params : GbParams | None, optional
-        Generalized Born parameters. Uses defaults if ``None``.
+        Generalized Born parameters. Uses defaults if ``None`` and ``pb_params`` is ``None``.
+    pb_params : PbParams | None, optional
+        Poisson-Boltzmann parameters (enables PB per-residue decomposition).
     sa_params : SaParams | None, optional
         Non-polar surface-area parameters. Uses defaults if ``None``.
     receptor_selection : Selection | str | Sequence[int] | NDArray[np.integer] | None, optional
@@ -3222,6 +3790,114 @@ class System:
         """
         ...
 
+    def add_bond(self, atom1: int, atom2: int) -> None:
+        """Add an explicit covalent bond between two 0-based global atom indices.
+
+        Parameters
+        ----------
+        atom1 : int
+            0-based index of the first atom.
+        atom2 : int
+            0-based index of the second atom.
+
+        Raises
+        ------
+        ValueError
+            If either atom index is out of range or ``atom1 == atom2``.
+        """
+        ...
+
+    def add_bond_by_name(
+        self,
+        res1: int,
+        atom1: str,
+        res2: int,
+        atom2: str,
+    ) -> None:
+        """Add an explicit covalent bond by 0-based residue index and atom name.
+
+        Parameters
+        ----------
+        res1 : int
+            0-based index of the first residue.
+        atom1 : str
+            Atom name within ``res1``.
+        res2 : int
+            0-based index of the second residue.
+        atom2 : str
+            Atom name within ``res2``.
+
+        Raises
+        ------
+        ValueError
+            If either residue index is out of range, either atom name is missing,
+            or both endpoints resolve to the same atom.
+        """
+        ...
+
+    def __repr__(self) -> str: ...
+
+class ResidueTemplate:
+    """In-memory AMBER residue template (``.lib`` / ``.off``).
+
+    Produced by :func:`prepare_residue` and accepted by
+    :meth:`SystemBuilder.register_residue_template` or :func:`write_lib`.
+    """
+
+    @property
+    def name(self) -> str:
+        """Residue template name (e.g. ``"COV"``, ``"MSE"``)."""
+        ...
+
+    @property
+    def n_atoms(self) -> int:
+        """Number of atoms in the template."""
+        ...
+
+    @property
+    def atom_names(self) -> list[str]:
+        """Atom names in template order."""
+        ...
+
+    @property
+    def atom_types(self) -> list[str]:
+        """Force-field atom types in template order."""
+        ...
+
+    @property
+    def charges(self) -> NDArray[np.float64]:
+        """Partial charges in elementary charge units (``e``)."""
+        ...
+
+    @property
+    def head_atom(self) -> int | None:
+        """0-based index of the polymer head attachment atom, if any."""
+        ...
+
+    @property
+    def tail_atom(self) -> int | None:
+        """0-based index of the polymer tail attachment atom, if any."""
+        ...
+
+    def to_lib_string(self) -> str:
+        """Format this residue template in AMBER ``.lib`` / ``.off`` text format."""
+        ...
+
+    def write_lib(self, path: str) -> None:
+        """Write this residue template to an AMBER ``.lib`` / ``.off`` file on disk.
+
+        Parameters
+        ----------
+        path : str
+            Output ``.lib`` or ``.off`` file path.
+
+        Raises
+        ------
+        OSError
+            If writing the file fails.
+        """
+        ...
+
     def __repr__(self) -> str: ...
 
 class SystemBuilder:
@@ -3239,6 +3915,66 @@ class SystemBuilder:
 
     def load_protein_ff19sb(self) -> None:
         """Load the embedded ff19SB protein Parameter set (including CMAP grids).
+
+        Raises
+        ------
+        ValueError
+            If loading the embedded Parameter set fails.
+        """
+        ...
+
+    def load_protein_ff14sb(self) -> None:
+        """Load the embedded ff14SB protein Parameter set.
+
+        Raises
+        ------
+        ValueError
+            If loading the embedded Parameter set fails.
+        """
+        ...
+
+    def load_phosaa19sb(self) -> None:
+        """Load embedded phosphorylated amino acid parameters (``phosaa19SB``).
+
+        Raises
+        ------
+        ValueError
+            If loading the embedded Parameter set fails.
+        """
+        ...
+
+    def load_dna_ol15(self) -> None:
+        """Load the embedded DNA.OL15 nucleic acid Parameter set.
+
+        Raises
+        ------
+        ValueError
+            If loading the embedded Parameter set fails.
+        """
+        ...
+
+    def load_dna_ol21(self) -> None:
+        """Load the embedded DNA.OL21 nucleic acid Parameter set.
+
+        Raises
+        ------
+        ValueError
+            If loading the embedded Parameter set fails.
+        """
+        ...
+
+    def load_rna_ol3(self) -> None:
+        """Load the embedded RNA.OL3 nucleic acid Parameter set.
+
+        Raises
+        ------
+        ValueError
+            If loading the embedded Parameter set fails.
+        """
+        ...
+
+    def load_rna_shaw(self) -> None:
+        """Load the embedded RNA.Shaw nucleic acid Parameter set.
 
         Raises
         ------
@@ -3277,6 +4013,21 @@ class SystemBuilder:
         """
         ...
 
+    def load_water_tip3p(self) -> None:
+        """Load the embedded TIP3P 3-point water model and Joung–Cheatham / Li–Merz ion Parameter set.
+
+        Raises
+        ------
+        ValueError
+            If loading the embedded Parameter set fails.
+        """
+        ...
+
+    @property
+    def water_model(self) -> str | None:
+        """Active water model name (``"opc"``, ``"tip3p"``, or ``None``)."""
+        ...
+
     def load_custom_lib(self, path: str) -> None:
         """Load a custom AMBER ``.lib`` or ``.off`` residue template library.
 
@@ -3289,6 +4040,17 @@ class SystemBuilder:
         ------
         OSError
             If reading or parsing the residue library fails.
+        """
+        ...
+
+    def register_residue_template(self, template: ResidueTemplate) -> None:
+        """Register an in-memory :class:`ResidueTemplate` directly on this builder.
+
+        Parameters
+        ----------
+        template : ResidueTemplate
+            Residue template to register (replaces any existing template with the
+            same residue name).
         """
         ...
 
@@ -3307,13 +4069,48 @@ class SystemBuilder:
         """
         ...
 
-    def load_pdb(self, path: str) -> System:
+    @property
+    def auto_detect_disulfides(self) -> bool:
+        """Whether automatic disulfide detection (``SSBOND`` / ``SG``–``SG`` < 2.5 Å) is enabled.
+
+        Returns
+        -------
+        bool
+            ``True`` when automatic disulfide detection is enabled (default).
+        """
+        ...
+
+    def set_auto_detect_disulfides(self, enabled: bool) -> None:
+        """Enable or disable automatic disulfide detection on ``load_pdb`` / ``load_mmcif``.
+
+        Parameters
+        ----------
+        enabled : bool
+            When ``True``, ``SSBOND`` records and ``SG``–``SG`` pairs closer
+            than 2.5 Å rename ``CYS`` to ``CYX``, drop ``HG``, and add the
+            ``SG``–``SG`` covalent bond.
+        """
+        ...
+
+    def load_pdb(
+        self,
+        path: str,
+        residue_renamer: Callable[[str, int, str], str | None] | None = None,
+    ) -> System:
         """Load a PDB structure file into a ``System`` using loaded templates.
+
+        Reconstructs missing hydrogens, terminal atoms (``OXT``, ``H1``–``H3``),
+        and missing sidechain heavy atoms from loaded Residue templates,
+        normalizes standard PDB atom-name aliases, and automatically detects
+        disulfide bridges unless disabled via ``set_auto_detect_disulfides``.
 
         Parameters
         ----------
         path : str
             Path to the ``.pdb`` file.
+        residue_renamer : Callable[[str, int, str], str | None] | None, optional
+            Optional callback ``(chain_id, res_seq, res_name) -> new_name | None``
+            applied before disulfide detection and template matching.
 
         Returns
         -------
@@ -3324,6 +4121,8 @@ class SystemBuilder:
         ------
         OSError
             If reading or building the PDB structure fails.
+        TypeError
+            If ``residue_renamer`` is provided and is not callable.
         """
         ...
 
@@ -3347,13 +4146,20 @@ class SystemBuilder:
         """
         ...
 
-    def load_mmcif(self, path: str) -> System:
+    def load_mmcif(
+        self,
+        path: str,
+        residue_renamer: Callable[[str, int, str], str | None] | None = None,
+    ) -> System:
         """Load an mmCIF structure file into a ``System`` using loaded templates.
 
         Parameters
         ----------
         path : str
             Path to the ``.cif`` / ``.mmcif`` file.
+        residue_renamer : Callable[[str, int, str], str | None] | None, optional
+            Optional callback ``(chain_id, res_seq, res_name) -> new_name | None``
+            applied before disulfide detection and template matching.
 
         Returns
         -------
@@ -3364,6 +4170,8 @@ class SystemBuilder:
         ------
         OSError
             If reading or building the mmCIF structure fails.
+        TypeError
+            If ``residue_renamer`` is provided and is not callable.
         """
         ...
 
@@ -3372,11 +4180,17 @@ class SystemBuilder:
         path: str,
         net_charge: int = 0,
         charge_method: str | None = "am1bcc",
+        optimize_geometry: bool = True,
+        auto_fallback: bool = True,
+        allow_attn: bool = False,
     ) -> System:
         """Load a small-molecule ligand (SDF/MOL/mol2) and parameterize with GAFF2.
 
         Runs the internal antechamber pipeline to perceive bond orders,
-        aromaticity, GAFF2 atom types, and partial charges in ``e``.
+        aromaticity, GAFF2 atom types, and partial charges in ``e``. By default,
+        optimizes ligand geometry with AM1 before computing AM1-BCC charges
+        (preserving input coordinates) and applies Empirical parameter fallback
+        (``parmchk2``) into this builder's ``ParameterSet``.
 
         Parameters
         ----------
@@ -3388,6 +4202,15 @@ class SystemBuilder:
         charge_method : str | None, optional
             Partial charge method: ``"am1bcc"`` (default) or ``"gasteiger"``.
             Passing ``None`` uses ``"am1bcc"``.
+        optimize_geometry : bool, optional
+            Optimize ligand geometry with AM1 before computing AM1-BCC charges
+            (default ``True``). Set to ``False`` for fast single-point charges.
+        auto_fallback : bool, optional
+            Automatically apply Empirical parameter fallback (``parmchk2``) for
+            missing GAFF2 bonded parameters (default ``True``).
+        allow_attn : bool, optional
+            Allow unresolved ``ATTN, need revision`` terms when ``auto_fallback``
+            is enabled instead of failing fast (default ``False``).
 
         Returns
         -------
@@ -3398,7 +4221,58 @@ class SystemBuilder:
         Raises
         ------
         ValueError
-            If ``charge_method`` is unknown or ligand parameterization fails.
+            If ``charge_method`` is unknown, ligand parameterization fails, or
+            an unresolved ``ATTN`` term is encountered with ``allow_attn=False``.
+        """
+        ...
+
+    def add_bond(self, system: System, atom1: int, atom2: int) -> None:
+        """Add an explicit covalent bond between two 0-based global atom indices.
+
+        Parameters
+        ----------
+        system : System
+            System to modify in place.
+        atom1 : int
+            0-based index of the first atom.
+        atom2 : int
+            0-based index of the second atom.
+
+        Raises
+        ------
+        ValueError
+            If either atom index is out of range or ``atom1 == atom2``.
+        """
+        ...
+
+    def add_bond_by_name(
+        self,
+        system: System,
+        res1: int,
+        atom1: str,
+        res2: int,
+        atom2: str,
+    ) -> None:
+        """Add an explicit covalent bond by 0-based residue index and atom name.
+
+        Parameters
+        ----------
+        system : System
+            System to modify in place.
+        res1 : int
+            0-based index of the first residue.
+        atom1 : str
+            Atom name within ``res1``.
+        res2 : int
+            0-based index of the second residue.
+        atom2 : str
+            Atom name within ``res2``.
+
+        Raises
+        ------
+        ValueError
+            If either residue index is out of range, either atom name is missing,
+            or both endpoints resolve to the same atom.
         """
         ...
 
@@ -3520,6 +4394,19 @@ class SystemBuilder:
         """
         ...
 
+    def set_born_radii(self, radius_set: BornRadiiSet) -> None:
+        """Configure the Born radii set assigned during parameterization.
+
+        Defaults to ``BornRadiiSet.Mbondi`` for AMBER ``tleap`` parity.
+
+        Parameters
+        ----------
+        radius_set : BornRadiiSet
+            Target Born radii set (``Bondi``, ``Mbondi``, ``Mbondi2``, or
+            ``Mbondi3``).
+        """
+        ...
+
     def parameterize(
         self,
         system: System,
@@ -3630,11 +4517,97 @@ class SystemBuilder:
 
     def __repr__(self) -> str: ...
 
+class EstimatedTerm:
+    """Provenance and penalty score for a single empirically estimated parameter."""
+
+    @property
+    def kind(self) -> str:
+        """Term category: ``"BOND"``, ``"ANGLE"``, ``"DIHE"``, or ``"IMPROPER"``."""
+        ...
+    @property
+    def atom_types(self) -> list[str]:
+        """GAFF2 atom types of the missing term."""
+        ...
+    @property
+    def penalty(self) -> float:
+        """Similarity penalty score (``0.0`` for exact or empirical rules)."""
+        ...
+    @property
+    def source(self) -> str:
+        """Human-readable provenance note (e.g. ``"same as ca-cc"`` or ``"ATTN, need revision"``)."""
+        ...
+    @property
+    def attn(self) -> bool:
+        """Whether no valid empirical analogue was found (``ATTN, need revision``)."""
+        ...
+    def __repr__(self) -> str: ...
+
+class Parmchk2Result:
+    """Result of standalone Empirical parameter fallback (``parmchk2``)."""
+
+    @property
+    def terms(self) -> list[EstimatedTerm]:
+        """Per-term provenance, penalty scores, and ``ATTN`` indicators."""
+        ...
+    @property
+    def has_attn(self) -> bool:
+        """Whether any estimated term is flagged ``ATTN, need revision``."""
+        ...
+    @property
+    def max_penalty(self) -> float:
+        """Maximum penalty score across all estimated terms (``0.0`` if none)."""
+        ...
+    def to_frcmod_string(self) -> str:
+        """Serialize the estimated parameters as an AMBER ``.frcmod`` string."""
+        ...
+    def write_frcmod(self, path: str) -> None:
+        """Write the estimated parameters to an AMBER ``.frcmod`` file."""
+        ...
+    def __repr__(self) -> str: ...
+
+class Am1OptResult:
+    """Result of an AM1 L-BFGS geometry optimization in AMBER units (Å, kcal/mol, e)."""
+
+    @property
+    def coords(self) -> NDArray[np.float64]:
+        """Optimized Cartesian coordinates of shape ``(n_atoms, 3)`` in Å."""
+        ...
+    @property
+    def charges(self) -> NDArray[np.float64]:
+        """AM1 Mulliken partial charges of shape ``(n_atoms,)`` in ``e``."""
+        ...
+    @property
+    def gradient(self) -> NDArray[np.float64]:
+        """Final analytical Cartesian gradient of shape ``(n_atoms, 3)`` in kcal/(mol·Å)."""
+        ...
+    @property
+    def heat_of_formation(self) -> float:
+        """Final AM1 heat of formation in kcal/mol."""
+        ...
+    @property
+    def rms_gradient(self) -> float:
+        """Final RMS gradient in kcal/(mol·Å)."""
+        ...
+    @property
+    def max_gradient(self) -> float:
+        """Final maximum absolute gradient component in kcal/(mol·Å)."""
+        ...
+    @property
+    def n_steps(self) -> int:
+        """Number of L-BFGS optimization steps performed."""
+        ...
+    @property
+    def converged(self) -> bool:
+        """Whether the gradient convergence criteria were satisfied."""
+        ...
+    def __repr__(self) -> str: ...
+
 def parameterize_ligand(
     input_path: str,
     output_path: str,
     net_charge: int = 0,
     charge_method: str = "am1bcc",
+    optimize_geometry: bool = True,
 ) -> None:
     """Assign GAFF2 atom types and partial charges to a ligand and write a mol2 file.
 
@@ -3653,6 +4626,9 @@ def parameterize_ligand(
         Defaults to ``0``.
     charge_method : str, optional
         Charge calculation method: ``"am1bcc"`` (default) or ``"gasteiger"``.
+    optimize_geometry : bool, optional
+        Optimize ligand geometry with AM1 before computing AM1-BCC charges
+        (default ``True``). Set to ``False`` for fast single-point charges.
 
     Raises
     ------
@@ -3660,6 +4636,104 @@ def parameterize_ligand(
         If reading ``input_path`` or writing ``output_path`` fails.
     ValueError
         If ``charge_method`` is unsupported or parameterization fails.
+    """
+    ...
+
+def parmchk2(
+    input_path: str,
+    output_path: str | None = None,
+    allow_attn: bool = False,
+) -> Parmchk2Result:
+    """Run Empirical parameter fallback (``parmchk2``) on a GAFF2-typed ``.mol2`` file.
+
+    Estimates missing GAFF2 bonded parameters (bonds, angles, proper dihedrals,
+    and planar impropers) using embedded ``PARMCHK2`` equivalence tables and
+    empirical rules. Fails fast by default if any missing term has no valid
+    empirical analogue (``ATTN, need revision``).
+
+    Parameters
+    ----------
+    input_path : str
+        Path to the GAFF2-typed input ``.mol2`` file.
+    output_path : str | None, optional
+        Optional path to write the generated ``.frcmod`` file.
+    allow_attn : bool, optional
+        Allow unresolved ``ATTN, need revision`` terms instead of raising
+        ``ValueError`` (default ``False``).
+
+    Returns
+    -------
+    Parmchk2Result
+        Estimated parameters, per-term penalty scores, and ``.frcmod``
+        serialization helpers.
+
+    Raises
+    ------
+    ValueError
+        If reading ``input_path`` fails or unresolved ``ATTN`` terms are found
+        when ``allow_attn=False``.
+    OSError
+        If writing ``output_path`` fails.
+    """
+    ...
+
+def prepare_residue(
+    mol2_path: str,
+    residue_name: str,
+    head_atom: str | None = None,
+    tail_atom: str | None = None,
+    omit_atoms: list[str] | None = None,
+    net_charge: float = 0.0,
+) -> ResidueTemplate:
+    """Prepare an in-memory :class:`ResidueTemplate` from a parameterized ``.mol2`` file.
+
+    Omits capping atoms listed in ``omit_atoms``, remaps internal bonds and
+    head/tail polymer attachment indices, and redistributes omitted-atom charge
+    uniformly onto retained atoms so the resulting template sums to ``net_charge``
+    in elementary charge units (``e``).
+
+    Parameters
+    ----------
+    mol2_path : str
+        Path to a parameterized Tripos ``.mol2`` file (with atom types and charges).
+    residue_name : str
+        Residue name for the resulting template (e.g. ``"COV"``).
+    head_atom : str | None, optional
+        Atom name of the polymer head connection point (e.g. ``"N"``).
+    tail_atom : str | None, optional
+        Atom name of the polymer tail connection point (e.g. ``"C"``).
+    omit_atoms : list[str] | None, optional
+        Atom names of capping atoms to remove from the template.
+    net_charge : float, optional
+        Target net charge in elementary charge units (``e``). Defaults to ``0.0``.
+
+    Returns
+    -------
+    ResidueTemplate
+        In-memory residue template ready for :meth:`SystemBuilder.register_residue_template`
+        or :func:`write_lib`.
+
+    Raises
+    ------
+    ValueError
+        If reading the file fails or atom names / charge constraints are invalid.
+    """
+    ...
+
+def write_lib(templates: list[ResidueTemplate], path: str) -> None:
+    """Write one or more :class:`ResidueTemplate` objects to an AMBER ``.lib`` / ``.off`` file.
+
+    Parameters
+    ----------
+    templates : list[ResidueTemplate]
+        Residue templates to serialize.
+    path : str
+        Output ``.lib`` or ``.off`` file path.
+
+    Raises
+    ------
+    OSError
+        If writing the file fails.
     """
     ...
 
@@ -3694,6 +4768,72 @@ def compute_am1_charges(
     """
     ...
 
+def compute_am1_gradient(
+    atomic_numbers: NDArray[np.int64],
+    coords: NDArray[np.float64],
+    charge: int = 0,
+) -> NDArray[np.float64]:
+    """Compute analytical AM1 Cartesian energy gradient in kcal/(mol·Å).
+
+    Parameters
+    ----------
+    atomic_numbers : NDArray[np.int64]
+        1D array of atomic numbers (shape ``(n_atoms,)``).
+    coords : NDArray[np.float64]
+        2D array of Cartesian coordinates of shape ``(n_atoms, 3)`` in Å.
+    charge : int, optional
+        Net molecular charge in elementary charge units (``e``). Defaults to
+        ``0``.
+
+    Returns
+    -------
+    NDArray[np.float64]
+        2D array of shape ``(n_atoms, 3)`` containing the analytical energy
+        gradient in kcal/(mol·Å).
+
+    Raises
+    ------
+    ValueError
+        If ``coords`` does not have shape ``(n_atoms, 3)`` or SCF fails.
+    """
+    ...
+
+def optimize_am1_geometry(
+    atomic_numbers: NDArray[np.int64],
+    coords: NDArray[np.float64],
+    charge: int = 0,
+    max_steps: int = 200,
+    grad_rms_tol: float = 0.05,
+) -> Am1OptResult:
+    """Optimize molecular geometry with AM1 using L-BFGS and analytical gradients.
+
+    Parameters
+    ----------
+    atomic_numbers : NDArray[np.int64]
+        1D array of atomic numbers (shape ``(n_atoms,)``).
+    coords : NDArray[np.float64]
+        2D array of initial Cartesian coordinates of shape ``(n_atoms, 3)`` in Å.
+    charge : int, optional
+        Net molecular charge in elementary charge units (``e``). Defaults to
+        ``0``.
+    max_steps : int, optional
+        Maximum L-BFGS optimization steps (default ``200``).
+    grad_rms_tol : float, optional
+        RMS gradient convergence threshold in kcal/(mol·Å) (default ``0.05``).
+
+    Returns
+    -------
+    Am1OptResult
+        Optimized coordinates (Å), Mulliken charges (``e``), final gradient
+        (kcal/(mol·Å)), heat of formation (kcal/mol), and convergence metadata.
+
+    Raises
+    ------
+    ValueError
+        If ``coords`` does not have shape ``(n_atoms, 3)`` or SCF fails.
+    """
+    ...
+
 # =============================================================================
 # Energy Minimization
 # =============================================================================
@@ -3716,6 +4856,7 @@ class MinimizeConfig:
         restraint_weight: float | None = None,
         initial_step_size: float | None = None,
         restraint_mask: str | None = None,
+        gb_params: GbParams | None = None,
     ) -> None:
         """Create an energy minimization configuration.
 
@@ -3742,6 +4883,10 @@ class MinimizeConfig:
         restraint_mask : str | None, optional
             Deprecated alias for passing a VMD expression to ``restraints``.
             Mutually exclusive with ``restraints``.
+        gb_params : GbParams | None, optional
+            Optional Generalized Born implicit-solvent parameters for
+            non-periodic minimization. Combining ``gb_params`` with a periodic
+            box raises ``ValueError``.
 
         Raises
         ------
@@ -3837,6 +4982,17 @@ class MinimizeConfig:
         -------
         float
             Initial step size in Å.
+        """
+        ...
+
+    @property
+    def gb_params(self) -> GbParams | None:
+        """Generalized Born implicit-solvent parameters, or ``None``.
+
+        Returns
+        -------
+        GbParams | None
+            Configured GB parameters if implicit solvent is enabled.
         """
         ...
 
@@ -3941,6 +5097,17 @@ class EnergyComponents:
         -------
         float
             1-4 electrostatic energy in kcal/mol.
+        """
+        ...
+
+    @property
+    def gb(self) -> float:
+        """Generalized Born polar solvation energy (``EGB``) in kcal/mol.
+
+        Returns
+        -------
+        float
+            GB solvation energy in kcal/mol (``0.0`` when GB is disabled).
         """
         ...
 

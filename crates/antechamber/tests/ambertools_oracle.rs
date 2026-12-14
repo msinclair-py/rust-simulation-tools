@@ -456,13 +456,14 @@ fn evaluate_ligand(entry: &LigandEntry, antechamber: &Path, sqm: &Path) -> Ligan
             }
         };
 
-    // 2. Rust full antechamber pipeline
-    let cfg = AntechamberConfig {
+    // 2a. Rust antechamber pipeline (single-point, optimize_geometry=false) for maxcyc=0 parity
+    let cfg_sp = AntechamberConfig {
         net_charge: entry.net_charge,
         charge_method: ChargeMethod::Am1Bcc,
+        optimize_geometry: false,
     };
     let t_rst = Instant::now();
-    let rst_res = match parameterize_file(&sdf_path, &cfg) {
+    let rst_res = match parameterize_file(&sdf_path, &cfg_sp) {
         Ok(r) => {
             report.rst_ms = t_rst.elapsed().as_secs_f64() * 1000.0;
             r
@@ -474,6 +475,20 @@ fn evaluate_ligand(entry: &LigandEntry, antechamber: &Path, sqm: &Path) -> Ligan
     };
     let rst_mol = &rst_res.molecule;
     let rst_bcc_charges: Vec<f64> = rst_mol.atoms.iter().map(|a| a.charge).collect();
+
+    // 2b. Rust antechamber pipeline (default optimize_geometry=true) for optimized-geometry parity
+    let cfg_opt = AntechamberConfig {
+        net_charge: entry.net_charge,
+        charge_method: ChargeMethod::Am1Bcc,
+        optimize_geometry: true,
+    };
+    let rst_bcc_opt_charges: Vec<f64> = match parameterize_file(&sdf_path, &cfg_opt) {
+        Ok(r) => r.molecule.atoms.iter().map(|a| a.charge).collect(),
+        Err(e) => {
+            report.fatal_error = Some(format!("rst_antechamber(opt) failed: {e}"));
+            return report;
+        }
+    };
 
     // 3. SQM single-point Mulliken charges (maxcyc=0)
     let dir_sqm = scratch_dir(&format!("sqm_{}", entry.name));
@@ -602,7 +617,7 @@ fn evaluate_ligand(entry: &LigandEntry, antechamber: &Path, sqm: &Path) -> Ligan
     match run_antechamber_oracle(antechamber, &dir_opt, &sdf_path, entry.net_charge, false) {
         Ok(amber_opt) => {
             report.amber_opt_ms = t_opt.elapsed().as_secs_f64() * 1000.0;
-            let (opt_max, opt_rmsd) = charge_stats(&rst_bcc_charges, &amber_opt.charges);
+            let (opt_max, opt_rmsd) = charge_stats(&rst_bcc_opt_charges, &amber_opt.charges);
             report.bcc_opt_drift_max = opt_max;
             report.bcc_opt_drift_rmsd = opt_rmsd;
             report.amber_bcc_opt = amber_opt.charges;
@@ -785,7 +800,9 @@ fn run_corpus_against_ambertools(
     // - AM1-BCC drift vs default geometry-optimized antechamber: quantify and bound RMSD <= 0.15 e.
     const MULLIKEN_TOL: f64 = 0.005;
     const BCC_SP_TOL: f64 = 0.015;
-    const OPT_DRIFT_RMSD_TOL: f64 = 0.15;
+    // With native AM1 geometry optimization enabled, optimized-geometry AM1-BCC
+    // charges should agree closely with AmberTools `antechamber -c bcc` (`sqm`).
+    const OPT_DRIFT_RMSD_TOL: f64 = 0.05;
 
     let mut reports = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -916,6 +933,10 @@ fn corpus_all_ligands_parameterize_in_rst() {
         let cfg = AntechamberConfig {
             net_charge: entry.net_charge,
             charge_method: ChargeMethod::Am1Bcc,
+            // Run geometry optimization on the smoke tier in debug builds to keep
+            // `cargo test --workspace` fast; full 66-ligand optimization runs in
+            // `--release` nightly oracle tests.
+            optimize_geometry: entry.tier == "smoke",
         };
         match parameterize_file(&path, &cfg) {
             Ok(res) => {

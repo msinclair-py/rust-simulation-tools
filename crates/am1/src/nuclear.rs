@@ -5,8 +5,8 @@
 //! The Gaussian corrections use the (K, L, M) parameters per atom.
 
 use crate::molecule::Am1Molecule;
-use crate::params::Am1Element;
-use crate::two_electron::gamma_ss;
+use crate::params::{Am1Element, AU_TO_EV, BOHR_TO_ANG};
+use crate::two_electron::{compute_charge_params, gamma_ss};
 
 /// Compute total core-core repulsion energy in eV.
 pub fn compute_nuclear_repulsion(mol: &Am1Molecule) -> f64 {
@@ -58,21 +58,28 @@ fn core_core_pair(pa: &Am1Element, pb: &Am1Element, r_ang: f64) -> f64 {
 /// where X is the heavy atom (N or O). This originates from the SQM formula:
 ///   scale = 1 + exp(-alpha_H * R) + exp(-alpha_X * R) + (R - 1) * exp(-alpha_X * R)
 /// Reference: qm2_core_core_repulsion.F90 in SQM.
-fn compute_alpha_term(pa: &Am1Element, pb: &Am1Element, r_ang: f64) -> f64 {
-    // Check for special N-H or O-H pairs
+/// If `(pa, pb)` is an N-H or O-H pair, returns `Some((h_params, heavy_params))`.
+fn nh_or_oh_pair<'a>(
+    pa: &'a Am1Element,
+    pb: &'a Am1Element,
+) -> Option<(&'a Am1Element, &'a Am1Element)> {
     let is_nh = (pa.atomic_number == 7 && pb.atomic_number == 1)
         || (pa.atomic_number == 1 && pb.atomic_number == 7);
     let is_oh = (pa.atomic_number == 8 && pb.atomic_number == 1)
         || (pa.atomic_number == 1 && pb.atomic_number == 8);
-
     if is_nh || is_oh {
-        // Identify which atom is hydrogen and which is the heavy atom (N/O)
-        let (h_params, x_params) = if pa.atomic_number == 1 {
-            (pa, pb)
+        if pa.atomic_number == 1 {
+            Some((pa, pb))
         } else {
-            (pb, pa)
-        };
+            Some((pb, pa))
+        }
+    } else {
+        None
+    }
+}
 
+fn compute_alpha_term(pa: &Am1Element, pb: &Am1Element, r_ang: f64) -> f64 {
+    if let Some((h_params, x_params)) = nh_or_oh_pair(pa, pb) {
         // SQM formula: scale = 1 + exp(-alpha_H * R) + R * exp(-alpha_X * R)
         // The heavy atom contribution is multiplied by R (from the (R-1) correction).
         let exp_h = (-h_params.alpha * r_ang).exp();
@@ -100,4 +107,47 @@ fn gaussian_correction(pa: &Am1Element, pb: &Am1Element, za: f64, zb: f64, r_ang
     }
 
     correction
+}
+
+/// Derivative of core-core repulsion d(E_AB)/d(R_ang) in eV/Angstrom.
+pub(crate) fn core_core_pair_deriv(pa: &Am1Element, pb: &Am1Element, r_ang: f64) -> f64 {
+    if r_ang < 1.0e-10 {
+        return 0.0;
+    }
+
+    let za = pa.core_charge as f64;
+    let zb = pb.core_charge as f64;
+
+    let cpa = compute_charge_params(pa);
+    let cpb = compute_charge_params(pb);
+    let r_bohr = r_ang / BOHR_TO_ANG;
+    let rho_sum = cpa.am + cpb.am;
+    let denom = (r_bohr * r_bohr + rho_sum * rho_sum).sqrt();
+    let gam = AU_TO_EV / denom;
+    let dgam_dr = -AU_TO_EV * r_bohr / (denom * denom * denom * BOHR_TO_ANG);
+
+    let alpha_term = compute_alpha_term(pa, pb, r_ang);
+    let dalpha_dr = compute_alpha_term_deriv(pa, pb, r_ang);
+
+    let de_base = za * zb * (dgam_dr * alpha_term + gam * dalpha_dr);
+
+    let mut de_gauss = 0.0;
+    let inv_r = 1.0 / r_ang;
+    for &(k, l, m) in pa.gaussians.iter().chain(pb.gaussians.iter()) {
+        let diff = r_ang - m;
+        let term = za * zb * inv_r * k * (-l * diff * diff).exp();
+        de_gauss -= term * (inv_r + 2.0 * l * diff);
+    }
+
+    de_base + de_gauss
+}
+
+fn compute_alpha_term_deriv(pa: &Am1Element, pb: &Am1Element, r_ang: f64) -> f64 {
+    if let Some((h_params, x_params)) = nh_or_oh_pair(pa, pb) {
+        let exp_h = (-h_params.alpha * r_ang).exp();
+        let exp_x = (-x_params.alpha * r_ang).exp();
+        -h_params.alpha * exp_h + (1.0 - x_params.alpha * r_ang) * exp_x
+    } else {
+        -pa.alpha * (-pa.alpha * r_ang).exp() - pb.alpha * (-pb.alpha * r_ang).exp()
+    }
 }
