@@ -153,7 +153,7 @@ fn binding_and_decomposition_accept_selections_and_preserve_original_residue_ind
         &coords,
         &pocket_expr,
         &lig_sel,
-        &GbParams::default(),
+        GbParams::default(),
         &SaParams::default(),
         false,
     )
@@ -269,7 +269,7 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
         &coords,
         &SubsetSelection::Residues(vec![2]),
         &SubsetSelection::Residues(vec![4]),
-        &GbParams::default(),
+        GbParams::default(),
         &SaParams::default(),
         false,
     )
@@ -307,7 +307,7 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
         &coords,
         &SubsetSelection::Residues(vec![0, 1]),
         &SubsetSelection::Residues(vec![2, 3]),
-        &GbParams::default(),
+        GbParams::default(),
         &SaParams::default(),
         false,
     )
@@ -327,7 +327,7 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
         &coords,
         &SubsetSelection::Residues(vec![0, 1]),
         &SubsetSelection::Residues(vec![2, 3]),
-        &GbParams::default(),
+        GbParams::default(),
         &SaParams::default(),
         true,
     )
@@ -342,7 +342,7 @@ fn covalent_cut_policy_allows_pocket_excision_and_guards_partner_cuts_and_overla
         &coords,
         &SubsetSelection::Atoms(vec![0, 8]),
         &SubsetSelection::Atoms(vec![9]),
-        &GbParams::default(),
+        GbParams::default(),
         &SaParams::default(),
         true,
     )

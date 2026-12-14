@@ -2118,11 +2118,21 @@ class PbParams:
         """
         ...
 
-class SaParams:
-    """Configuration parameters for non-polar surface-area solvation energy.
+class NonpolarModel:
+    """Non-polar solvation model selection (AMBER ``inp=1`` vs ``inp=2``)."""
 
-    Computes ``E_SA = surface_tension * SASA + offset`` with
-    ``surface_tension`` in kcal/(mol·Å²), ``offset`` in kcal/mol, and
+    LinearSasa: ClassVar[NonpolarModel]
+    """Linear SASA model (``inp=1``): ``ΔG_np = γ · SASA + β``."""
+
+    CavityDispersion: ClassVar[NonpolarModel]
+    """Cavity SASA + WCA attractive dispersion model (``inp=2``)."""
+
+class SaParams:
+    """Configuration parameters for non-polar solvation energy.
+
+    Supports ``LinearSasa`` (``inp=1``: ``E_SA = surface_tension * SASA + offset``)
+    and ``CavityDispersion`` (``inp=2``: cavity SASA + WCA attractive dispersion).
+    ``surface_tension`` is in kcal/(mol·Å²), ``offset`` in kcal/mol, and
     ``probe_radius`` in Å.
     """
 
@@ -2132,8 +2142,9 @@ class SaParams:
         offset: float | None = None,
         probe_radius: float | None = None,
         n_sphere_points: int | None = None,
+        nonpolar_model: NonpolarModel | None = None,
     ) -> None:
-        """Create a non-polar surface-area solvation configuration.
+        """Create a non-polar solvation configuration.
 
         Parameters
         ----------
@@ -2145,6 +2156,20 @@ class SaParams:
             Solvent probe radius in Å.
         n_sphere_points : int | None, optional
             Number of Fibonacci sphere points per atom for SASA quadrature.
+        nonpolar_model : NonpolarModel | None, optional
+            Non-polar solvation model (``LinearSasa`` default, or ``CavityDispersion``).
+        """
+        ...
+
+    @staticmethod
+    def cavity_dispersion() -> SaParams:
+        """Construct ``SaParams`` with AMBER ``inp=2`` cavity + dispersion defaults.
+
+        Returns
+        -------
+        SaParams
+            Configured with ``NonpolarModel.CavityDispersion``,
+            ``surface_tension=0.0378``, and ``offset=-0.5692``.
         """
         ...
 
@@ -2189,6 +2214,17 @@ class SaParams:
         -------
         int
             Sphere point count.
+        """
+        ...
+
+    @property
+    def nonpolar_model(self) -> NonpolarModel:
+        """Non-polar solvation model (``LinearSasa`` or ``CavityDispersion``).
+
+        Returns
+        -------
+        NonpolarModel
+            Active non-polar model.
         """
         ...
 
@@ -2367,6 +2403,28 @@ class SaEnergy:
         """
         ...
 
+    @property
+    def cavity(self) -> float:
+        """Cavity energy (``gamma * SASA + offset``) in kcal/mol.
+
+        Returns
+        -------
+        float
+            Cavity energy in kcal/mol.
+        """
+        ...
+
+    @property
+    def dispersion(self) -> float:
+        """WCA attractive dispersion energy in kcal/mol (``0.0`` for ``LinearSasa``).
+
+        Returns
+        -------
+        float
+            Dispersion energy in kcal/mol.
+        """
+        ...
+
     def per_atom_sasa(self) -> NDArray[np.float64]:
         """Return per-atom solvent-accessible surface areas in Å².
 
@@ -2374,6 +2432,16 @@ class SaEnergy:
         -------
         NDArray[np.float64]
             1D array of shape ``(n_atoms,)`` with per-atom SASA in Å².
+        """
+        ...
+
+    def per_atom_dispersion(self) -> NDArray[np.float64]:
+        """Return per-atom WCA dispersion energies in kcal/mol.
+
+        Returns
+        -------
+        NDArray[np.float64]
+            1D array of shape ``(n_atoms,)`` with per-atom dispersion in kcal/mol.
         """
         ...
 
@@ -2753,6 +2821,196 @@ class BindingResult:
         NDArray[np.float64]
             2D array of shape ``(n_complex_atoms, 3)`` in Å.
         """
+        ...
+
+class SubsystemEnergy:
+    """Single-frame energy terms (kcal/mol) for one subsystem."""
+
+    @property
+    def mm(self) -> float:
+        """Gas-phase MM energy in kcal/mol."""
+        ...
+    @property
+    def polar(self) -> float:
+        """Polar solvation energy (GB or PB) in kcal/mol."""
+        ...
+    @property
+    def sa(self) -> float:
+        """Non-polar solvation energy in kcal/mol."""
+        ...
+    def total(self) -> float:
+        """Total subsystem energy (``mm + polar + sa``) in kcal/mol."""
+        ...
+
+class SubsystemTrajectoryResult:
+    """Per-subsystem trajectory summary for 3-trajectory MM-PBSA/GBSA (kcal/mol)."""
+
+    @property
+    def frames(self) -> list[SubsystemEnergy]:
+        """Per-frame subsystem energies in kcal/mol."""
+        ...
+    @property
+    def mean_mm(self) -> float:
+        """Mean gas-phase MM energy in kcal/mol."""
+        ...
+    @property
+    def mean_polar(self) -> float:
+        """Mean polar solvation energy in kcal/mol."""
+        ...
+    @property
+    def mean_sa(self) -> float:
+        """Mean non-polar solvation energy in kcal/mol."""
+        ...
+    @property
+    def mean_total(self) -> float:
+        """Mean total energy in kcal/mol."""
+        ...
+    @property
+    def std_mm(self) -> float:
+        """Sample standard deviation of MM energy in kcal/mol."""
+        ...
+    @property
+    def std_polar(self) -> float:
+        """Sample standard deviation of polar solvation energy in kcal/mol."""
+        ...
+    @property
+    def std_sa(self) -> float:
+        """Sample standard deviation of non-polar solvation energy in kcal/mol."""
+        ...
+    @property
+    def std_total(self) -> float:
+        """Sample standard deviation of total energy in kcal/mol."""
+        ...
+    @property
+    def sem_mm(self) -> float:
+        """Standard error of the mean of MM energy in kcal/mol."""
+        ...
+    @property
+    def sem_polar(self) -> float:
+        """Standard error of the mean of polar solvation energy in kcal/mol."""
+        ...
+    @property
+    def sem_sa(self) -> float:
+        """Standard error of the mean of non-polar solvation energy in kcal/mol."""
+        ...
+    @property
+    def sem_total(self) -> float:
+        """Standard error of the mean of total energy in kcal/mol."""
+        ...
+    def last_frame_coords(self) -> NDArray[np.float64]:
+        """Coordinates ``(n_atoms, 3)`` of the last evaluated frame in Å."""
+        ...
+
+class ThreeTrajectoryBindingResult:
+    """Result of a 3-trajectory MM-PBSA/GBSA binding free energy calculation (kcal/mol)."""
+
+    @property
+    def complex(self) -> SubsystemTrajectoryResult:
+        """Complex trajectory statistics in kcal/mol."""
+        ...
+    @property
+    def receptor(self) -> SubsystemTrajectoryResult:
+        """Receptor trajectory statistics in kcal/mol."""
+        ...
+    @property
+    def ligand(self) -> SubsystemTrajectoryResult:
+        """Ligand trajectory statistics in kcal/mol."""
+        ...
+    @property
+    def mean_delta_mm(self) -> float:
+        """Ensemble-mean ΔMM energy in kcal/mol."""
+        ...
+    @property
+    def mean_delta_polar(self) -> float:
+        """Ensemble-mean ΔPolar solvation energy in kcal/mol."""
+        ...
+    @property
+    def mean_delta_sa(self) -> float:
+        """Ensemble-mean ΔSA non-polar solvation energy in kcal/mol."""
+        ...
+    @property
+    def mean_delta_total(self) -> float:
+        """Ensemble-mean ΔG_bind total energy in kcal/mol."""
+        ...
+    @property
+    def std_delta_mm(self) -> float:
+        """Propagated standard deviation of ΔMM in kcal/mol."""
+        ...
+    @property
+    def std_delta_polar(self) -> float:
+        """Propagated standard deviation of ΔPolar in kcal/mol."""
+        ...
+    @property
+    def std_delta_sa(self) -> float:
+        """Propagated standard deviation of ΔSA in kcal/mol."""
+        ...
+    @property
+    def std_delta_total(self) -> float:
+        """Propagated standard deviation of ΔG_bind in kcal/mol."""
+        ...
+    @property
+    def sem_delta_mm(self) -> float:
+        """Propagated standard error of the mean of ΔMM in kcal/mol."""
+        ...
+    @property
+    def sem_delta_polar(self) -> float:
+        """Propagated standard error of the mean of ΔPolar in kcal/mol."""
+        ...
+    @property
+    def sem_delta_sa(self) -> float:
+        """Propagated standard error of the mean of ΔSA in kcal/mol."""
+        ...
+    @property
+    def sem_delta_total(self) -> float:
+        """Propagated standard error of the mean of ΔG_bind in kcal/mol."""
+        ...
+
+class AlanineScanResult:
+    """Result of an in-memory alanine scanning calculation (kcal/mol)."""
+
+    @property
+    def residue_index(self) -> int:
+        """0-based index of the mutated residue."""
+        ...
+    @property
+    def original_residue(self) -> str:
+        """Wild-type residue name (e.g. ``'GLU'``)."""
+        ...
+    @property
+    def mutant_residue(self) -> str:
+        """Mutant residue name (e.g. ``'ALA'``)."""
+        ...
+    @property
+    def wild_type(self) -> BindingResult:
+        """Wild-type binding energy result in kcal/mol."""
+        ...
+    @property
+    def mutant(self) -> BindingResult:
+        """Alanine mutant binding energy result in kcal/mol."""
+        ...
+    @property
+    def delta_delta_mm(self) -> float:
+        """ΔΔG_MM = ΔG_MM(mutant) - ΔG_MM(wild_type) in kcal/mol."""
+        ...
+    @property
+    def delta_delta_polar(self) -> float:
+        """ΔΔG_polar = ΔG_polar(mutant) - ΔG_polar(wild_type) in kcal/mol."""
+        ...
+    @property
+    def delta_delta_sa(self) -> float:
+        """ΔΔG_SA = ΔG_SA(mutant) - ΔG_SA(wild_type) in kcal/mol."""
+        ...
+    @property
+    def delta_delta_total(self) -> float:
+        """ΔΔG_total = ΔG_bind(mutant) - ΔG_bind(wild_type) in kcal/mol."""
+        ...
+    @property
+    def std_delta_delta_total(self) -> float:
+        """Sample standard deviation of per-frame ΔΔG_total in kcal/mol."""
+        ...
+    @property
+    def sem_delta_delta_total(self) -> float:
+        """Standard error of the mean of per-frame ΔΔG_total in kcal/mol."""
         ...
 
 class ResidueContribution:
@@ -3171,18 +3429,203 @@ def compute_binding_energy_single_frame(
     """
     ...
 
+def compute_binding_energy_three_trajectory(
+    complex_topology: AmberTopology | str,
+    complex_trajectory: str,
+    receptor_topology: AmberTopology | str,
+    receptor_trajectory: str,
+    ligand_topology: AmberTopology | str,
+    ligand_trajectory: str,
+    gb_params: GbParams | None = None,
+    pb_params: PbParams | None = None,
+    sa_params: SaParams | None = None,
+    trajectory_format: str | None = None,
+    has_box: bool = False,
+    stride: int = 1,
+    start_frame: int = 0,
+    end_frame: int | None = None,
+    complex_selection: _SubsetSelectionArg | None = None,
+    receptor_selection: _SubsetSelectionArg | None = None,
+    ligand_selection: _SubsetSelectionArg | None = None,
+) -> ThreeTrajectoryBindingResult:
+    """Compute 3-trajectory MM-PBSA or MM-GBSA binding free energy in kcal/mol.
+
+    Evaluates independent complex, receptor, and ligand trajectories (supporting
+    differing frame counts and non-canceling bonded MM terms) and propagates
+    ensemble uncertainties in quadrature.
+
+    Parameters
+    ----------
+    complex_topology : AmberTopology | str
+        Complex ``AmberTopology`` or path to a Prmtop file.
+    complex_trajectory : str
+        Path to the complex trajectory (DCD or AMBER ASCII ``.mdcrd``).
+    receptor_topology : AmberTopology | str
+        Receptor ``AmberTopology`` or path to a Prmtop file.
+    receptor_trajectory : str
+        Path to the receptor trajectory.
+    ligand_topology : AmberTopology | str
+        Ligand ``AmberTopology`` or path to a Prmtop file.
+    ligand_trajectory : str
+        Path to the ligand trajectory.
+    gb_params : GbParams | None, optional
+        Generalized Born parameters (used when ``pb_params`` is ``None``).
+    pb_params : PbParams | None, optional
+        Poisson-Boltzmann parameters (enables MM-PBSA mode).
+    sa_params : SaParams | None, optional
+        Non-polar solvation parameters (``LinearSasa`` or ``CavityDispersion``).
+    trajectory_format : str | None, optional
+        Explicit trajectory format (``"dcd"`` or ``"mdcrd"``); inferred if ``None``.
+    has_box : bool, optional
+        Whether ASCII ``.mdcrd`` trajectories include periodic box lines.
+    stride : int, optional
+        Frame stride (>= 1). Defaults to ``1``.
+    start_frame : int, optional
+        0-based starting frame index. Defaults to ``0``.
+    end_frame : int | None, optional
+        Exclusive 0-based ending frame index, or ``None`` for EOF.
+    complex_selection : _SubsetSelectionArg | None, optional
+        Optional subset selection for the complex subsystem.
+    receptor_selection : _SubsetSelectionArg | None, optional
+        Optional subset selection for the receptor subsystem.
+    ligand_selection : _SubsetSelectionArg | None, optional
+        Optional subset selection for the ligand subsystem.
+
+    Returns
+    -------
+    ThreeTrajectoryBindingResult
+        Per-subsystem statistics and propagated ΔG_bind mean, std, and SEM in kcal/mol.
+    """
+    ...
+
+def compute_alanine_scan(
+    topology: AmberTopology | str,
+    trajectory_path: str,
+    target_residue: int | _SubsetSelectionArg,
+    receptor_residues: _SubsetSelectionArg | None = None,
+    ligand_residues: _SubsetSelectionArg | None = None,
+    gb_params: GbParams | None = None,
+    pb_params: PbParams | None = None,
+    sa_params: SaParams | None = None,
+    trajectory_format: str | None = None,
+    has_box: bool = False,
+    stride: int = 1,
+    start_frame: int = 0,
+    end_frame: int | None = None,
+    receptor_selection: _SubsetSelectionArg | None = None,
+    ligand_selection: _SubsetSelectionArg | None = None,
+    allow_covalent_cuts: bool = False,
+    mutant_topology: AmberTopology | str | None = None,
+) -> AlanineScanResult:
+    """Run in-memory alanine scanning over a trajectory file (kcal/mol).
+
+    Parameters
+    ----------
+    topology : AmberTopology | str
+        Wild-type complex ``AmberTopology`` or path to a Prmtop file.
+    trajectory_path : str
+        Path to the complex trajectory (DCD or AMBER ASCII ``.mdcrd``).
+    target_residue : int | _SubsetSelectionArg
+        0-based residue index or single-residue Subset selection to mutate to alanine.
+    receptor_residues : _SubsetSelectionArg | None, optional
+        Receptor residue indices (mutually exclusive with ``receptor_selection``).
+    ligand_residues : _SubsetSelectionArg | None, optional
+        Ligand residue indices (mutually exclusive with ``ligand_selection``).
+    gb_params : GbParams | None, optional
+        Generalized Born parameters (used when ``pb_params`` is ``None``).
+    pb_params : PbParams | None, optional
+        Poisson-Boltzmann parameters (enables MM-PBSA mode).
+    sa_params : SaParams | None, optional
+        Non-polar solvation parameters.
+    trajectory_format : str | None, optional
+        Explicit trajectory format (``"dcd"`` or ``"mdcrd"``); inferred if ``None``.
+    has_box : bool, optional
+        Whether ASCII ``.mdcrd`` trajectories include periodic box lines.
+    stride : int, optional
+        Frame stride (>= 1). Defaults to ``1``.
+    start_frame : int, optional
+        0-based starting frame index. Defaults to ``0``.
+    end_frame : int | None, optional
+        Exclusive 0-based ending frame index, or ``None`` for EOF.
+    receptor_selection : _SubsetSelectionArg | None, optional
+        Receptor Subset selection.
+    ligand_selection : _SubsetSelectionArg | None, optional
+        Ligand Subset selection.
+    allow_covalent_cuts : bool, optional
+        Allow covalent cuts between receptor and ligand. Defaults to ``False``.
+    mutant_topology : AmberTopology | str | None, optional
+        Optional explicit mutant complex Topology override for custom force fields.
+
+    Returns
+    -------
+    AlanineScanResult
+        Wild-type, mutant, and ΔΔG binding free energy results in kcal/mol.
+    """
+    ...
+
+def compute_alanine_scan_single_frame(
+    topology: AmberTopology,
+    coords: NDArray[np.float64],
+    target_residue: int | _SubsetSelectionArg,
+    receptor_residues: _SubsetSelectionArg | None = None,
+    ligand_residues: _SubsetSelectionArg | None = None,
+    gb_params: GbParams | None = None,
+    pb_params: PbParams | None = None,
+    sa_params: SaParams | None = None,
+    receptor_selection: _SubsetSelectionArg | None = None,
+    ligand_selection: _SubsetSelectionArg | None = None,
+    allow_covalent_cuts: bool = False,
+    mutant_topology: AmberTopology | str | None = None,
+) -> AlanineScanResult:
+    """Run in-memory alanine scanning on a single coordinate frame (Å, kcal/mol).
+
+    Parameters
+    ----------
+    topology : AmberTopology
+        Wild-type complex ``AmberTopology``.
+    coords : NDArray[np.float64]
+        Atomic coordinates of shape ``(n_atoms, 3)`` in Å.
+    target_residue : int | _SubsetSelectionArg
+        0-based residue index or single-residue Subset selection to mutate to alanine.
+    receptor_residues : _SubsetSelectionArg | None, optional
+        Receptor residue indices (mutually exclusive with ``receptor_selection``).
+    ligand_residues : _SubsetSelectionArg | None, optional
+        Ligand residue indices (mutually exclusive with ``ligand_selection``).
+    gb_params : GbParams | None, optional
+        Generalized Born parameters (used when ``pb_params`` is ``None``).
+    pb_params : PbParams | None, optional
+        Poisson-Boltzmann parameters (enables MM-PBSA mode).
+    sa_params : SaParams | None, optional
+        Non-polar solvation parameters.
+    receptor_selection : _SubsetSelectionArg | None, optional
+        Receptor Subset selection.
+    ligand_selection : _SubsetSelectionArg | None, optional
+        Ligand Subset selection.
+    allow_covalent_cuts : bool, optional
+        Allow covalent cuts between receptor and ligand. Defaults to ``False``.
+    mutant_topology : AmberTopology | str | None, optional
+        Optional explicit mutant complex Topology override for custom force fields.
+
+    Returns
+    -------
+    AlanineScanResult
+        Wild-type, mutant, and ΔΔG binding free energy results in kcal/mol.
+    """
+    ...
+
 def decompose_binding_energy(
     topology: AmberTopology,
     coords: NDArray[np.float64],
     receptor_residues: _SubsetSelectionArg | None = None,
     ligand_residues: _SubsetSelectionArg | None = None,
     gb_params: GbParams | None = None,
+    pb_params: PbParams | None = None,
     sa_params: SaParams | None = None,
     receptor_selection: _SubsetSelectionArg | None = None,
     ligand_selection: _SubsetSelectionArg | None = None,
     allow_covalent_cuts: bool = False,
 ) -> DecompositionResult:
-    """Decompose single-frame MM-GBSA binding free energy per residue in kcal/mol.
+    """Decompose single-frame MM-GBSA or MM-PBSA binding free energy per residue in kcal/mol.
 
     Parameters
     ----------
@@ -3195,7 +3638,9 @@ def decompose_binding_energy(
     ligand_residues : Selection | str | Sequence[int] | NDArray[np.integer] | None, optional
         0-based ligand residue indices (or Subset selection).
     gb_params : GbParams | None, optional
-        Generalized Born parameters. Uses defaults if ``None``.
+        Generalized Born parameters. Uses defaults if ``None`` and ``pb_params`` is ``None``.
+    pb_params : PbParams | None, optional
+        Poisson-Boltzmann parameters (enables PB per-residue decomposition).
     sa_params : SaParams | None, optional
         Non-polar surface-area parameters. Uses defaults if ``None``.
     receptor_selection : Selection | str | Sequence[int] | NDArray[np.integer] | None, optional

@@ -293,7 +293,7 @@ fn last_frame_coords_from_trajectory_works_directly_in_decomposition() {
         &coords,
         &rec_residues,
         &lig_residues,
-        &GbParams::default(),
+        GbParams::default(),
         &SaParams::default(),
     )
     .unwrap();
@@ -302,7 +302,7 @@ fn last_frame_coords_from_trajectory_works_directly_in_decomposition() {
         &traj.last_frame_coords,
         &rec_residues,
         &lig_residues,
-        &GbParams::default(),
+        GbParams::default(),
         &SaParams::default(),
     )
     .unwrap();
@@ -319,7 +319,7 @@ fn last_frame_coords_from_trajectory_works_directly_in_decomposition() {
         &coords[..2],
         &rec_residues,
         &lig_residues,
-        &GbParams::default(),
+        GbParams::default(),
         &SaParams::default(),
     )
     .expect_err("wrong coordinate count must return Err");

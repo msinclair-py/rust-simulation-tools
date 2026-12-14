@@ -7,8 +7,8 @@ use rayon;
 
 use crate::pb_grid::{assign_dielectrics, assign_kappa, auto_grid, map_charges, PbGrid};
 use crate::pb_solver::{
-    compute_elec_energy, interpolated_boundary, solve_lpbe_multigrid, BoundaryCondition,
-    PbSolveResult,
+    compute_elec_energy, compute_elec_energy_per_atom, interpolated_boundary, solve_lpbe_multigrid,
+    BoundaryCondition, PbSolveResult,
 };
 use crate::subsystem::extract_single_subsystem;
 use rst_core::selection::SubsetSelection;
@@ -205,15 +205,13 @@ fn pb_solve_with_focusing(
     (result, energy)
 }
 
-/// Compute PB polar solvation energy for a molecular system.
-///
-/// Uses two-level focusing (when `fillratio > 0`):
-/// 1. Coarse solve on a large grid with DH/Coulomb boundary conditions
-/// 2. Fine solve with boundary conditions interpolated from the coarse solution
-///
-/// Performs paired solves (solvated + reference) and returns
-/// ΔG_PB = E_solvated - E_reference (reaction field energy).
-pub fn compute_pb_energy(topology: &Topology, coords: &[[f64; 3]], params: &PbParams) -> PbEnergy {
+/// Solve paired solvated and reference PB equations and return the fine grid
+/// along with both solve results and total energies.
+fn solve_pb_pair(
+    topology: &Topology,
+    coords: &[[f64; 3]],
+    params: &PbParams,
+) -> (PbGrid, (PbSolveResult, f64), (PbSolveResult, f64)) {
     let charges = topology.charges();
     let radii = topology.radii();
 
@@ -312,9 +310,44 @@ pub fn compute_pb_energy(topology: &Topology, coords: &[[f64; 3]], params: &PbPa
         e_solv - e_ref
     );
 
+    (fine_grid, (result_solv, e_solv), (result_ref, e_ref))
+}
+
+/// Compute PB polar solvation energy for a molecular system.
+///
+/// Uses two-level focusing (when `fillratio > 0`):
+/// 1. Coarse solve on a large grid with DH/Coulomb boundary conditions
+/// 2. Fine solve with boundary conditions interpolated from the coarse solution
+///
+/// Performs paired solves (solvated + reference) and returns
+/// ΔG_PB = E_solvated - E_reference (reaction field energy).
+pub fn compute_pb_energy(topology: &Topology, coords: &[[f64; 3]], params: &PbParams) -> PbEnergy {
+    let (_grid, (_result_solv, e_solv), (_result_ref, e_ref)) =
+        solve_pb_pair(topology, coords, params);
+
     PbEnergy {
         total: e_solv - e_ref,
     }
+}
+
+/// Compute per-atom PB reaction-field energy `0.5 * q_i * (phi_solv(r_i) - phi_ref(r_i))`
+/// in kcal/mol. The sum over all atoms equals [`compute_pb_energy`]`(...).total`.
+pub fn compute_pb_per_atom(
+    topology: &Topology,
+    coords: &[[f64; 3]],
+    params: &PbParams,
+) -> Vec<f64> {
+    let (fine_grid, (result_solv, _), (result_ref, _)) = solve_pb_pair(topology, coords, params);
+    let charges = topology.charges();
+    let e_solv_per_atom =
+        compute_elec_energy_per_atom(&fine_grid, &result_solv.potential, coords, charges);
+    let e_ref_per_atom =
+        compute_elec_energy_per_atom(&fine_grid, &result_ref.potential, coords, charges);
+    e_solv_per_atom
+        .into_iter()
+        .zip(e_ref_per_atom)
+        .map(|(s, r)| s - r)
+        .collect()
 }
 
 /// Compute PB polar solvation energy on `topology` or an optional subset `selection`,

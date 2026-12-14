@@ -85,7 +85,7 @@ fn decomposition_pair_terms_match_reference() {
         &coords,
         &SubsetSelection::Residues(rec),
         &SubsetSelection::Residues(lig),
-        &GbParams::default(),
+        GbParams::default(),
         &SaParams::default(),
         true,
     )

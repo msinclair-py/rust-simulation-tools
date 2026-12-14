@@ -1171,6 +1171,24 @@ pub fn solve_lpbe_multigrid(
     }
 }
 
+/// Compute per-atom electrostatic energy from the potential and atomic charges.
+///
+/// E_i = 0.5 * q_i * phi(r_i)
+///
+/// where phi is in kcal/mol/e (the 332.0522 conversion is embedded in the PBE).
+pub fn compute_elec_energy_per_atom(
+    grid: &PbGrid,
+    potential: &[f64],
+    coords: &[[f64; 3]],
+    charges: &[f64],
+) -> Vec<f64> {
+    coords
+        .iter()
+        .zip(charges.iter())
+        .map(|(c, &q)| 0.5 * q * grid.interpolate_with_data(c, potential))
+        .collect()
+}
+
 /// Compute the electrostatic energy from the potential and atomic charges.
 ///
 /// E = 0.5 * sum_i q_i * phi(r_i)
@@ -1182,12 +1200,9 @@ pub fn compute_elec_energy(
     coords: &[[f64; 3]],
     charges: &[f64],
 ) -> f64 {
-    let mut energy = 0.0;
-    for (c, &q) in coords.iter().zip(charges.iter()) {
-        let phi = grid.interpolate_with_data(c, potential);
-        energy += q * phi;
-    }
-    0.5 * energy
+    compute_elec_energy_per_atom(grid, potential, coords, charges)
+        .into_iter()
+        .sum()
 }
 
 #[cfg(test)]

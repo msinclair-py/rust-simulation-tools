@@ -6,9 +6,11 @@ from pathlib import Path
 
 from rust_simulation_tools import (
     read_prmtop,
+    read_inpcrd,
     GbModel,
     GbParams,
     PbParams,
+    NonpolarModel,
     SaParams,
     DcdReader,
     compute_mm_energy,
@@ -17,6 +19,9 @@ from rust_simulation_tools import (
     compute_pb_energy,
     compute_binding_energy,
     compute_binding_energy_single_frame,
+    compute_binding_energy_three_trajectory,
+    compute_alanine_scan,
+    compute_alanine_scan_single_frame,
     decompose_binding_energy,
     interaction_entropy,
     quasi_harmonic_entropy,
@@ -800,6 +805,143 @@ class TestParamGetters:
         ]:
             with pytest.raises(AttributeError):
                 setattr(custom, attr, val)
+
+
+PROTEIN_PROTEIN_DIR = (
+    Path(__file__).parent.parent
+    / "crates"
+    / "mmpbsa"
+    / "tests"
+    / "fixtures"
+    / "complexes"
+    / "protein_protein"
+)
+
+
+def _write_mdcrd(path: Path, frames: list[np.ndarray]) -> None:
+    lines = ["synthetic mdcrd\n"]
+    for frame in frames:
+        flat = np.asarray(frame, dtype=np.float64).ravel()
+        chunks = [f"{v:8.3f}" for v in flat]
+        for i in range(0, len(chunks), 10):
+            lines.append("".join(chunks[i : i + 10]) + "\n")
+    path.write_text("".join(lines))
+
+
+class TestMmpbsaWorkflows115:
+    """Smoke tests for 3-trajectory binding, PB decomposition, alanine scanning, and inp=2."""
+
+    def test_three_trajectory_binding_differing_frames_and_variance(self, tmp_path):
+        com_top = read_prmtop(str(PROTEIN_PROTEIN_DIR / "complex.prmtop"))
+        rec_top = read_prmtop(str(PROTEIN_PROTEIN_DIR / "receptor.prmtop"))
+        lig_top = read_prmtop(str(PROTEIN_PROTEIN_DIR / "ligand.prmtop"))
+        coords, _ = read_inpcrd(str(PROTEIN_PROTEIN_DIR / "complex.inpcrd"))
+
+        n_rec = rec_top.n_atoms
+        com_frames = [coords, coords + 0.01, coords - 0.01]
+        rec_frames = [coords[:n_rec], coords[:n_rec] + 0.02]
+        lig_frames = [coords[n_rec:], coords[n_rec:] + 0.03, coords[n_rec:] - 0.02, coords[n_rec:] + 0.01]
+
+        com_traj = tmp_path / "com.mdcrd"
+        rec_traj = tmp_path / "rec.mdcrd"
+        lig_traj = tmp_path / "lig.mdcrd"
+        _write_mdcrd(com_traj, com_frames)
+        _write_mdcrd(rec_traj, rec_frames)
+        _write_mdcrd(lig_traj, lig_frames)
+
+        res = compute_binding_energy_three_trajectory(
+            com_top,
+            str(com_traj),
+            rec_top,
+            str(rec_traj),
+            lig_top,
+            str(lig_traj),
+        )
+        assert len(res.complex.frames) == 3
+        assert len(res.receptor.frames) == 2
+        assert len(res.ligand.frames) == 4
+        assert res.mean_delta_total == pytest.approx(
+            res.complex.mean_total - res.receptor.mean_total - res.ligand.mean_total,
+            abs=1e-10,
+        )
+        expected_std = np.sqrt(
+            res.complex.std_total**2 + res.receptor.std_total**2 + res.ligand.std_total**2
+        )
+        assert res.std_delta_total == pytest.approx(expected_std, abs=1e-10)
+        expected_sem = np.sqrt(
+            res.complex.sem_total**2 + res.receptor.sem_total**2 + res.ligand.sem_total**2
+        )
+        assert res.sem_delta_total == pytest.approx(expected_sem, abs=1e-10)
+
+    def test_pb_per_residue_decomposition(self):
+        top = read_prmtop(str(PROTEIN_PROTEIN_DIR / "complex.prmtop"))
+        coords, _ = read_inpcrd(str(PROTEIN_PROTEIN_DIR / "complex.inpcrd"))
+        rec_res = list(range(0, 7))
+        lig_res = list(range(7, top.n_residues))
+        pb = PbParams(grid_spacing=1.0, grid_buffer=6.0, fillratio=0.0, tolerance=1e-5)
+
+        frame = compute_binding_energy_single_frame(
+            top, coords, receptor_residues=rec_res, ligand_residues=lig_res, pb_params=pb
+        )
+        decomp = decompose_binding_energy(
+            top, coords, receptor_residues=rec_res, ligand_residues=lig_res, pb_params=pb
+        )
+        all_res = [*decomp.receptor_residues, *decomp.ligand_residues]
+        assert len(decomp.receptor_residues) == 7
+        assert len(decomp.ligand_residues) == top.n_residues - 7
+        assert sum(r.polar for r in all_res) == pytest.approx(frame.delta_polar, abs=1e-8)
+        assert sum(r.total() for r in all_res) == pytest.approx(frame.delta_total, abs=1e-8)
+
+    def test_alanine_scanning_single_frame_trajectory_and_rejections(self, tmp_path):
+        top = read_prmtop(str(PROTEIN_PROTEIN_DIR / "complex.prmtop"))
+        coords, _ = read_inpcrd(str(PROTEIN_PROTEIN_DIR / "complex.inpcrd"))
+        rec_res = list(range(0, 7))
+        lig_res = list(range(7, top.n_residues))
+
+        # Residue 1 is ALA -> rejected cleanly
+        with pytest.raises(ValueError, match="already alanine"):
+            compute_alanine_scan_single_frame(
+                top, coords, 1, receptor_residues=rec_res, ligand_residues=lig_res
+            )
+
+        # Residue 2 is GLU -> succeeds
+        res = compute_alanine_scan_single_frame(
+            top, coords, 2, receptor_residues=rec_res, ligand_residues=lig_res
+        )
+        assert res.residue_index == 2
+        assert res.original_residue == "GLU"
+        assert res.mutant_residue == "ALA"
+        assert res.delta_delta_total == pytest.approx(
+            res.mutant.mean_delta_total - res.wild_type.mean_delta_total, abs=1e-10
+        )
+
+        # Trajectory alanine scan
+        traj_path = tmp_path / "ala.mdcrd"
+        _write_mdcrd(traj_path, [coords, coords])
+        traj_res = compute_alanine_scan(
+            top, str(traj_path), 2, receptor_residues=rec_res, ligand_residues=lig_res
+        )
+        assert len(traj_res.wild_type.frames) == 2
+        assert len(traj_res.mutant.frames) == 2
+        assert traj_res.delta_delta_total == pytest.approx(res.delta_delta_total, abs=1e-2)
+
+    def test_inp2_cavity_dispersion_nonpolar(self):
+        top = read_prmtop(str(PROTEIN_PROTEIN_DIR / "complex.prmtop"))
+        coords, _ = read_inpcrd(str(PROTEIN_PROTEIN_DIR / "complex.inpcrd"))
+
+        sa_inp1 = SaParams()
+        assert sa_inp1.nonpolar_model == NonpolarModel.LinearSasa
+        e1 = compute_sa_energy(top, coords, sa_inp1)
+        assert e1.dispersion == 0.0
+        assert e1.cavity == pytest.approx(e1.total, abs=1e-12)
+
+        sa_inp2 = SaParams.cavity_dispersion()
+        assert sa_inp2.nonpolar_model == NonpolarModel.CavityDispersion
+        e2 = compute_sa_energy(top, coords, sa_inp2)
+        assert e2.cavity > 0.0
+        assert e2.dispersion < 0.0
+        assert e2.total == pytest.approx(e2.cavity + e2.dispersion, abs=1e-12)
+        assert e2.per_atom_dispersion().sum() == pytest.approx(e2.dispersion, abs=1e-10)
 
 
 if __name__ == "__main__":

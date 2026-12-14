@@ -9,6 +9,7 @@
 #![allow(clippy::len_without_is_empty)]
 #![allow(clippy::doc_lazy_continuation)]
 
+pub mod alanine_scan;
 pub mod binding;
 pub mod decomposition;
 pub mod entropy;
@@ -32,10 +33,14 @@ pub enum MmpbsaError {
     TrajectoryIo(String),
     #[error("No frames found in trajectory")]
     EmptyTrajectory,
-    #[error(
-        "Per-residue decomposition requires GB solvation, but BindingModel is configured with PB"
-    )]
-    DecompositionRequiresGb,
+    #[error("Cannot mutate residue {residue_index} ({residue_label}) to alanine: {reason}")]
+    UnsupportedAlanineMutation {
+        residue_index: usize,
+        residue_label: String,
+        reason: String,
+    },
+    #[error("Invalid alanine scanning target: {0}")]
+    InvalidAlanineTarget(String),
 }
 
 /// Compute the Debye-Hückel screening parameter κ in Å⁻¹.
