@@ -6,7 +6,6 @@
 //! molecule, plus its share of the SA non-polar term.
 
 use crate::binding::{BindingModel, BindingSpec, SolvationMethod};
-use crate::gb_energy::GbParams;
 use crate::sa_energy::{SaEnergy, SaParams};
 use crate::subsystem::{CovalentCutWarning, PartnerSubsystem};
 use crate::MmpbsaError;
@@ -52,8 +51,8 @@ pub struct DecompositionResult {
 ///
 /// For each residue in the receptor (and ligand), computes the sum of its
 /// pairwise non-bonded interactions (vdW + electrostatic) with all atoms in
-/// the partner molecule. GB and SA contributions are computed as the
-/// difference between the complex and isolated subsystem values, distributed
+/// the partner molecule. Polar (GB or PB) and SA contributions are computed as
+/// the difference between the complex and isolated subsystem values, distributed
 /// per-atom and summed per-residue.
 ///
 /// # Arguments
@@ -61,14 +60,14 @@ pub struct DecompositionResult {
 /// * `coords` - Complex coordinates in Angstroms
 /// * `receptor_residues` - 0-based residue indices for the receptor
 /// * `ligand_residues` - 0-based residue indices for the ligand
-/// * `gb_params` - GB calculation parameters
+/// * `solvation` - GB or PB solvation parameters (`&GbParams`, `&PbParams`, or `SolvationMethod`)
 /// * `sa_params` - SA calculation parameters
 pub fn decompose_binding_energy(
     complex_top: &Topology,
     coords: &[[f64; 3]],
     receptor_residues: &[usize],
     ligand_residues: &[usize],
-    gb_params: &GbParams,
+    solvation: impl Into<SolvationMethod>,
     sa_params: &SaParams,
 ) -> Result<DecompositionResult, MmpbsaError> {
     decompose_binding_energy_selections(
@@ -76,7 +75,7 @@ pub fn decompose_binding_energy(
         coords,
         &SubsetSelection::Residues(receptor_residues.to_vec()),
         &SubsetSelection::Residues(ligand_residues.to_vec()),
-        gb_params,
+        solvation,
         sa_params,
         false,
     )
@@ -88,7 +87,7 @@ pub fn decompose_binding_energy_selections(
     coords: &[[f64; 3]],
     receptor: &SubsetSelection,
     ligand: &SubsetSelection,
-    gb_params: &GbParams,
+    solvation: impl Into<SolvationMethod>,
     sa_params: &SaParams,
     allow_covalent_cuts: bool,
 ) -> Result<DecompositionResult, MmpbsaError> {
@@ -96,7 +95,7 @@ pub fn decompose_binding_energy_selections(
         receptor: receptor.clone(),
         ligand: ligand.clone(),
         allow_covalent_cuts,
-        solvation_method: SolvationMethod::GB(gb_params.clone()),
+        solvation_method: solvation.into(),
         sa_params: sa_params.clone(),
     };
     let model = BindingModel::new(complex_top, &spec, Some(coords))?;
@@ -137,9 +136,9 @@ pub(crate) struct FrameDecompositionInputs<'a> {
     pub complex_top: &'a Topology,
     pub complex_mm: &'a MmModel,
     pub complex_coords: &'a [[f64; 3]],
-    pub complex_gb_per_atom: Vec<f64>,
-    pub receptor_gb_per_atom: Vec<f64>,
-    pub ligand_gb_per_atom: Vec<f64>,
+    pub complex_polar_per_atom: Vec<f64>,
+    pub receptor_polar_per_atom: Vec<f64>,
+    pub ligand_polar_per_atom: Vec<f64>,
     pub complex_sa: SaEnergy,
     pub receptor_sa: SaEnergy,
     pub ligand_sa: SaEnergy,
@@ -155,9 +154,9 @@ pub(crate) fn decompose_from_inputs(inputs: FrameDecompositionInputs<'_>) -> Dec
         complex_top,
         complex_mm: mm,
         complex_coords,
-        complex_gb_per_atom,
-        receptor_gb_per_atom,
-        ligand_gb_per_atom,
+        complex_polar_per_atom,
+        receptor_polar_per_atom,
+        ligand_polar_per_atom,
         complex_sa,
         receptor_sa: rec_sa,
         ligand_sa: lig_sa,
@@ -199,24 +198,34 @@ pub(crate) fn decompose_from_inputs(inputs: FrameDecompositionInputs<'_>) -> Dec
         }
     }
 
-    // Exact per-atom GB decomposition: ΔE_GB(i) = E_GB,complex(i) - E_GB,isolated(i),
-    // where each atom receives its self-energy plus half of every pairwise GB interaction.
-    let distribute_gb = |atoms: &[usize], sub_gb: &[f64], terms: &mut [ResidueTerms]| {
+    // Exact per-atom polar (GB or PB) decomposition: ΔE_polar(i) = E_polar,complex(i) - E_polar,isolated(i).
+    let distribute_polar = |atoms: &[usize], sub_polar: &[f64], terms: &mut [ResidueTerms]| {
         for (local_i, &global_i) in atoms.iter().enumerate() {
-            terms[atom_res[global_i]].polar += complex_gb_per_atom[global_i] - sub_gb[local_i];
+            terms[atom_res[global_i]].polar +=
+                complex_polar_per_atom[global_i] - sub_polar[local_i];
         }
     };
-    distribute_gb(&rec_sel.atom_indices, &receptor_gb_per_atom, &mut rec_terms);
-    distribute_gb(&lig_sel.atom_indices, &ligand_gb_per_atom, &mut lig_terms);
+    distribute_polar(
+        &rec_sel.atom_indices,
+        &receptor_polar_per_atom,
+        &mut rec_terms,
+    );
+    distribute_polar(
+        &lig_sel.atom_indices,
+        &ligand_polar_per_atom,
+        &mut lig_terms,
+    );
 
-    let distribute_sa = |atoms: &[usize], sub_sasa: &[f64], terms: &mut [ResidueTerms]| {
+    let distribute_sa = |atoms: &[usize], sub_sa: &SaEnergy, terms: &mut [ResidueTerms]| {
         for (local_i, &global_i) in atoms.iter().enumerate() {
-            let delta_sasa = complex_sa.per_atom_sasa[global_i] - sub_sasa[local_i];
-            terms[atom_res[global_i]].sa += sa_params.surface_tension * delta_sasa;
+            let delta_sasa = complex_sa.per_atom_sasa[global_i] - sub_sa.per_atom_sasa[local_i];
+            let delta_disp =
+                complex_sa.per_atom_dispersion[global_i] - sub_sa.per_atom_dispersion[local_i];
+            terms[atom_res[global_i]].sa += sa_params.surface_tension * delta_sasa + delta_disp;
         }
     };
-    distribute_sa(&rec_sel.atom_indices, &rec_sa.per_atom_sasa, &mut rec_terms);
-    distribute_sa(&lig_sel.atom_indices, &lig_sa.per_atom_sasa, &mut lig_terms);
+    distribute_sa(&rec_sel.atom_indices, &rec_sa, &mut rec_terms);
+    distribute_sa(&lig_sel.atom_indices, &lig_sa, &mut lig_terms);
 
     DecompositionResult {
         receptor_residues: assemble_contributions(receptor, source_residue_labels, &rec_terms),

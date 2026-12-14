@@ -57,11 +57,18 @@ use std::time::Instant;
 use rst_core::amber::inpcrd::parse_inpcrd;
 use rst_core::amber::prmtop::parse_prmtop;
 use rst_core::selection::SubsetSelection;
+use rst_core::trajectory::FrameRange;
 use rst_mm::MmModel;
-use rst_mmpbsa::binding::{BindingModel, BindingSpec, SolvationMethod};
+use rst_mmpbsa::alanine_scan::{
+    compute_alanine_scan_single_frame, mutate_residue_to_alanine, AlanineScanOptions,
+};
+use rst_mmpbsa::binding::{
+    compute_binding_energy_three_trajectory, BindingModel, BindingSpec, SolvationMethod,
+    SubsystemTrajectoryInput, ThreeTrajectorySpec, TrajectoryFormat, TrajectoryOptions,
+};
 use rst_mmpbsa::gb_energy::{compute_born_radii, compute_gb_energy, GbModel, GbParams};
 use rst_mmpbsa::pb_energy::PbParams;
-use rst_mmpbsa::sa_energy::SaParams;
+use rst_mmpbsa::sa_energy::{compute_sa_energy, SaParams};
 
 /// Locate an AmberTools binary on `PATH`, or return `None` (skip) unless
 /// `RST_REQUIRE_AMBERTOOLS` is set.
@@ -976,11 +983,10 @@ struct AmberResidueDecomp {
 
 /// Parse the `DELTAS: / Total Energy Decomposition:` CSV table from `FINAL_DECOMP_MMPBSA.dat`
 /// for the Generalized Born solvent section.
-fn parse_mmpbsa_gb_decomp(text: &str) -> Vec<AmberResidueDecomp> {
-    let gb_marker = "Generalized Born solvent";
+fn parse_mmpbsa_decomp(text: &str, solvent_marker: &str) -> Vec<AmberResidueDecomp> {
     let start = text
-        .find(gb_marker)
-        .expect("FINAL_DECOMP_MMPBSA.dat missing Generalized Born solvent section");
+        .find(solvent_marker)
+        .unwrap_or_else(|| panic!("FINAL_DECOMP_MMPBSA.dat missing `{solvent_marker}` section"));
     let deltas_marker = "Total Energy Decomposition:";
     let rel_start = text[start..]
         .find(deltas_marker)
@@ -1021,6 +1027,10 @@ fn parse_mmpbsa_gb_decomp(text: &str) -> Vec<AmberResidueDecomp> {
         });
     }
     rows
+}
+
+fn parse_mmpbsa_gb_decomp(text: &str) -> Vec<AmberResidueDecomp> {
+    parse_mmpbsa_decomp(text, "Generalized Born solvent")
 }
 
 fn pearson_r(xs: &[f64], ys: &[f64]) -> f64 {
@@ -1267,4 +1277,360 @@ fn per_residue_decomposition_validation_against_mmpbsa_py() {
             found_kernel.then_some(amber_kernel_ms),
         );
     }
+}
+
+fn write_ascii_mdcrd(path: &Path, frames: &[Vec<[f64; 3]>]) {
+    let mut out = String::from("oracle validation mdcrd\n");
+    for frame in frames {
+        let flat: Vec<f64> = frame.iter().flat_map(|c| c.iter().copied()).collect();
+        for (idx, val) in flat.iter().enumerate() {
+            let _ = write!(out, "{val:8.3}");
+            if (idx + 1) % 10 == 0 || idx + 1 == flat.len() {
+                out.push('\n');
+            }
+        }
+    }
+    std::fs::write(path, out).unwrap();
+}
+
+#[test]
+fn three_trajectory_binding_validation_against_mmpbsa_py() {
+    let Some(mmpbsa_py) = find_amber_tool("MMPBSA.py") else {
+        return;
+    };
+
+    let fix_dir = complexes_dir().join("protein_protein");
+    let com_top = parse_prmtop(fix_dir.join("complex.prmtop")).unwrap();
+    let rec_top = parse_prmtop(fix_dir.join("receptor.prmtop")).unwrap();
+    let lig_top = parse_prmtop(fix_dir.join("ligand.prmtop")).unwrap();
+    let coords = parse_inpcrd(fix_dir.join("complex.inpcrd"))
+        .unwrap()
+        .positions;
+    let n_rec = rec_top.n_atoms();
+
+    let dir = scratch_dir("three_traj");
+    let com_traj = dir.join("com.mdcrd");
+    let rec_traj = dir.join("rec.mdcrd");
+    let lig_traj = dir.join("lig.mdcrd");
+    // Non-rigid perturbations so per-frame energies vary (std > 0, sem > 0) and
+    // bonded MM terms do not cancel between complex and isolated trajectories.
+    let perturb_complex = |pts: &[[f64; 3]], lig_dx: f64| -> Vec<[f64; 3]> {
+        pts.iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if i >= n_rec {
+                    [c[0] + lig_dx, c[1], c[2]]
+                } else {
+                    *c
+                }
+            })
+            .collect()
+    };
+    let stretch_atom0 = |pts: &[[f64; 3]], dx: f64| -> Vec<[f64; 3]> {
+        let mut out = pts.to_vec();
+        out[0][0] += dx;
+        out
+    };
+    write_ascii_mdcrd(&com_traj, &[coords.clone(), perturb_complex(&coords, 0.25)]);
+    write_ascii_mdcrd(
+        &rec_traj,
+        &[
+            coords[..n_rec].to_vec(),
+            stretch_atom0(&coords[..n_rec], 0.05),
+            stretch_atom0(&coords[..n_rec], -0.04),
+        ],
+    );
+    write_ascii_mdcrd(
+        &lig_traj,
+        &[
+            coords[n_rec..].to_vec(),
+            stretch_atom0(&coords[n_rec..], 0.04),
+        ],
+    );
+
+    let mmpbsa_in = "&general\n  keep_files=0, verbose=1,\n/\n&gb\n  igb=2, saltcon=0.15,\n/\n";
+    std::fs::write(dir.join("mmpbsa.in"), mmpbsa_in).unwrap();
+    let amberhome = amberhome_for(&mmpbsa_py);
+    let output = Command::new(&mmpbsa_py)
+        .current_dir(&dir)
+        .env("AMBERHOME", &amberhome)
+        .args([
+            "-O",
+            "-i",
+            "mmpbsa.in",
+            "-o",
+            "FINAL_RESULTS_MMPBSA.dat",
+            "-cp",
+            fix_dir.join("complex.prmtop").to_str().unwrap(),
+            "-rp",
+            fix_dir.join("receptor.prmtop").to_str().unwrap(),
+            "-lp",
+            fix_dir.join("ligand.prmtop").to_str().unwrap(),
+            "-y",
+            com_traj.to_str().unwrap(),
+            "-yr",
+            rec_traj.to_str().unwrap(),
+            "-yl",
+            lig_traj.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to execute MMPBSA.py");
+    assert!(
+        output.status.success(),
+        "3-traj MMPBSA.py failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let dat = std::fs::read_to_string(dir.join("FINAL_RESULTS_MMPBSA.dat")).unwrap();
+    let sec = parse_mmpbsa_section(&dat, "GENERALIZED BORN:");
+
+    let traj_opts = TrajectoryOptions {
+        format: TrajectoryFormat::Mdcrd { has_box: false },
+        range: FrameRange::default(),
+    };
+    let spec = ThreeTrajectorySpec {
+        solvation_method: SolvationMethod::GB(GbParams {
+            model: GbModel::ObcI,
+            salt_concentration: 0.15,
+            ..GbParams::default()
+        }),
+        sa_params: SaParams::default(),
+    };
+    let res = compute_binding_energy_three_trajectory(
+        &SubsystemTrajectoryInput::new(&com_top, &com_traj, traj_opts.clone()),
+        &SubsystemTrajectoryInput::new(&rec_top, &rec_traj, traj_opts.clone()),
+        &SubsystemTrajectoryInput::new(&lig_top, &lig_traj, traj_opts),
+        &spec,
+    )
+    .expect("3-trajectory binding failed");
+
+    let amber_egb = sec.diff["EGB"];
+    assert!(
+        (res.mean_delta_polar - amber_egb).abs() < 0.1,
+        "3-traj ΔEGB: rust={:.4}, amber={:.4}",
+        res.mean_delta_polar,
+        amber_egb
+    );
+    assert!(
+        res.std_delta_total > 0.0 && res.sem_delta_total > 0.0,
+        "3-traj non-rigid frames must produce positive propagated uncertainty"
+    );
+    let expected_std = (res.complex.std_total.powi(2)
+        + res.receptor.std_total.powi(2)
+        + res.ligand.std_total.powi(2))
+    .sqrt();
+    assert!((res.std_delta_total - expected_std).abs() < 1e-10);
+    if let Some(&amber_total) = sec.diff.get("DELTA TOTAL") {
+        assert!(
+            (res.mean_delta_total - amber_total).abs() < 3.5,
+            "3-traj ΔG_total: rust={:.4}, amber={:.4}",
+            res.mean_delta_total,
+            amber_total
+        );
+    }
+}
+
+#[test]
+fn pb_per_residue_decomposition_validation_against_mmpbsa_py() {
+    let Some(mmpbsa_py) = find_amber_tool("MMPBSA.py") else {
+        return;
+    };
+
+    let fix_dir = complexes_dir().join("protein_protein");
+    let top = parse_prmtop(fix_dir.join("complex.prmtop")).unwrap();
+    let coords = parse_inpcrd(fix_dir.join("complex.inpcrd"))
+        .unwrap()
+        .positions;
+    let rec_res: Vec<usize> = (0..7).collect();
+    let lig_res: Vec<usize> = (7..top.n_residues()).collect();
+
+    let mmpbsa_in = "&general\n  keep_files=0, verbose=1,\n/\n&pb\n  istrng=0.15, inp=1, fillratio=4.0, scale=2.0,\n/\n&decomp\n  idecomp=1, dec_verbose=0,\n/\n";
+    let (_dat, decomp_opt, _) = run_mmpbsa(&mmpbsa_py, &fix_dir, "pb_decomp", mmpbsa_in, true);
+    let decomp_text = decomp_opt.expect("FINAL_DECOMP_MMPBSA.dat missing");
+    let amber_rows: BTreeMap<usize, AmberResidueDecomp> =
+        parse_mmpbsa_decomp(&decomp_text, "Poisson Boltzmann solvent")
+            .into_iter()
+            .map(|r| (r.residue_index, r))
+            .collect();
+
+    let spec = BindingSpec {
+        receptor: SubsetSelection::Residues(rec_res),
+        ligand: SubsetSelection::Residues(lig_res),
+        allow_covalent_cuts: false,
+        solvation_method: SolvationMethod::PB(PbParams {
+            salt_concentration: 0.15,
+            grid_spacing: 0.5,
+            fillratio: 4.0,
+            ..PbParams::default()
+        }),
+        sa_params: SaParams::default(),
+    };
+    let model = BindingModel::new(&top, &spec, Some(&coords)).unwrap();
+    let decomp = model.decompose_frame(&coords).unwrap();
+
+    let mut r_tot = Vec::new();
+    let mut a_tot = Vec::new();
+    for r in decomp
+        .receptor_residues
+        .iter()
+        .chain(decomp.ligand_residues.iter())
+    {
+        if let Some(ar) = amber_rows.get(&r.residue_index) {
+            r_tot.push(r.total());
+            a_tot.push(ar.total);
+        }
+    }
+    let rho = spearman_rho(&r_tot, &a_tot);
+    assert!(
+        rho >= 0.85,
+        "PB per-residue decomp Spearman rho={rho:.3} < 0.85"
+    );
+}
+
+#[test]
+fn alanine_scanning_validation_against_mmpbsa_py() {
+    let Some(mmpbsa_py) = find_amber_tool("MMPBSA.py") else {
+        return;
+    };
+
+    let fix_dir = complexes_dir().join("protein_protein");
+    let wt_top = parse_prmtop(fix_dir.join("complex.prmtop")).unwrap();
+    let coords = parse_inpcrd(fix_dir.join("complex.inpcrd"))
+        .unwrap()
+        .positions;
+    let rec_res: Vec<usize> = (0..7).collect();
+    let lig_res: Vec<usize> = (7..wt_top.n_residues()).collect();
+
+    // Mutate GLU (0-based residue 2) -> ALA
+    let mutation = mutate_residue_to_alanine(&wt_top, 2).unwrap();
+    let dir = scratch_dir("ala_scan");
+    let mut_com_prmtop = dir.join("mut_complex.prmtop");
+    let mut_rec_prmtop = dir.join("mut_receptor.prmtop");
+    mutation.topology.write_prmtop(&mut_com_prmtop).unwrap();
+    let rec_atoms: Vec<usize> = (0..7)
+        .flat_map(|r| mutation.topology.residue_range(r))
+        .collect();
+    mutation
+        .topology
+        .subset(&rec_atoms)
+        .unwrap()
+        .write_prmtop(&mut_rec_prmtop)
+        .unwrap();
+
+    let mmpbsa_in =
+        "&general\n  keep_files=0, verbose=1,\n/\n&gb\n  igb=2, saltcon=0.15,\n/\n&alanine_scanning\n/\n";
+    std::fs::write(dir.join("mmpbsa.in"), mmpbsa_in).unwrap();
+    let amberhome = amberhome_for(&mmpbsa_py);
+    let output = Command::new(&mmpbsa_py)
+        .current_dir(&dir)
+        .env("AMBERHOME", &amberhome)
+        .args([
+            "-O",
+            "-i",
+            "mmpbsa.in",
+            "-o",
+            "FINAL_RESULTS_MMPBSA.dat",
+            "-cp",
+            fix_dir.join("complex.prmtop").to_str().unwrap(),
+            "-rp",
+            fix_dir.join("receptor.prmtop").to_str().unwrap(),
+            "-lp",
+            fix_dir.join("ligand.prmtop").to_str().unwrap(),
+            "-mc",
+            mut_com_prmtop.to_str().unwrap(),
+            "-mr",
+            mut_rec_prmtop.to_str().unwrap(),
+            "-y",
+            fix_dir.join("complex.inpcrd").to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to execute MMPBSA.py");
+    assert!(
+        output.status.success(),
+        "alanine scanning MMPBSA.py failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let spec = BindingSpec {
+        receptor: SubsetSelection::Residues(rec_res),
+        ligand: SubsetSelection::Residues(lig_res),
+        allow_covalent_cuts: false,
+        solvation_method: SolvationMethod::GB(GbParams {
+            model: GbModel::ObcI,
+            salt_concentration: 0.15,
+            ..GbParams::default()
+        }),
+        sa_params: SaParams::default(),
+    };
+    let res = compute_alanine_scan_single_frame(
+        &wt_top,
+        &coords,
+        2usize,
+        &spec,
+        &AlanineScanOptions::default(),
+    )
+    .unwrap();
+    let dat = std::fs::read_to_string(dir.join("FINAL_RESULTS_MMPBSA.dat")).unwrap();
+    let amber_ddg: f64 = dat
+        .lines()
+        .find(|l| l.contains("DELTA DELTA G binding"))
+        .and_then(|l| l.split('=').nth(1))
+        .and_then(|rhs| rhs.split_whitespace().next())
+        .and_then(|tok| tok.parse::<f64>().ok())
+        .expect("FINAL_RESULTS_MMPBSA.dat missing `DELTA DELTA G binding`");
+    assert!(
+        (res.delta_delta_total - amber_ddg).abs() < 2.0,
+        "alanine scan ΔΔG: rust={:.4}, amber={:.4}",
+        res.delta_delta_total,
+        amber_ddg
+    );
+}
+
+#[test]
+fn inp2_nonpolar_solvation_validation_against_mmpbsa_py() {
+    let Some(mmpbsa_py) = find_amber_tool("MMPBSA.py") else {
+        return;
+    };
+
+    let fix_dir = complexes_dir().join("protein_protein");
+    let top = parse_prmtop(fix_dir.join("complex.prmtop")).unwrap();
+    let coords = parse_inpcrd(fix_dir.join("complex.inpcrd"))
+        .unwrap()
+        .positions;
+
+    let mmpbsa_in = "&general\n  keep_files=0, verbose=1,\n/\n&pb\n  istrng=0.15, inp=2, fillratio=4.0, scale=2.0,\n/\n";
+    let (dat, _, _) = run_mmpbsa(&mmpbsa_py, &fix_dir, "inp2_nonpolar", mmpbsa_in, false);
+    let sec = parse_mmpbsa_section(&dat, "POISSON BOLTZMANN:");
+
+    let sa = compute_sa_energy(&top, &coords, &SaParams::cavity_dispersion());
+    let amber_edisper = *sec
+        .complex
+        .get("EDISPER")
+        .expect("MMPBSA.py inp=2 output missing EDISPER");
+    let amber_enpolar = *sec
+        .complex
+        .get("ENPOLAR")
+        .expect("MMPBSA.py inp=2 output missing ENPOLAR");
+
+    assert_eq!(
+        sa.dispersion.signum(),
+        amber_edisper.signum(),
+        "inp=2 EDISPER sign mismatch: rust={:.3}, amber={:.3}",
+        sa.dispersion,
+        amber_edisper
+    );
+    assert_eq!(
+        sa.cavity.signum(),
+        amber_enpolar.signum(),
+        "inp=2 ENPOLAR sign mismatch: rust={:.3}, amber={:.3}",
+        sa.cavity,
+        amber_enpolar
+    );
+    let disp_ratio = sa.dispersion / amber_edisper;
+    assert!(
+        (0.5..=1.5).contains(&disp_ratio),
+        "inp=2 EDISPER ratio out of bounds: rust={:.3}, amber={:.3} (ratio={disp_ratio:.3})",
+        sa.dispersion,
+        amber_edisper
+    );
 }

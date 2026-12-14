@@ -9,7 +9,6 @@ use rst_mmpbsa::decomposition::decompose_binding_energy_selections;
 use rst_mmpbsa::gb_energy::GbParams;
 use rst_mmpbsa::pb_energy::PbParams;
 use rst_mmpbsa::sa_energy::SaParams;
-use rst_mmpbsa::MmpbsaError;
 
 /// Small solvated complex fixture:
 /// - Res 0: "ALA" (2 atoms) — receptor
@@ -247,22 +246,77 @@ fn binding_model_decomposes_gb_frame_and_matches_free_function() {
 }
 
 #[test]
-fn binding_model_decompose_frame_rejects_pb_with_typed_error() {
+fn binding_model_decompose_frame_supports_pb_and_conserves_total_energy() {
     let (top, coords) = solvated_dimer_fixture();
+    let pb_params = PbParams {
+        grid_spacing: 0.5,
+        grid_buffer: 6.0,
+        fillratio: 0.0,
+        tolerance: 1e-6,
+        ..PbParams::default()
+    };
     let spec = BindingSpec {
         receptor: SubsetSelection::Residues(vec![0]),
         ligand: SubsetSelection::Residues(vec![1]),
         allow_covalent_cuts: false,
-        solvation_method: SolvationMethod::PB(PbParams::default()),
+        solvation_method: SolvationMethod::PB(pb_params.clone()),
         sa_params: SaParams::default(),
     };
 
     let model = BindingModel::new(&top, &spec, Some(&coords)).expect("BindingModel::new failed");
-    let err = model
+    let frame = model
+        .evaluate_frame(&coords)
+        .expect("PB evaluate_frame failed");
+    let decomp = model
         .decompose_frame(&coords)
-        .expect_err("PB BindingModel::decompose_frame must return an error");
+        .expect("PB BindingModel::decompose_frame should succeed");
+
+    assert_eq!(decomp.receptor_residues.len(), 1);
+    assert_eq!(decomp.ligand_residues.len(), 1);
+
+    let all_res: Vec<_> = decomp
+        .receptor_residues
+        .iter()
+        .chain(decomp.ligand_residues.iter())
+        .collect();
+    let sum_polar: f64 = all_res.iter().map(|r| r.polar).sum();
+    let sum_sa: f64 = all_res.iter().map(|r| r.sa).sum();
+    let sum_mm: f64 = all_res.iter().map(|r| r.vdw + r.elec).sum();
+    let sum_total: f64 = all_res.iter().map(|r| r.total()).sum();
+
     assert!(
-        matches!(err, MmpbsaError::DecompositionRequiresGb),
-        "expected MmpbsaError::DecompositionRequiresGb, got {err:?}"
+        (sum_polar - frame.delta_polar).abs() < 1e-10,
+        "PB polar decomp sum ({sum_polar}) != delta_polar ({})",
+        frame.delta_polar
     );
+    assert!(
+        (sum_sa - frame.delta_sa).abs() < 1e-10,
+        "PB sa decomp sum ({sum_sa}) != delta_sa ({})",
+        frame.delta_sa
+    );
+    assert!(
+        (sum_mm - frame.delta_mm).abs() < 1e-10,
+        "PB mm decomp sum ({sum_mm}) != delta_mm ({})",
+        frame.delta_mm
+    );
+    assert!(
+        (sum_total - frame.delta_total).abs() < 1e-10,
+        "PB total decomp sum ({sum_total}) != delta_total ({})",
+        frame.delta_total
+    );
+
+    let via_free = decompose_binding_energy_selections(
+        &top,
+        &coords,
+        &spec.receptor,
+        &spec.ligand,
+        &pb_params,
+        &spec.sa_params,
+        false,
+    )
+    .expect("PB decompose_binding_energy_selections failed");
+    assert!(
+        (decomp.receptor_residues[0].polar - via_free.receptor_residues[0].polar).abs() < 1e-12
+    );
+    assert!((decomp.ligand_residues[0].polar - via_free.ligand_residues[0].polar).abs() < 1e-12);
 }

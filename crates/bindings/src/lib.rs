@@ -36,13 +36,17 @@ use rst_minimize::force::EnergyComponents;
 use rst_minimize::minimizer;
 use rst_minimize::{minimize_with_options, CoordinatesInput, MinimizeFileError, TopologyInput};
 
-use rst_mmpbsa::binding::{self, BindingSpec, SolvationMethod, TrajectoryOptions};
+use rst_mmpbsa::alanine_scan::{self, AlanineScanOptions};
+use rst_mmpbsa::binding::{
+    self, BindingSpec, SolvationMethod, SubsystemTrajectoryInput, ThreeTrajectorySpec,
+    TrajectoryOptions,
+};
 use rst_mmpbsa::decomposition;
 use rst_mmpbsa::entropy;
 use rst_mmpbsa::gb_energy::{self, GbModel, GbParams};
 use rst_mmpbsa::mm_energy::compute_mm_energy_subset;
 use rst_mmpbsa::pb_energy::{self, PbParams};
-use rst_mmpbsa::sa_energy::{self, SaParams};
+use rst_mmpbsa::sa_energy::{self, NonpolarModel, SaParams};
 use rst_mmpbsa::CovalentCutWarning;
 
 // ============================================================================
@@ -1280,6 +1284,30 @@ impl PyPbParams {
     }
 }
 
+/// Non-polar solvation model (`LinearSasa` / `inp=1` or `CavityDispersion` / `inp=2`).
+#[pyclass(name = "NonpolarModel", eq, eq_int, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PyNonpolarModel {
+    LinearSasa = 1,
+    CavityDispersion = 2,
+}
+
+impl PyNonpolarModel {
+    fn to_rust(self) -> NonpolarModel {
+        match self {
+            PyNonpolarModel::LinearSasa => NonpolarModel::LinearSasa,
+            PyNonpolarModel::CavityDispersion => NonpolarModel::CavityDispersion,
+        }
+    }
+
+    fn from_rust(model: NonpolarModel) -> Self {
+        match model {
+            NonpolarModel::LinearSasa => PyNonpolarModel::LinearSasa,
+            NonpolarModel::CavityDispersion => PyNonpolarModel::CavityDispersion,
+        }
+    }
+}
+
 /// Non-polar surface-area solvation parameters (`surface_tension` in kcal/(mol·Å²),
 /// `offset` in kcal/mol, `probe_radius` in Å).
 #[pyclass(name = "SaParams")]
@@ -1291,14 +1319,18 @@ struct PySaParams {
 #[pymethods]
 impl PySaParams {
     #[new]
-    #[pyo3(signature = (surface_tension=None, offset=None, probe_radius=None, n_sphere_points=None))]
+    #[pyo3(signature = (surface_tension=None, offset=None, probe_radius=None, n_sphere_points=None, nonpolar_model=None))]
     fn new(
         surface_tension: Option<f64>,
         offset: Option<f64>,
         probe_radius: Option<f64>,
         n_sphere_points: Option<usize>,
+        nonpolar_model: Option<PyNonpolarModel>,
     ) -> Self {
-        let mut params = SaParams::default();
+        let mut params = match nonpolar_model {
+            Some(m) => SaParams::from_model(m.to_rust()),
+            None => SaParams::default(),
+        };
         if let Some(v) = surface_tension {
             params.surface_tension = v;
         }
@@ -1312,6 +1344,14 @@ impl PySaParams {
             params.n_sphere_points = v;
         }
         PySaParams { inner: params }
+    }
+
+    /// Construct `SaParams` configured for AMBER `inp=2` (`CavityDispersion`) defaults.
+    #[staticmethod]
+    fn cavity_dispersion() -> Self {
+        PySaParams {
+            inner: SaParams::cavity_dispersion(),
+        }
     }
 
     #[getter]
@@ -1329,6 +1369,10 @@ impl PySaParams {
     #[getter]
     fn n_sphere_points(&self) -> usize {
         self.inner.n_sphere_points
+    }
+    #[getter]
+    fn nonpolar_model(&self) -> PyNonpolarModel {
+        PyNonpolarModel::from_rust(self.inner.nonpolar_model)
     }
 }
 
@@ -1417,9 +1461,21 @@ impl PySaEnergy {
     fn total_sasa(&self) -> f64 {
         self.inner.total_sasa
     }
+    #[getter]
+    fn cavity(&self) -> f64 {
+        self.inner.cavity
+    }
+    #[getter]
+    fn dispersion(&self) -> f64 {
+        self.inner.dispersion
+    }
 
     fn per_atom_sasa<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.inner.per_atom_sasa.clone())
+    }
+
+    fn per_atom_dispersion<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.inner.per_atom_dispersion.clone())
     }
 }
 
@@ -1582,6 +1638,234 @@ impl PyBindingResult {
     /// Stripped complex coordinates `(n_complex_atoms, 3)` of the last analyzed frame in Å.
     fn last_frame_coords<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
         coords_to_array2(&self.inner.last_frame_coords).to_pyarray(py)
+    }
+}
+
+/// Single-frame energy terms (kcal/mol) for one subsystem (complex, receptor, or ligand).
+#[pyclass(name = "SubsystemEnergy")]
+struct PySubsystemEnergy {
+    inner: binding::SubsystemEnergy,
+}
+
+#[pymethods]
+impl PySubsystemEnergy {
+    #[getter]
+    fn mm(&self) -> f64 {
+        self.inner.mm
+    }
+    #[getter]
+    fn polar(&self) -> f64 {
+        self.inner.polar
+    }
+    #[getter]
+    fn sa(&self) -> f64 {
+        self.inner.sa
+    }
+    fn total(&self) -> f64 {
+        self.inner.total()
+    }
+}
+
+/// Per-subsystem trajectory summary for 3-trajectory MM-PBSA/GBSA (energies in kcal/mol).
+#[pyclass(name = "SubsystemTrajectoryResult")]
+struct PySubsystemTrajectoryResult {
+    inner: binding::SubsystemTrajectoryResult,
+}
+
+#[pymethods]
+impl PySubsystemTrajectoryResult {
+    #[getter]
+    fn frames(&self) -> Vec<PySubsystemEnergy> {
+        self.inner
+            .frames
+            .iter()
+            .map(|f| PySubsystemEnergy { inner: f.clone() })
+            .collect()
+    }
+    #[getter]
+    fn mean_mm(&self) -> f64 {
+        self.inner.mean_mm
+    }
+    #[getter]
+    fn mean_polar(&self) -> f64 {
+        self.inner.mean_polar
+    }
+    #[getter]
+    fn mean_sa(&self) -> f64 {
+        self.inner.mean_sa
+    }
+    #[getter]
+    fn mean_total(&self) -> f64 {
+        self.inner.mean_total
+    }
+    #[getter]
+    fn std_mm(&self) -> f64 {
+        self.inner.std_mm
+    }
+    #[getter]
+    fn std_polar(&self) -> f64 {
+        self.inner.std_polar
+    }
+    #[getter]
+    fn std_sa(&self) -> f64 {
+        self.inner.std_sa
+    }
+    #[getter]
+    fn std_total(&self) -> f64 {
+        self.inner.std_total
+    }
+    #[getter]
+    fn sem_mm(&self) -> f64 {
+        self.inner.sem_mm
+    }
+    #[getter]
+    fn sem_polar(&self) -> f64 {
+        self.inner.sem_polar
+    }
+    #[getter]
+    fn sem_sa(&self) -> f64 {
+        self.inner.sem_sa
+    }
+    #[getter]
+    fn sem_total(&self) -> f64 {
+        self.inner.sem_total
+    }
+    fn last_frame_coords<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        coords_to_array2(&self.inner.last_frame_coords).to_pyarray(py)
+    }
+}
+
+/// Result of a 3-trajectory MM-PBSA/GBSA binding free energy calculation (energies in kcal/mol).
+#[pyclass(name = "ThreeTrajectoryBindingResult")]
+struct PyThreeTrajectoryBindingResult {
+    inner: binding::ThreeTrajectoryBindingResult,
+}
+
+#[pymethods]
+impl PyThreeTrajectoryBindingResult {
+    #[getter]
+    fn complex(&self) -> PySubsystemTrajectoryResult {
+        PySubsystemTrajectoryResult {
+            inner: self.inner.complex.clone(),
+        }
+    }
+    #[getter]
+    fn receptor(&self) -> PySubsystemTrajectoryResult {
+        PySubsystemTrajectoryResult {
+            inner: self.inner.receptor.clone(),
+        }
+    }
+    #[getter]
+    fn ligand(&self) -> PySubsystemTrajectoryResult {
+        PySubsystemTrajectoryResult {
+            inner: self.inner.ligand.clone(),
+        }
+    }
+    #[getter]
+    fn mean_delta_mm(&self) -> f64 {
+        self.inner.mean_delta_mm
+    }
+    #[getter]
+    fn mean_delta_polar(&self) -> f64 {
+        self.inner.mean_delta_polar
+    }
+    #[getter]
+    fn mean_delta_sa(&self) -> f64 {
+        self.inner.mean_delta_sa
+    }
+    #[getter]
+    fn mean_delta_total(&self) -> f64 {
+        self.inner.mean_delta_total
+    }
+    #[getter]
+    fn std_delta_mm(&self) -> f64 {
+        self.inner.std_delta_mm
+    }
+    #[getter]
+    fn std_delta_polar(&self) -> f64 {
+        self.inner.std_delta_polar
+    }
+    #[getter]
+    fn std_delta_sa(&self) -> f64 {
+        self.inner.std_delta_sa
+    }
+    #[getter]
+    fn std_delta_total(&self) -> f64 {
+        self.inner.std_delta_total
+    }
+    #[getter]
+    fn sem_delta_mm(&self) -> f64 {
+        self.inner.sem_delta_mm
+    }
+    #[getter]
+    fn sem_delta_polar(&self) -> f64 {
+        self.inner.sem_delta_polar
+    }
+    #[getter]
+    fn sem_delta_sa(&self) -> f64 {
+        self.inner.sem_delta_sa
+    }
+    #[getter]
+    fn sem_delta_total(&self) -> f64 {
+        self.inner.sem_delta_total
+    }
+}
+
+/// Result of an in-memory alanine scanning calculation (energies in kcal/mol).
+#[pyclass(name = "AlanineScanResult")]
+struct PyAlanineScanResult {
+    inner: alanine_scan::AlanineScanResult,
+}
+
+#[pymethods]
+impl PyAlanineScanResult {
+    #[getter]
+    fn residue_index(&self) -> usize {
+        self.inner.residue_index
+    }
+    #[getter]
+    fn original_residue(&self) -> &str {
+        &self.inner.original_residue
+    }
+    #[getter]
+    fn mutant_residue(&self) -> &str {
+        &self.inner.mutant_residue
+    }
+    #[getter]
+    fn wild_type(&self) -> PyBindingResult {
+        PyBindingResult {
+            inner: self.inner.wild_type.clone(),
+        }
+    }
+    #[getter]
+    fn mutant(&self) -> PyBindingResult {
+        PyBindingResult {
+            inner: self.inner.mutant.clone(),
+        }
+    }
+    #[getter]
+    fn delta_delta_mm(&self) -> f64 {
+        self.inner.delta_delta_mm
+    }
+    #[getter]
+    fn delta_delta_polar(&self) -> f64 {
+        self.inner.delta_delta_polar
+    }
+    #[getter]
+    fn delta_delta_sa(&self) -> f64 {
+        self.inner.delta_delta_sa
+    }
+    #[getter]
+    fn delta_delta_total(&self) -> f64 {
+        self.inner.delta_delta_total
+    }
+    #[getter]
+    fn std_delta_delta_total(&self) -> f64 {
+        self.inner.std_delta_delta_total
+    }
+    #[getter]
+    fn sem_delta_delta_total(&self) -> f64 {
+        self.inner.sem_delta_delta_total
     }
 }
 
@@ -1940,9 +2224,9 @@ fn compute_binding_energy_single_frame_py(
     Ok(PyFrameEnergy { inner })
 }
 
-/// Decompose single-frame MM-GBSA binding energy (kcal/mol) per residue for `coords` in Å.
+/// Decompose single-frame MM-GBSA or MM-PBSA binding energy (kcal/mol) per residue for `coords` in Å.
 #[pyfunction]
-#[pyo3(name = "decompose_binding_energy", signature = (topology, coords, receptor_residues=None, ligand_residues=None, gb_params=None, sa_params=None, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false))]
+#[pyo3(name = "decompose_binding_energy", signature = (topology, coords, receptor_residues=None, ligand_residues=None, gb_params=None, pb_params=None, sa_params=None, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false))]
 fn decompose_binding_energy_py(
     py: Python<'_>,
     topology: &PyTopology,
@@ -1950,6 +2234,7 @@ fn decompose_binding_energy_py(
     receptor_residues: Option<&Bound<'_, PyAny>>,
     ligand_residues: Option<&Bound<'_, PyAny>>,
     gb_params: Option<&PyGbParams>,
+    pb_params: Option<&PyPbParams>,
     sa_params: Option<&PySaParams>,
     receptor_selection: Option<&Bound<'_, PyAny>>,
     ligand_selection: Option<&Bound<'_, PyAny>>,
@@ -1958,20 +2243,238 @@ fn decompose_binding_energy_py(
     let coords_vec = array2_to_coords(&coords.as_array());
     let rec_target = extract_partner_target(receptor_residues, receptor_selection, "receptor")?;
     let lig_target = extract_partner_target(ligand_residues, ligand_selection, "ligand")?;
-    let gb = gb_params.map(|p| p.inner.clone()).unwrap_or_default();
+    let solvation = build_solvation_method(gb_params, pb_params);
     let sa = sa_params.map(|p| p.inner.clone()).unwrap_or_default();
     let inner = decomposition::decompose_binding_energy_selections(
         &topology.inner,
         &coords_vec,
         &rec_target,
         &lig_target,
-        &gb,
+        solvation,
         &sa,
         allow_covalent_cuts,
     )
     .map_err(|e| PyValueError::new_err(e.to_string()))?;
     emit_py_warnings(py, &inner.warnings)?;
     Ok(PyDecompositionResult { inner })
+}
+
+fn extract_topology_arg(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Topology> {
+    if let Ok(t) = obj.extract::<PyRef<PyTopology>>() {
+        Ok(t.inner.clone())
+    } else if let Ok(path) = obj.extract::<&str>() {
+        parse_prmtop(path).map_err(PyIOError::new_err)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "{name} must be an AmberTopology object or a path string"
+        )))
+    }
+}
+
+fn extract_single_residue_target(obj: &Bound<'_, PyAny>) -> PyResult<SubsetSelection> {
+    if let Ok(idx) = obj.extract::<usize>() {
+        Ok(SubsetSelection::Residues(vec![idx]))
+    } else if let Some(target) = extract_selection_or_expr(obj) {
+        Ok(target)
+    } else {
+        Ok(SubsetSelection::Residues(extract_usize_vec(
+            obj,
+            "target_residue",
+        )?))
+    }
+}
+
+/// Compute 3-trajectory MM-PBSA/GBSA binding energy (kcal/mol) from independent
+/// complex, receptor, and ligand topologies and trajectories.
+#[pyfunction]
+#[pyo3(name = "compute_binding_energy_three_trajectory", signature = (complex_topology, complex_trajectory, receptor_topology, receptor_trajectory, ligand_topology, ligand_trajectory, gb_params=None, pb_params=None, sa_params=None, trajectory_format=None, has_box=false, stride=1, start_frame=0, end_frame=None, complex_selection=None, receptor_selection=None, ligand_selection=None))]
+fn compute_binding_energy_three_trajectory_py(
+    py: Python<'_>,
+    complex_topology: &Bound<'_, PyAny>,
+    complex_trajectory: &str,
+    receptor_topology: &Bound<'_, PyAny>,
+    receptor_trajectory: &str,
+    ligand_topology: &Bound<'_, PyAny>,
+    ligand_trajectory: &str,
+    gb_params: Option<&PyGbParams>,
+    pb_params: Option<&PyPbParams>,
+    sa_params: Option<&PySaParams>,
+    trajectory_format: Option<&str>,
+    has_box: bool,
+    stride: usize,
+    start_frame: usize,
+    end_frame: Option<usize>,
+    complex_selection: Option<&Bound<'_, PyAny>>,
+    receptor_selection: Option<&Bound<'_, PyAny>>,
+    ligand_selection: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyThreeTrajectoryBindingResult> {
+    let com_top = extract_topology_arg(complex_topology, "complex_topology")?;
+    let rec_top = extract_topology_arg(receptor_topology, "receptor_topology")?;
+    let lig_top = extract_topology_arg(ligand_topology, "ligand_topology")?;
+
+    let range = FrameRange {
+        start: start_frame,
+        end: end_frame,
+        stride,
+    };
+    let make_opts = |path: &str| -> PyResult<TrajectoryOptions> {
+        let format =
+            TrajectoryFormat::resolve(std::path::Path::new(path), trajectory_format, has_box)
+                .map_err(PyValueError::new_err)?;
+        Ok(TrajectoryOptions { format, range })
+    };
+
+    let mut com_in = SubsystemTrajectoryInput::new(
+        &com_top,
+        std::path::Path::new(complex_trajectory),
+        make_opts(complex_trajectory)?,
+    );
+    if let Some(sel) = extract_optional_subset_selection(complex_selection, None)? {
+        com_in = com_in.with_selection(sel);
+    }
+
+    let mut rec_in = SubsystemTrajectoryInput::new(
+        &rec_top,
+        std::path::Path::new(receptor_trajectory),
+        make_opts(receptor_trajectory)?,
+    );
+    if let Some(sel) = extract_optional_subset_selection(receptor_selection, None)? {
+        rec_in = rec_in.with_selection(sel);
+    }
+
+    let mut lig_in = SubsystemTrajectoryInput::new(
+        &lig_top,
+        std::path::Path::new(ligand_trajectory),
+        make_opts(ligand_trajectory)?,
+    );
+    if let Some(sel) = extract_optional_subset_selection(ligand_selection, None)? {
+        lig_in = lig_in.with_selection(sel);
+    }
+
+    let spec = ThreeTrajectorySpec {
+        solvation_method: build_solvation_method(gb_params, pb_params),
+        sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
+    };
+    let inner = binding::compute_binding_energy_three_trajectory(&com_in, &rec_in, &lig_in, &spec)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    emit_py_warnings(py, &inner.complex.warnings)?;
+    emit_py_warnings(py, &inner.receptor.warnings)?;
+    emit_py_warnings(py, &inner.ligand.warnings)?;
+    Ok(PyThreeTrajectoryBindingResult { inner })
+}
+
+/// Run in-memory alanine scanning over a trajectory file (energies in kcal/mol).
+#[pyfunction]
+#[pyo3(name = "compute_alanine_scan", signature = (topology, trajectory_path, target_residue, receptor_residues=None, ligand_residues=None, gb_params=None, pb_params=None, sa_params=None, trajectory_format=None, has_box=false, stride=1, start_frame=0, end_frame=None, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false, mutant_topology=None))]
+fn compute_alanine_scan_py(
+    py: Python<'_>,
+    topology: &Bound<'_, PyAny>,
+    trajectory_path: &str,
+    target_residue: &Bound<'_, PyAny>,
+    receptor_residues: Option<&Bound<'_, PyAny>>,
+    ligand_residues: Option<&Bound<'_, PyAny>>,
+    gb_params: Option<&PyGbParams>,
+    pb_params: Option<&PyPbParams>,
+    sa_params: Option<&PySaParams>,
+    trajectory_format: Option<&str>,
+    has_box: bool,
+    stride: usize,
+    start_frame: usize,
+    end_frame: Option<usize>,
+    receptor_selection: Option<&Bound<'_, PyAny>>,
+    ligand_selection: Option<&Bound<'_, PyAny>>,
+    allow_covalent_cuts: bool,
+    mutant_topology: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyAlanineScanResult> {
+    let topo = extract_topology_arg(topology, "topology")?;
+    let mut_topo = match mutant_topology {
+        Some(obj) => Some(extract_topology_arg(obj, "mutant_topology")?),
+        None => None,
+    };
+    let target = extract_single_residue_target(target_residue)?;
+    let spec = BindingSpec {
+        receptor: extract_partner_target(receptor_residues, receptor_selection, "receptor")?,
+        ligand: extract_partner_target(ligand_residues, ligand_selection, "ligand")?,
+        allow_covalent_cuts,
+        solvation_method: build_solvation_method(gb_params, pb_params),
+        sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
+    };
+    let format = TrajectoryFormat::resolve(
+        std::path::Path::new(trajectory_path),
+        trajectory_format,
+        has_box,
+    )
+    .map_err(PyValueError::new_err)?;
+    let traj_opts = TrajectoryOptions {
+        format,
+        range: FrameRange {
+            start: start_frame,
+            end: end_frame,
+            stride,
+        },
+    };
+    let opts = AlanineScanOptions {
+        mutant_topology: mut_topo.as_ref(),
+    };
+    let inner = alanine_scan::compute_alanine_scan(
+        &topo,
+        std::path::Path::new(trajectory_path),
+        &target,
+        &spec,
+        &traj_opts,
+        &opts,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    emit_py_warnings(py, &inner.wild_type.warnings)?;
+    emit_py_warnings(py, &inner.mutant.warnings)?;
+    Ok(PyAlanineScanResult { inner })
+}
+
+/// Run in-memory alanine scanning on a single coordinate frame (coords in Å, energies in kcal/mol).
+#[pyfunction]
+#[pyo3(name = "compute_alanine_scan_single_frame", signature = (topology, coords, target_residue, receptor_residues=None, ligand_residues=None, gb_params=None, pb_params=None, sa_params=None, receptor_selection=None, ligand_selection=None, allow_covalent_cuts=false, mutant_topology=None))]
+fn compute_alanine_scan_single_frame_py(
+    py: Python<'_>,
+    topology: &PyTopology,
+    coords: PyReadonlyArray2<f64>,
+    target_residue: &Bound<'_, PyAny>,
+    receptor_residues: Option<&Bound<'_, PyAny>>,
+    ligand_residues: Option<&Bound<'_, PyAny>>,
+    gb_params: Option<&PyGbParams>,
+    pb_params: Option<&PyPbParams>,
+    sa_params: Option<&PySaParams>,
+    receptor_selection: Option<&Bound<'_, PyAny>>,
+    ligand_selection: Option<&Bound<'_, PyAny>>,
+    allow_covalent_cuts: bool,
+    mutant_topology: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyAlanineScanResult> {
+    let coords_vec = array2_to_coords(&coords.as_array());
+    let mut_topo = match mutant_topology {
+        Some(obj) => Some(extract_topology_arg(obj, "mutant_topology")?),
+        None => None,
+    };
+    let target = extract_single_residue_target(target_residue)?;
+    let spec = BindingSpec {
+        receptor: extract_partner_target(receptor_residues, receptor_selection, "receptor")?,
+        ligand: extract_partner_target(ligand_residues, ligand_selection, "ligand")?,
+        allow_covalent_cuts,
+        solvation_method: build_solvation_method(gb_params, pb_params),
+        sa_params: sa_params.map(|p| p.inner.clone()).unwrap_or_default(),
+    };
+    let opts = AlanineScanOptions {
+        mutant_topology: mut_topo.as_ref(),
+    };
+    let inner = alanine_scan::compute_alanine_scan_single_frame(
+        &topology.inner,
+        &coords_vec,
+        &target,
+        &spec,
+        &opts,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    emit_py_warnings(py, &inner.wild_type.warnings)?;
+    emit_py_warnings(py, &inner.mutant.warnings)?;
+    Ok(PyAlanineScanResult { inner })
 }
 
 /// Estimate `-TΔS` (kcal/mol) via interaction entropy from `FrameEnergy` samples at `temperature` (K).
@@ -3480,6 +3983,7 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGbModel>()?;
     m.add_class::<PyGbParams>()?;
     m.add_class::<PyPbParams>()?;
+    m.add_class::<PyNonpolarModel>()?;
     m.add_class::<PySaParams>()?;
     m.add_class::<PyPbEnergy>()?;
     m.add_class::<PyMmEnergy>()?;
@@ -3487,6 +3991,10 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySaEnergy>()?;
     m.add_class::<PyFrameEnergy>()?;
     m.add_class::<PyBindingResult>()?;
+    m.add_class::<PySubsystemEnergy>()?;
+    m.add_class::<PySubsystemTrajectoryResult>()?;
+    m.add_class::<PyThreeTrajectoryBindingResult>()?;
+    m.add_class::<PyAlanineScanResult>()?;
     m.add_class::<PyResidueContribution>()?;
     m.add_class::<PyDecompositionResult>()?;
     m.add_class::<PyEntropyEstimate>()?;
@@ -3497,6 +4005,12 @@ fn rust_simulation_tools(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_pb_energy_py, m)?)?;
     m.add_function(wrap_pyfunction!(compute_binding_energy_py, m)?)?;
     m.add_function(wrap_pyfunction!(compute_binding_energy_single_frame_py, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        compute_binding_energy_three_trajectory_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(compute_alanine_scan_py, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_alanine_scan_single_frame_py, m)?)?;
     m.add_function(wrap_pyfunction!(decompose_binding_energy_py, m)?)?;
     m.add_function(wrap_pyfunction!(interaction_entropy_py, m)?)?;
     m.add_function(wrap_pyfunction!(quasi_harmonic_entropy_py, m)?)?;

@@ -10,6 +10,8 @@ Compute end-state binding free energies using Generalized Born (`OBC-I`/`OBC-II`
 
 ::: rust_simulation_tools.PbParams
 
+::: rust_simulation_tools.NonpolarModel
+
 ::: rust_simulation_tools.SaParams
 
 ## Result Classes
@@ -25,6 +27,14 @@ Compute end-state binding free energies using Generalized Born (`OBC-I`/`OBC-II`
 ::: rust_simulation_tools.FrameEnergy
 
 ::: rust_simulation_tools.BindingResult
+
+::: rust_simulation_tools.SubsystemEnergy
+
+::: rust_simulation_tools.SubsystemTrajectoryResult
+
+::: rust_simulation_tools.ThreeTrajectoryBindingResult
+
+::: rust_simulation_tools.AlanineScanResult
 
 ::: rust_simulation_tools.ResidueContribution
 
@@ -45,6 +55,12 @@ Compute end-state binding free energies using Generalized Born (`OBC-I`/`OBC-II`
 ::: rust_simulation_tools.compute_binding_energy
 
 ::: rust_simulation_tools.compute_binding_energy_single_frame
+
+::: rust_simulation_tools.compute_binding_energy_three_trajectory
+
+::: rust_simulation_tools.compute_alanine_scan
+
+::: rust_simulation_tools.compute_alanine_scan_single_frame
 
 ::: rust_simulation_tools.decompose_binding_energy
 

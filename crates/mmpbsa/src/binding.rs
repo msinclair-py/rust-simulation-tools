@@ -10,7 +10,7 @@ use crate::decomposition::{decompose_from_inputs, DecompositionResult, FrameDeco
 use crate::gb_energy::{
     compute_born_radii, compute_gb_energy, compute_gb_per_atom_from_radii, GbParams,
 };
-use crate::pb_energy::{compute_pb_energy, PbParams};
+use crate::pb_energy::{compute_pb_energy, compute_pb_per_atom, PbParams};
 use crate::sa_energy::{compute_sa_energy_with_model, SaEnergy, SaParams};
 use crate::subsystem::{
     build_complex_subsystem_targets, extract_coords, ComplexLayout, CovalentCutWarning,
@@ -33,6 +33,36 @@ pub enum SolvationMethod {
     GB(GbParams),
     /// Poisson-Boltzmann (slower, more accurate).
     PB(PbParams),
+}
+
+impl From<GbParams> for SolvationMethod {
+    fn from(params: GbParams) -> Self {
+        Self::GB(params)
+    }
+}
+
+impl From<&GbParams> for SolvationMethod {
+    fn from(params: &GbParams) -> Self {
+        Self::GB(params.clone())
+    }
+}
+
+impl From<PbParams> for SolvationMethod {
+    fn from(params: PbParams) -> Self {
+        Self::PB(params)
+    }
+}
+
+impl From<&PbParams> for SolvationMethod {
+    fn from(params: &PbParams) -> Self {
+        Self::PB(params.clone())
+    }
+}
+
+impl From<&SolvationMethod> for SolvationMethod {
+    fn from(method: &SolvationMethod) -> Self {
+        method.clone()
+    }
 }
 
 /// Energy components for a single subsystem in one frame.
@@ -156,13 +186,24 @@ impl PreparedSubsystem {
         }
     }
 
-    fn compute_gb_per_atom(&self, coords: &[[f64; 3]], gb_params: &GbParams) -> Vec<f64> {
-        let born_radii = compute_born_radii(&self.topology, coords, gb_params);
-        compute_gb_per_atom_from_radii(&self.topology, coords, gb_params, &born_radii)
+    fn compute_polar_per_atom(
+        &self,
+        coords: &[[f64; 3]],
+        solvation_method: &SolvationMethod,
+    ) -> Vec<f64> {
+        match solvation_method {
+            SolvationMethod::GB(gb_params) => {
+                let born_radii = compute_born_radii(&self.topology, coords, gb_params);
+                compute_gb_per_atom_from_radii(&self.topology, coords, gb_params, &born_radii)
+            }
+            SolvationMethod::PB(pb_params) => {
+                compute_pb_per_atom(&self.topology, coords, pb_params)
+            }
+        }
     }
 
     fn compute_sa(&self, coords: &[[f64; 3]], sa_params: &SaParams) -> SaEnergy {
-        compute_sa_energy_with_model(&self.sasa, coords, sa_params)
+        compute_sa_energy_with_model(&self.topology, &self.sasa, coords, sa_params)
     }
 }
 
@@ -255,27 +296,39 @@ impl BindingModel {
         Ok(frame)
     }
 
-    /// Compute per-residue GB/SA decomposition for a single frame.
-    ///
-    /// Returns [`MmpbsaError::DecompositionRequiresGb`] if this model is
-    /// configured with PB solvation.
+    /// Compute per-residue GB/SA or PB/SA decomposition for a single frame.
     pub fn decompose_frame(&self, coords: &[[f64; 3]]) -> Result<DecompositionResult, MmpbsaError> {
-        let gb_params = match &self.solvation_method {
-            SolvationMethod::GB(gb) => gb,
-            SolvationMethod::PB(_) => return Err(MmpbsaError::DecompositionRequiresGb),
-        };
-
         let complex_coords = self.layout.extract_frame_coords(coords)?;
         let rec_coords = extract_coords(&complex_coords, &self.layout.receptor.sel.atom_indices);
         let lig_coords = extract_coords(&complex_coords, &self.layout.ligand.sel.atom_indices);
+
+        let (complex_polar_per_atom, (receptor_polar_per_atom, ligand_polar_per_atom)) =
+            rayon::join(
+                || {
+                    self.complex
+                        .compute_polar_per_atom(&complex_coords, &self.solvation_method)
+                },
+                || {
+                    rayon::join(
+                        || {
+                            self.receptor
+                                .compute_polar_per_atom(&rec_coords, &self.solvation_method)
+                        },
+                        || {
+                            self.ligand
+                                .compute_polar_per_atom(&lig_coords, &self.solvation_method)
+                        },
+                    )
+                },
+            );
 
         let inputs = FrameDecompositionInputs {
             complex_top: &self.complex.topology,
             complex_mm: &self.complex.mm,
             complex_coords: &complex_coords,
-            complex_gb_per_atom: self.complex.compute_gb_per_atom(&complex_coords, gb_params),
-            receptor_gb_per_atom: self.receptor.compute_gb_per_atom(&rec_coords, gb_params),
-            ligand_gb_per_atom: self.ligand.compute_gb_per_atom(&lig_coords, gb_params),
+            complex_polar_per_atom,
+            receptor_polar_per_atom,
+            ligand_polar_per_atom,
             complex_sa: self.complex.compute_sa(&complex_coords, &self.sa_params),
             receptor_sa: self.receptor.compute_sa(&rec_coords, &self.sa_params),
             ligand_sa: self.ligand.compute_sa(&lig_coords, &self.sa_params),
@@ -521,6 +574,310 @@ pub fn compute_binding_energy(
     let model = BindingModel::new(complex_top, spec, Some(&init_coords))?;
     let chained = std::iter::once(Ok((first_coords, first_box))).chain(iter);
     model.evaluate_frame_stream(chained, range)
+}
+
+/// Summary statistics for a single subsystem evaluated over a trajectory.
+#[derive(Debug, Clone)]
+pub struct SubsystemTrajectoryResult {
+    pub frames: Vec<SubsystemEnergy>,
+    pub mean_mm: f64,
+    pub mean_polar: f64,
+    pub mean_sa: f64,
+    pub mean_total: f64,
+    pub std_mm: f64,
+    pub std_polar: f64,
+    pub std_sa: f64,
+    pub std_total: f64,
+    pub sem_mm: f64,
+    pub sem_polar: f64,
+    pub sem_sa: f64,
+    pub sem_total: f64,
+    pub last_frame_coords: Vec<[f64; 3]>,
+    pub warnings: Vec<CovalentCutWarning>,
+}
+
+/// Result of a 3-trajectory MM-PBSA/GBSA binding free energy calculation.
+///
+/// Complex, receptor, and ligand trajectories are evaluated independently
+/// (supporting differing frame counts and non-canceling bonded MM terms),
+/// with ensemble-mean binding uncertainties propagated in quadrature:
+/// `σ_Δ² = σ_c² + σ_r² + σ_l²`.
+#[derive(Debug, Clone)]
+pub struct ThreeTrajectoryBindingResult {
+    pub complex: SubsystemTrajectoryResult,
+    pub receptor: SubsystemTrajectoryResult,
+    pub ligand: SubsystemTrajectoryResult,
+    pub mean_delta_mm: f64,
+    pub mean_delta_polar: f64,
+    pub mean_delta_sa: f64,
+    pub mean_delta_total: f64,
+    pub std_delta_mm: f64,
+    pub std_delta_polar: f64,
+    pub std_delta_sa: f64,
+    pub std_delta_total: f64,
+    pub sem_delta_mm: f64,
+    pub sem_delta_polar: f64,
+    pub sem_delta_sa: f64,
+    pub sem_delta_total: f64,
+}
+
+/// Independent `(Topology, trajectory)` input for one subsystem in a
+/// 3-trajectory binding calculation.
+#[derive(Debug, Clone)]
+pub struct SubsystemTrajectoryInput<'a> {
+    pub topology: &'a Topology,
+    pub trajectory_path: &'a Path,
+    pub traj: TrajectoryOptions,
+    pub selection: Option<SubsetSelection>,
+}
+
+impl<'a> SubsystemTrajectoryInput<'a> {
+    pub fn new(topology: &'a Topology, trajectory_path: &'a Path, traj: TrajectoryOptions) -> Self {
+        Self {
+            topology,
+            trajectory_path,
+            traj,
+            selection: None,
+        }
+    }
+
+    pub fn with_selection(mut self, selection: SubsetSelection) -> Self {
+        self.selection = Some(selection);
+        self
+    }
+}
+
+/// Solvation and nonpolar parameters for a 3-trajectory binding calculation.
+#[derive(Debug, Clone)]
+pub struct ThreeTrajectorySpec {
+    pub solvation_method: SolvationMethod,
+    pub sa_params: SaParams,
+}
+
+impl Default for ThreeTrajectorySpec {
+    fn default() -> Self {
+        Self {
+            solvation_method: SolvationMethod::GB(GbParams::default()),
+            sa_params: SaParams::default(),
+        }
+    }
+}
+
+pub(crate) fn sample_std(values: &[f64], mean: f64) -> f64 {
+    if values.len() <= 1 {
+        return 0.0;
+    }
+    let n_minus_1 = (values.len() - 1) as f64;
+    let variance: f64 = values.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / n_minus_1;
+    variance.sqrt()
+}
+
+fn quadrature(a: f64, b: f64, c: f64) -> f64 {
+    (a * a + b * b + c * c).sqrt()
+}
+
+fn evaluate_subsystem_trajectory(
+    input: &SubsystemTrajectoryInput<'_>,
+    spec: &ThreeTrajectorySpec,
+) -> Result<SubsystemTrajectoryResult, MmpbsaError> {
+    use crate::subsystem::extract_single_subsystem;
+
+    let range = FrameRange {
+        stride: input.traj.range.stride.max(1),
+        ..input.traj.range
+    };
+
+    let mut reader = TrajectoryReader::open(
+        input.trajectory_path,
+        input.traj.format,
+        input.topology.n_atoms(),
+    )
+    .map_err(MmpbsaError::TrajectoryIo)?;
+    let mut iter = reader
+        .frames(range)
+        .map_err(MmpbsaError::TrajectoryIo)?
+        .map(|r| {
+            r.map(|f| (f.positions, f.box_lengths))
+                .map_err(MmpbsaError::TrajectoryIo)
+        });
+
+    let Some(first_res) = iter.next() else {
+        return Err(MmpbsaError::EmptyTrajectory);
+    };
+    let (first_coords, first_box) = first_res?;
+
+    let init_coords: std::borrow::Cow<'_, [[f64; 3]]> = match first_box {
+        Some(b) if first_coords.len() == input.topology.n_atoms() => {
+            let mut reimaged = first_coords.clone();
+            reimage_frame(&mut reimaged, input.topology.bonds(), b);
+            std::borrow::Cow::Owned(reimaged)
+        }
+        _ => std::borrow::Cow::Borrowed(&first_coords),
+    };
+
+    let (sub_top, atom_indices, warnings): (Topology, Option<Vec<usize>>, Vec<CovalentCutWarning>) =
+        if let Some(sel) = &input.selection {
+            let single = extract_single_subsystem(input.topology, &init_coords, Some(sel))?;
+            let indices = sel
+                .resolve_canonical(input.topology, Some(&init_coords))
+                .map_err(crate::SubsystemError::from)?;
+            (single.topology.into_owned(), Some(indices), single.warnings)
+        } else {
+            (input.topology.clone(), None, Vec::new())
+        };
+
+    let prepared = PreparedSubsystem::new(sub_top, spec.sa_params.sasa_config());
+
+    const BATCH_SIZE: usize = 64;
+    let mut frames: Vec<SubsystemEnergy> = Vec::new();
+    let mut last_frame_coords: Vec<[f64; 3]> = Vec::new();
+    let mut batch: Vec<Vec<[f64; 3]>> = Vec::with_capacity(BATCH_SIZE);
+
+    let eval_batch = |batch: &[Vec<[f64; 3]>]| -> Vec<SubsystemEnergy> {
+        let n_threads = rayon::current_num_threads();
+        if batch.len() >= n_threads {
+            batch
+                .par_iter()
+                .map(|c| prepared.evaluate(c, &spec.solvation_method, &spec.sa_params))
+                .collect()
+        } else {
+            batch
+                .iter()
+                .map(|c| prepared.evaluate(c, &spec.solvation_method, &spec.sa_params))
+                .collect()
+        }
+    };
+
+    let chained = std::iter::once(Ok((first_coords, first_box))).chain(iter);
+    for item in chained {
+        let (raw_coords, box_dims) = item?;
+        if raw_coords.len() != input.topology.n_atoms() {
+            return Err(crate::SubsystemError::CoordinateCountMismatch {
+                got: raw_coords.len(),
+                expected: input.topology.n_atoms(),
+            }
+            .into());
+        }
+        let mut coords = match &atom_indices {
+            Some(indices) => extract_coords(&raw_coords, indices),
+            None => raw_coords,
+        };
+        if let Some(box_dims) = box_dims {
+            reimage_frame(&mut coords, prepared.topology.bonds(), box_dims);
+        }
+        last_frame_coords = coords.clone();
+        batch.push(coords);
+
+        if batch.len() >= BATCH_SIZE {
+            frames.extend(eval_batch(&batch));
+            batch.clear();
+        }
+    }
+    if !batch.is_empty() {
+        frames.extend(eval_batch(&batch));
+    }
+
+    if frames.is_empty() {
+        return Err(MmpbsaError::EmptyTrajectory);
+    }
+
+    let n = frames.len() as f64;
+    let sqrt_n = n.sqrt();
+
+    let mms: Vec<f64> = frames.iter().map(|f| f.mm).collect();
+    let polars: Vec<f64> = frames.iter().map(|f| f.polar).collect();
+    let sas: Vec<f64> = frames.iter().map(|f| f.sa).collect();
+    let totals: Vec<f64> = frames.iter().map(SubsystemEnergy::total).collect();
+
+    let mean_mm = mms.iter().sum::<f64>() / n;
+    let mean_polar = polars.iter().sum::<f64>() / n;
+    let mean_sa = sas.iter().sum::<f64>() / n;
+    let mean_total = totals.iter().sum::<f64>() / n;
+
+    let std_mm = sample_std(&mms, mean_mm);
+    let std_polar = sample_std(&polars, mean_polar);
+    let std_sa = sample_std(&sas, mean_sa);
+    let std_total = sample_std(&totals, mean_total);
+
+    Ok(SubsystemTrajectoryResult {
+        frames,
+        mean_mm,
+        mean_polar,
+        mean_sa,
+        mean_total,
+        std_mm,
+        std_polar,
+        std_sa,
+        std_total,
+        sem_mm: std_mm / sqrt_n,
+        sem_polar: std_polar / sqrt_n,
+        sem_sa: std_sa / sqrt_n,
+        sem_total: std_total / sqrt_n,
+        last_frame_coords,
+        warnings,
+    })
+}
+
+/// Run a 3-trajectory MM-PBSA/GBSA binding free energy calculation from
+/// independent complex, receptor, and ligand `(Topology, trajectory)` inputs.
+pub fn compute_binding_energy_three_trajectory(
+    complex: &SubsystemTrajectoryInput<'_>,
+    receptor: &SubsystemTrajectoryInput<'_>,
+    ligand: &SubsystemTrajectoryInput<'_>,
+    spec: &ThreeTrajectorySpec,
+) -> Result<ThreeTrajectoryBindingResult, MmpbsaError> {
+    let complex_res = evaluate_subsystem_trajectory(complex, spec)?;
+    let receptor_res = evaluate_subsystem_trajectory(receptor, spec)?;
+    let ligand_res = evaluate_subsystem_trajectory(ligand, spec)?;
+
+    let mean_delta_mm = complex_res.mean_mm - receptor_res.mean_mm - ligand_res.mean_mm;
+    let mean_delta_polar = complex_res.mean_polar - receptor_res.mean_polar - ligand_res.mean_polar;
+    let mean_delta_sa = complex_res.mean_sa - receptor_res.mean_sa - ligand_res.mean_sa;
+    let mean_delta_total = complex_res.mean_total - receptor_res.mean_total - ligand_res.mean_total;
+
+    let std_delta_mm = quadrature(complex_res.std_mm, receptor_res.std_mm, ligand_res.std_mm);
+    let std_delta_polar = quadrature(
+        complex_res.std_polar,
+        receptor_res.std_polar,
+        ligand_res.std_polar,
+    );
+    let std_delta_sa = quadrature(complex_res.std_sa, receptor_res.std_sa, ligand_res.std_sa);
+    let std_delta_total = quadrature(
+        complex_res.std_total,
+        receptor_res.std_total,
+        ligand_res.std_total,
+    );
+
+    let sem_delta_mm = quadrature(complex_res.sem_mm, receptor_res.sem_mm, ligand_res.sem_mm);
+    let sem_delta_polar = quadrature(
+        complex_res.sem_polar,
+        receptor_res.sem_polar,
+        ligand_res.sem_polar,
+    );
+    let sem_delta_sa = quadrature(complex_res.sem_sa, receptor_res.sem_sa, ligand_res.sem_sa);
+    let sem_delta_total = quadrature(
+        complex_res.sem_total,
+        receptor_res.sem_total,
+        ligand_res.sem_total,
+    );
+
+    Ok(ThreeTrajectoryBindingResult {
+        complex: complex_res,
+        receptor: receptor_res,
+        ligand: ligand_res,
+        mean_delta_mm,
+        mean_delta_polar,
+        mean_delta_sa,
+        mean_delta_total,
+        std_delta_mm,
+        std_delta_polar,
+        std_delta_sa,
+        std_delta_total,
+        sem_delta_mm,
+        sem_delta_polar,
+        sem_delta_sa,
+        sem_delta_total,
+    })
 }
 
 /// Compute binding energy for a single frame from a [`BindingSpec`].
