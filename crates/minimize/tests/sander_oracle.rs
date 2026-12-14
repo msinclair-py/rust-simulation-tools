@@ -1481,3 +1481,178 @@ fn sander_minimization_parity_ubiquitin_tip3p() {
 fn sander_minimization_parity_ubiquitin_opc() {
     run_ubiquitin_solvated_parity("opc", "OPCBOX", "ubiquitin_opc");
 }
+
+/// Parse the first `EGB = <value>` energy entry from a `sander` `mdout` file.
+fn parse_mdout_egb(mdout: &str) -> Result<f64, String> {
+    for line in mdout.lines() {
+        if let Some(rest) = line.split("EGB").nth(1) {
+            if let Some(after_eq) = rest.split('=').nth(1) {
+                if let Some(tok) = after_eq.split_whitespace().next() {
+                    return tok
+                        .parse::<f64>()
+                        .map_err(|e| format!("failed to parse EGB token {tok:?}: {e}"));
+                }
+            }
+        }
+    }
+    Err("no EGB entry found in sander mdout".to_string())
+}
+
+#[test]
+fn parse_mdout_egb_extracts_first_gb_energy() {
+    let sample = " VDWAALS =      -12.3456  EEL     =     -100.1234  EGB        =      -45.6789\n";
+    let egb = parse_mdout_egb(sample).expect("parse EGB");
+    assert!((egb - (-45.6789)).abs() < 1e-12);
+}
+
+#[test]
+fn sander_gb_single_point_energy_and_forces_igb_1_2_5_8() {
+    use rst_core::amber::prmtop_writer::write_prmtop;
+    use rst_core::topology::BornRadiiSet;
+    use rst_mm::gb::{GbModel, GbParams};
+
+    let Some(sander_bin) = sander() else {
+        return;
+    };
+
+    let (_, base_top, coords, _) = load_pdb_fixture("ff19sb_peptide");
+
+    for (igb, model, radii_set) in [
+        (1, GbModel::Hct, BornRadiiSet::Mbondi),
+        (2, GbModel::ObcI, BornRadiiSet::Mbondi2),
+        (5, GbModel::ObcII, BornRadiiSet::Mbondi2),
+        (8, GbModel::GbNeck2, BornRadiiSet::Mbondi3),
+    ] {
+        let scratch = ScratchDir::new(&format!("gb_sp_igb{igb}"));
+        let top = base_top.with_born_radii(radii_set);
+        let prmtop = scratch.path().join("top.prmtop");
+        let inpcrd = scratch.path().join("coords.inpcrd");
+        write_prmtop(&top, &prmtop).expect("write prmtop");
+        write_inpcrd(
+            &Inpcrd {
+                title: format!("gb igb={igb}"),
+                positions: coords.clone(),
+                box_dimensions: None,
+                box_angles: None,
+            },
+            &inpcrd,
+        )
+        .expect("write inpcrd");
+
+        let cntrl = format!(
+            "imin=1, maxcyc=0, ntb=0, igb={igb}, cut=999.0, rgbmax=25.0, intdiel=1.0, extdiel=78.5, saltcon=0.0, gbsa=0"
+        );
+        let sander_forces =
+            run_sander_forcedump(&sander_bin, scratch.path(), &prmtop, &inpcrd, None, &cntrl);
+        let mdout = std::fs::read_to_string(scratch.path().join("mdout")).expect("read mdout");
+        let sander_egb = parse_mdout_egb(&mdout).expect("parse EGB from sander mdout");
+
+        let mut gb_params = GbParams::for_model(model);
+        gb_params.solute_dielectric = 1.0;
+        gb_params.solvent_dielectric = 78.5;
+        gb_params.salt_concentration = 0.0;
+        gb_params.rgbmax = 25.0;
+        gb_params.cutoff = 999.0;
+
+        let mut ctx = ForceContext::with_options(&top, &coords, None, 999.0, None, Some(gb_params));
+        let mut our_forces = vec![[0.0; 3]; coords.len()];
+        let comp = ctx.compute_forces(&top, &coords, &mut our_forces);
+
+        let egb_diff = (comp.gb - sander_egb).abs();
+        assert!(
+            egb_diff < 5e-2,
+            "igb={igb}: EGB mismatch: ours={:.6}, sander={:.6}, diff={egb_diff:.6}",
+            comp.gb,
+            sander_egb
+        );
+
+        let mut max_err = 0.0_f64;
+        for (i, (ours, theirs)) in our_forces.iter().zip(sander_forces.iter()).enumerate() {
+            for d in 0..3 {
+                let err = (ours[d] - theirs[d]).abs();
+                if err > max_err {
+                    max_err = err;
+                }
+                assert!(
+                    err < 5e-2,
+                    "igb={igb} atom {i} dim {d}: force mismatch ours={:.6}, sander={:.6}",
+                    ours[d],
+                    theirs[d]
+                );
+            }
+        }
+        eprintln!(
+            "igb={igb}: EGB ours={:.4} sander={:.4} (diff={egb_diff:.2e}), max |dF|={max_err:.2e}",
+            comp.gb, sander_egb
+        );
+    }
+}
+
+#[test]
+fn sander_gb_minimization_parity_igb8() {
+    use rst_core::amber::prmtop_writer::write_prmtop;
+    use rst_core::topology::BornRadiiSet;
+    use rst_mm::gb::{GbModel, GbParams};
+
+    let Some(sander_bin) = sander() else {
+        return;
+    };
+
+    let (_, base_top, coords, _) = load_pdb_fixture("ff19sb_peptide");
+    let top = base_top.with_born_radii(BornRadiiSet::Mbondi3);
+    let scratch = ScratchDir::new("gb_min_igb8");
+    let prmtop = scratch.path().join("top.prmtop");
+    let inpcrd = scratch.path().join("coords.inpcrd");
+    write_prmtop(&top, &prmtop).expect("write prmtop");
+    write_inpcrd(
+        &Inpcrd {
+            title: "gb min igb=8".into(),
+            positions: coords.clone(),
+            box_dimensions: None,
+            box_angles: None,
+        },
+        &inpcrd,
+    )
+    .expect("write inpcrd");
+
+    let sander_min = run_sander_minimize(
+        &sander_bin,
+        scratch.path(),
+        &prmtop,
+        &inpcrd,
+        "imin=1, maxcyc=200, ncyc=50, ntb=0, igb=8, cut=999.0, rgbmax=25.0, intdiel=1.0, extdiel=78.5, saltcon=0.0, gbsa=0, drms=1e-3",
+    );
+
+    let mut gb_params = GbParams::for_model(GbModel::GbNeck2);
+    gb_params.solute_dielectric = 1.0;
+    gb_params.solvent_dielectric = 78.5;
+    gb_params.salt_concentration = 0.0;
+    gb_params.rgbmax = 25.0;
+    gb_params.cutoff = 999.0;
+
+    let mut eval_ctx =
+        ForceContext::with_options(&top, &coords, None, 999.0, None, Some(gb_params.clone()));
+    let mut tmp_f = vec![[0.0; 3]; coords.len()];
+    let init_e = eval_ctx.compute_forces(&top, &coords, &mut tmp_f).total();
+    let sander_e = eval_ctx
+        .compute_forces(&top, &sander_min.positions, &mut tmp_f)
+        .total();
+
+    let cfg = MinimizeConfig {
+        max_cycles: 200,
+        sd_cycles: 50,
+        convergence_rms: 1e-3,
+        cutoff: 999.0,
+        gb_params: Some(gb_params),
+        ..MinimizeConfig::default()
+    };
+    let ours = minimize(&top, &coords, None, &cfg).expect("GB minimization failed");
+    assert!(ours.energy_components.gb < 0.0);
+    assert!(ours.final_energy < init_e);
+    assert!(
+        (ours.final_energy - sander_e).abs() < 5.0,
+        "GB igb=8 min energy: ours={:.4}, sander={:.4}",
+        ours.final_energy,
+        sander_e
+    );
+}

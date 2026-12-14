@@ -16,7 +16,12 @@
 
 use rst_core::topology::Topology;
 
-use rst_mm::{bonded::bonded_energy, nonbonded::pairs_14, MmEnergy, MmModel};
+use rst_mm::{
+    bonded::bonded_energy,
+    gb::{compute_gb_energy_forces, GbParams},
+    nonbonded::pairs_14,
+    MmEnergy, MmModel,
+};
 
 use crate::neighbor_list::NeighborList;
 use crate::nonbonded::compute_direct_space_forces;
@@ -58,6 +63,8 @@ pub struct EnergyComponents {
     pub vdw_14: f64,
     /// 1-4 electrostatic energy.
     pub elec_14: f64,
+    /// Generalized Born polar solvation energy (`EGB`), `0.0` when GB is disabled.
+    pub gb: f64,
     /// Positional restraint energy.
     pub restraint: f64,
 }
@@ -74,6 +81,7 @@ impl EnergyComponents {
             + self.elec_recip
             + self.vdw_14
             + self.elec_14
+            + self.gb
             + self.restraint
     }
 }
@@ -101,7 +109,7 @@ impl std::fmt::Display for EnergyComponents {
             f,
             "BOND={:.4}  ANGLE={:.4}  DIHED={:.4}  CMAP={:.4}  VDW={:.4}  \
              EELEC={:.4}  PME={:.4}  1-4VDW={:.4}  1-4EEL={:.4}  \
-             RESTRAINT={:.4}  TOTAL={:.4}",
+             EGB={:.4}  RESTRAINT={:.4}  TOTAL={:.4}",
             self.bond,
             self.angle,
             self.dihedral,
@@ -111,6 +119,7 @@ impl std::fmt::Display for EnergyComponents {
             self.elec_recip,
             self.vdw_14,
             self.elec_14,
+            self.gb,
             self.restraint,
             self.total()
         )
@@ -133,6 +142,8 @@ pub struct ForceContext {
     periodic: Option<Periodic>,
     /// Optional positional restraints.
     restraints: Option<PositionalRestraints>,
+    /// Optional Generalized Born implicit-solvent parameters (vacuum only).
+    gb_params: Option<GbParams>,
 }
 
 /// The long-range machinery of a periodic system.
@@ -172,6 +183,19 @@ impl ForceContext {
         cutoff: f64,
         restraints: Option<PositionalRestraints>,
     ) -> Self {
+        Self::with_options(topology, positions, box_dims, cutoff, restraints, None)
+    }
+
+    /// Create a new force evaluation context with optional positional restraints
+    /// and optional Generalized Born implicit-solvent parameters.
+    pub fn with_options(
+        topology: &Topology,
+        positions: &[[f64; 3]],
+        box_dims: Option<[f64; 3]>,
+        cutoff: f64,
+        restraints: Option<PositionalRestraints>,
+        gb_params: Option<GbParams>,
+    ) -> Self {
         let mm = MmModel::new(topology);
         let periodic = box_dims.map(|dims| {
             let mut neighbor_list = NeighborList::new(cutoff, NEIGHBOR_LIST_SKIN);
@@ -187,6 +211,7 @@ impl ForceContext {
             mm,
             periodic,
             restraints,
+            gb_params,
         }
     }
 
@@ -209,8 +234,15 @@ impl ForceContext {
     ) -> EnergyComponents {
         forces.fill([0.0; 3]);
 
-        let mut components = match &mut self.periodic {
-            None => self.mm.energy_forces(topology, positions, forces).into(),
+        let mut components: EnergyComponents = match &mut self.periodic {
+            None => {
+                let mut c: EnergyComponents =
+                    self.mm.energy_forces(topology, positions, forces).into();
+                if let Some(ref gb) = self.gb_params {
+                    c.gb = compute_gb_energy_forces(topology, positions, gb, forces).total;
+                }
+                c
+            }
             Some(Periodic {
                 box_dims,
                 neighbor_list,
@@ -432,9 +464,10 @@ mod tests {
             elec_recip: 6.0,
             vdw_14: 7.0,
             elec_14: 8.0,
+            gb: 11.0,
             restraint: 9.0,
         };
-        assert!((e.total() - 55.0).abs() < TOL);
+        assert!((e.total() - 66.0).abs() < TOL);
     }
 
     #[test]
@@ -446,6 +479,7 @@ mod tests {
         let s = format!("{}", e);
         assert!(s.contains("BOND="));
         assert!(s.contains("CMAP="));
+        assert!(s.contains("EGB="));
         assert!(s.contains("TOTAL="));
     }
 

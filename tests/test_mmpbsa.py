@@ -165,7 +165,9 @@ class TestGbEnergy:
         assert len(radii) == sub_topo.n_atoms
         assert np.all(radii > 0.0), "Born radii should be positive"
 
-    @pytest.mark.parametrize("model", [GbModel.Hct, GbModel.ObcI, GbModel.ObcII])
+    @pytest.mark.parametrize(
+        "model", [GbModel.Hct, GbModel.ObcI, GbModel.ObcII, GbModel.GbNeck2]
+    )
     def test_gb_all_models(self, sub_topo, sub_coords, model):
         """All GB models produce finite negative solvation energy."""
         params = GbParams(model=model)

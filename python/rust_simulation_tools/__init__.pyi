@@ -1786,7 +1786,8 @@ class GbModel:
     """Generalized Born implicit-solvent model variant.
 
     Selects the effective Born-radius parameterization used in MM-GBSA
-    calculations (``Hct`` = igb=1, ``ObcI`` = igb=2, ``ObcII`` = igb=5).
+    and implicit-solvent minimization calculations (``Hct`` = igb=1,
+    ``ObcI`` = igb=2, ``ObcII`` = igb=5, ``GbNeck2`` = igb=8).
     """
 
     Hct: ClassVar[GbModel]
@@ -1795,6 +1796,8 @@ class GbModel:
     """Onufriev–Bashford–Case I Generalized Born model (AMBER ``igb=2``)."""
     ObcII: ClassVar[GbModel]
     """Onufriev–Bashford–Case II Generalized Born model (AMBER ``igb=5``)."""
+    GbNeck2: ClassVar[GbModel]
+    """GB-Neck2 Generalized Born model with neck correction (AMBER ``igb=8``)."""
 
     def __eq__(self, other: object) -> bool: ...
     def __ne__(self, other: object) -> bool: ...
@@ -1823,20 +1826,20 @@ class GbParams:
         Parameters
         ----------
         model : GbModel | None, optional
-            Generalized Born model (``GbModel.Hct``, ``GbModel.ObcI``, or
-            ``GbModel.ObcII``). Defaults to ``GbModel.ObcII``.
+            Generalized Born model (``GbModel.Hct``, ``GbModel.ObcI``,
+            ``GbModel.ObcII``, or ``GbModel.GbNeck2``). Defaults to ``GbModel.ObcI``.
         solute_dielectric : float | None, optional
             Interior solute dielectric constant. Defaults to ``1.0``.
         solvent_dielectric : float | None, optional
-            Exterior solvent dielectric constant. Defaults to ``78.5``.
+            Exterior solvent dielectric constant. Defaults to ``78.3``.
         salt_concentration : float | None, optional
             Monovalent salt concentration in mol/L (M) for Debye-Hückel
-            screening. Defaults to ``0.0``.
+            screening. Defaults to ``0.15``.
         temperature : float | None, optional
-            Temperature in K. Defaults to ``298.15``.
+            Temperature in K. Defaults to ``300.0``.
         offset : float | None, optional
             Intrinsic radius offset in Å subtracted before Born integration.
-            Defaults to ``0.09``.
+            Defaults to ``0.09`` (``0.195141`` for ``GbModel.GbNeck2``).
         rgbmax : float | None, optional
             Maximum distance cutoff in Å for Born-radius integration.
         cutoff : float | None, optional
@@ -4267,6 +4270,7 @@ class MinimizeConfig:
         restraint_weight: float | None = None,
         initial_step_size: float | None = None,
         restraint_mask: str | None = None,
+        gb_params: GbParams | None = None,
     ) -> None:
         """Create an energy minimization configuration.
 
@@ -4293,6 +4297,10 @@ class MinimizeConfig:
         restraint_mask : str | None, optional
             Deprecated alias for passing a VMD expression to ``restraints``.
             Mutually exclusive with ``restraints``.
+        gb_params : GbParams | None, optional
+            Optional Generalized Born implicit-solvent parameters for
+            non-periodic minimization. Combining ``gb_params`` with a periodic
+            box raises ``ValueError``.
 
         Raises
         ------
@@ -4388,6 +4396,17 @@ class MinimizeConfig:
         -------
         float
             Initial step size in Å.
+        """
+        ...
+
+    @property
+    def gb_params(self) -> GbParams | None:
+        """Generalized Born implicit-solvent parameters, or ``None``.
+
+        Returns
+        -------
+        GbParams | None
+            Configured GB parameters if implicit solvent is enabled.
         """
         ...
 
@@ -4492,6 +4511,17 @@ class EnergyComponents:
         -------
         float
             1-4 electrostatic energy in kcal/mol.
+        """
+        ...
+
+    @property
+    def gb(self) -> float:
+        """Generalized Born polar solvation energy (``EGB``) in kcal/mol.
+
+        Returns
+        -------
+        float
+            GB solvation energy in kcal/mol (``0.0`` when GB is disabled).
         """
         ...
 

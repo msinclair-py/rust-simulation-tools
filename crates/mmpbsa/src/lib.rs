@@ -21,6 +21,7 @@ pub mod sa_energy;
 pub(crate) mod subsystem;
 
 pub use binding::{BindingModel, BindingSpec, TrajectoryOptions};
+pub use rst_mm::gb::{GbEnergy, GbModel, GbParams};
 pub use subsystem::{CovalentCutWarning, SubsystemError};
 
 /// Top-level error type for MM-PBSA / MM-GBSA calculations.
@@ -38,20 +39,7 @@ pub enum MmpbsaError {
     DecompositionRequiresGb,
 }
 
-/// Compute the Debye-Hückel screening parameter κ in Å⁻¹.
-///
-/// Uses κ = sqrt(8π · l_B · N_A · c · 10⁻²⁷) where the Bjerrum length is
-/// `l_B = COULOMB_KCAL_ANGSTROM / (ε_r · k_B · T)` in Å.
-pub(crate) fn debye_huckel_kappa(salt_conc: f64, solvent_dielectric: f64, temperature: f64) -> f64 {
-    if salt_conc <= 0.0 {
-        return 0.0;
-    }
-    const KB_KCAL_MOL_K: f64 = 0.00198688;
-    const NA_ANGSTROM3_PER_L: f64 = 6.022e-4; // N_A * 1e-27
-    let factor =
-        8.0 * std::f64::consts::PI * rst_core::units::COULOMB_KCAL_ANGSTROM * NA_ANGSTROM3_PER_L;
-    (factor * salt_conc / (solvent_dielectric * KB_KCAL_MOL_K * temperature)).sqrt()
-}
+pub(crate) use rst_mm::gb::debye_huckel_kappa;
 
 /// A one-atom, one-residue topology without LJ, for solvation tests.
 #[cfg(test)]

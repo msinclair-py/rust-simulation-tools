@@ -527,6 +527,12 @@ pub fn minimize(
     }
 
     if box_dims.is_some() {
+        if config.gb_params.is_some() {
+            return Err(
+                "Implicit-solvent Generalized Born (gb_params) minimization is not supported with a periodic box"
+                    .to_string(),
+            );
+        }
         if let Some(box_info) = topology.box_info() {
             validate_orthorhombic_angles([90.0, box_info.beta, 90.0])?;
         }
@@ -557,8 +563,14 @@ pub fn minimize(
     if !extra_points.is_empty() {
         project_water_extra_points(&extra_points, &mut coords);
     }
-    let mut ctx =
-        ForceContext::with_restraints(topology, &coords, box_dims, config.cutoff, restraints);
+    let mut ctx = ForceContext::with_options(
+        topology,
+        &coords,
+        box_dims,
+        config.cutoff,
+        restraints,
+        config.gb_params.clone(),
+    );
 
     // --- Allocate working arrays ---
     let mut forces = vec![[0.0f64; 3]; n_atoms];
@@ -1013,5 +1025,119 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn charged_triatomic_topology() -> (Topology, Vec<[f64; 3]>) {
+        use rst_core::topology::{
+            Angle, AngleType, Atom, Bond, BondType, LjTable, TopologyBuilder,
+        };
+        let mut b = TopologyBuilder::new("charged triatomic");
+        b.set_lj_table(LjTable::from_rmin_half_epsilon(&[
+            (1.7683, 0.1520),
+            (0.0, 0.0),
+        ]));
+        b.add_residue("WAT");
+        b.add_atom(Atom {
+            name: "O".into(),
+            amber_type: "OW".into(),
+            lj_type: 0,
+            charge: -0.834,
+            atomic_number: 8,
+            mass: 16.0,
+            radius: 1.50,
+            screen: 0.85,
+        });
+        b.add_atom(Atom {
+            name: "H1".into(),
+            amber_type: "HW".into(),
+            lj_type: 1,
+            charge: 0.417,
+            atomic_number: 1,
+            mass: 1.008,
+            radius: 1.20,
+            screen: 0.85,
+        });
+        b.add_atom(Atom {
+            name: "H2".into(),
+            amber_type: "HW".into(),
+            lj_type: 1,
+            charge: 0.417,
+            atomic_number: 1,
+            mass: 1.008,
+            radius: 1.20,
+            screen: 0.85,
+        });
+        let bt = b.add_bond_type(BondType {
+            k: 450.0,
+            r0: 0.9572,
+        });
+        b.add_bond(Bond { i: 0, j: 1, ty: bt });
+        b.add_bond(Bond { i: 0, j: 2, ty: bt });
+        let at = b.add_angle_type(AngleType {
+            k: 55.0,
+            theta0: 104.52_f64.to_radians(),
+        });
+        b.add_angle(Angle {
+            i: 1,
+            j: 0,
+            k: 2,
+            ty: at,
+        });
+        // Stretched and bent geometry so initial forces are large.
+        let coords = vec![[0.0, 0.0, 0.0], [1.15, 0.0, 0.0], [-0.40, 1.05, 0.0]];
+        (b.build().unwrap(), coords)
+    }
+
+    #[test]
+    fn implicit_solvent_minimization_decreases_mm_plus_gb_energy_and_reports_gb_component() {
+        use rst_mm::gb::{compute_gb_energy, GbModel, GbParams};
+
+        let (top, coords) = charged_triatomic_topology();
+        let gb_params = GbParams::for_model(GbModel::GbNeck2);
+        let initial_mm = rst_mm::MmModel::new(&top).energy(&top, &coords).total();
+        let initial_gb = compute_gb_energy(&top, &coords, &gb_params).total;
+        let initial_total = initial_mm + initial_gb;
+
+        let config = MinimizeConfig {
+            max_cycles: 100,
+            sd_cycles: 15,
+            convergence_rms: 1e-4,
+            gb_params: Some(gb_params.clone()),
+            ..MinimizeConfig::default()
+        };
+
+        let res = minimize(&top, &coords, None, &config).expect("GB minimization failed");
+        assert!(
+            res.energy_components.gb < -1.0,
+            "expected negative GB energy, got {}",
+            res.energy_components.gb
+        );
+        assert!(
+            res.final_energy < initial_total,
+            "final energy {} should be < initial {}",
+            res.final_energy,
+            initial_total
+        );
+        // Reported GB component matches standalone GB evaluation at final positions.
+        let recomputed_gb = compute_gb_energy(&top, &res.positions, &gb_params).total;
+        assert!((res.energy_components.gb - recomputed_gb).abs() < 1e-10);
+        assert!(res.converged, "expected convergence, rms={}", res.final_rms);
+    }
+
+    #[test]
+    fn implicit_solvent_minimization_rejects_periodic_box() {
+        use rst_mm::gb::GbParams;
+
+        let (top, coords) = charged_triatomic_topology();
+        let config = MinimizeConfig {
+            gb_params: Some(GbParams::default()),
+            ..MinimizeConfig::default()
+        };
+        let err = minimize(&top, &coords, Some([30.0, 30.0, 30.0]), &config)
+            .expect_err("expected validation error for periodic + GB");
+        assert!(
+            err.to_lowercase().contains("periodic"),
+            "error should mention periodic box: {err}"
+        );
     }
 }
