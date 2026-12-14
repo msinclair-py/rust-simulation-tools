@@ -1498,8 +1498,12 @@ fn parse_mdout_egb(mdout: &str) -> Result<f64, String> {
     Err("no EGB entry found in sander mdout".to_string())
 }
 
-/// Parse per-atom effective Born radii (`AVE RAD` column) from `sander`'s
+/// Parse per-atom effective Born radii (`MAX RAD` column) from `sander`'s
 /// `rbornstat=1` output block in `mdout`.
+///
+/// Uses `MAX RAD` (column 1, which equals `MIN RAD` at `dt=0.0`) rather than
+/// `AVE RAD` because `sander` accumulates `rbornave` at both step 0 and step 1
+/// when `nstlim=1` and divides by `nstlim`, doubling `AVE RAD`.
 fn parse_mdout_born_radii(mdout: &str, expected_atoms: usize) -> Result<Vec<f64>, String> {
     let mut in_table = false;
     let mut radii = Vec::with_capacity(expected_atoms);
@@ -1517,9 +1521,9 @@ fn parse_mdout_born_radii(mdout: &str, expected_atoms: usize) -> Result<Vec<f64>
         }
         let cols: Vec<&str> = trimmed.split_whitespace().collect();
         if cols.len() >= 4 {
-            if let (Ok(_atom_idx), Ok(ave_rad)) = (cols[0].parse::<usize>(), cols[3].parse::<f64>())
+            if let (Ok(_atom_idx), Ok(max_rad)) = (cols[0].parse::<usize>(), cols[1].parse::<f64>())
             {
-                radii.push(ave_rad);
+                radii.push(max_rad);
                 if radii.len() == expected_atoms {
                     return Ok(radii);
                 }
@@ -1574,11 +1578,12 @@ fn parse_mdout_egb_extracts_first_gb_energy() {
 
 #[test]
 fn parse_mdout_born_radii_extracts_per_atom_radii() {
+    // At nstlim=1, sander doubles AVE RAD (step 0 + step 1 / 1), while MAX/MIN RAD are exact.
     let sample = "\
   STATISTICS OF EFFECTIVE BORN RADII OVER    1 STEPS
   ATOMNUM       MAX RAD         MIN RAD         AVE RAD         FLUCT
-     1           1.8234          1.8234          1.8234        0.0000
-     2           2.4511          2.4511          2.4511        0.0000
+     1           1.8234          1.8234          3.6468        0.0000
+     2           2.4511          2.4511          4.9022        0.0000
 ";
     let radii = parse_mdout_born_radii(sample, 2).expect("parse Born radii");
     assert_eq!(radii.len(), 2);
@@ -1720,7 +1725,7 @@ fn sander_gb_minimization_parity_igb8() {
         scratch.path(),
         &prmtop,
         &inpcrd,
-        "imin=1, maxcyc=200, ncyc=50, ntb=0, igb=8, cut=999.0, rgbmax=25.0, intdiel=1.0, extdiel=78.5, saltcon=0.0, gbsa=0, drms=1e-3",
+        "imin=1, maxcyc=200, ncyc=50, ntb=0, igb=8, cut=999.0, rgbmax=25.0, intdiel=1.0, extdiel=78.5, saltcon=0.0, gbsa=0, drms=1e-3, ntxo=1",
     );
 
     let gb_params = gb_oracle_params(GbModel::GbNeck2);
