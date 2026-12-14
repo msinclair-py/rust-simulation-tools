@@ -29,7 +29,7 @@ use rst_core::mol2::parse_mol2_file;
 use rst_core::pdb::parse_pdb;
 use rst_core::topology::Topology;
 use rst_minimize::config::MinimizeConfig;
-use rst_minimize::force::ForceContext;
+use rst_minimize::force::{ForceContext, ForceOptions};
 use rst_minimize::minimizer::minimize;
 use rst_minimize::restraints::PositionalRestraints;
 
@@ -1480,4 +1480,286 @@ fn sander_minimization_parity_ubiquitin_tip3p() {
 #[test]
 fn sander_minimization_parity_ubiquitin_opc() {
     run_ubiquitin_solvated_parity("opc", "OPCBOX", "ubiquitin_opc");
+}
+
+/// Parse the first `EGB = <value>` energy entry from a `sander` `mdout` file.
+fn parse_mdout_egb(mdout: &str) -> Result<f64, String> {
+    for line in mdout.lines() {
+        if let Some(rest) = line.split("EGB").nth(1) {
+            if let Some(after_eq) = rest.split('=').nth(1) {
+                if let Some(tok) = after_eq.split_whitespace().next() {
+                    return tok
+                        .parse::<f64>()
+                        .map_err(|e| format!("failed to parse EGB token {tok:?}: {e}"));
+                }
+            }
+        }
+    }
+    Err("no EGB entry found in sander mdout".to_string())
+}
+
+/// Parse per-atom effective Born radii (`MAX RAD` column) from `sander`'s
+/// `rbornstat=1` output block in `mdout`.
+///
+/// Uses `MAX RAD` (column 1, which equals `MIN RAD` at `dt=0.0`) rather than
+/// `AVE RAD` because `sander` accumulates `rbornave` at both step 0 and step 1
+/// when `nstlim=1` and divides by `nstlim`, doubling `AVE RAD`.
+fn parse_mdout_born_radii(mdout: &str, expected_atoms: usize) -> Result<Vec<f64>, String> {
+    let mut in_table = false;
+    let mut radii = Vec::with_capacity(expected_atoms);
+    for line in mdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("STATISTICS OF EFFECTIVE BORN RADII") {
+            in_table = true;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with("ATOM") {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() >= 4 {
+            if let (Ok(_atom_idx), Ok(max_rad)) = (cols[0].parse::<usize>(), cols[1].parse::<f64>())
+            {
+                radii.push(max_rad);
+                if radii.len() == expected_atoms {
+                    return Ok(radii);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "parsed {} Born radii from sander mdout, expected {expected_atoms}",
+        radii.len()
+    ))
+}
+
+fn gb_oracle_params(model: rst_mm::gb::GbModel) -> rst_mm::gb::GbParams {
+    let mut gb_params = rst_mm::gb::GbParams::for_model(model);
+    gb_params.solute_dielectric = 1.0;
+    gb_params.solvent_dielectric = 78.5;
+    gb_params.salt_concentration = 0.0;
+    gb_params.rgbmax = 25.0;
+    gb_params.cutoff = 999.0;
+    gb_params
+}
+
+fn write_gb_scratch_inputs(
+    scratch: &ScratchDir,
+    top: &Topology,
+    coords: &[[f64; 3]],
+    title: &str,
+) -> (PathBuf, PathBuf) {
+    use rst_core::amber::prmtop_writer::write_prmtop;
+    let prmtop = scratch.path().join("top.prmtop");
+    let inpcrd = scratch.path().join("coords.inpcrd");
+    write_prmtop(top, &prmtop).expect("write prmtop");
+    write_inpcrd(
+        &Inpcrd {
+            title: title.to_string(),
+            positions: coords.to_vec(),
+            box_dimensions: None,
+            box_angles: None,
+        },
+        &inpcrd,
+    )
+    .expect("write inpcrd");
+    (prmtop, inpcrd)
+}
+
+#[test]
+fn parse_mdout_egb_extracts_first_gb_energy() {
+    let sample = " VDWAALS =      -12.3456  EEL     =     -100.1234  EGB        =      -45.6789\n";
+    let egb = parse_mdout_egb(sample).expect("parse EGB");
+    assert!((egb - (-45.6789)).abs() < 1e-12);
+}
+
+#[test]
+fn parse_mdout_born_radii_extracts_per_atom_radii() {
+    // At nstlim=1, sander doubles AVE RAD (step 0 + step 1 / 1), while MAX/MIN RAD are exact.
+    let sample = "\
+  STATISTICS OF EFFECTIVE BORN RADII OVER    1 STEPS
+  ATOMNUM       MAX RAD         MIN RAD         AVE RAD         FLUCT
+     1           1.8234          1.8234          3.6468        0.0000
+     2           2.4511          2.4511          4.9022        0.0000
+";
+    let radii = parse_mdout_born_radii(sample, 2).expect("parse Born radii");
+    assert_eq!(radii.len(), 2);
+    assert!((radii[0] - 1.8234).abs() < 1e-12);
+    assert!((radii[1] - 2.4511).abs() < 1e-12);
+}
+
+#[test]
+fn sander_gb_single_point_energy_and_forces_igb_1_2_5_8() {
+    use rst_core::topology::BornRadiiSet;
+    use rst_mm::gb::{compute_born_radii, GbModel};
+
+    let Some(sander_bin) = sander() else {
+        return;
+    };
+
+    let (_, base_top, coords, _) = load_pdb_fixture("ff19sb_peptide");
+
+    for (igb, model, radii_set) in [
+        (1, GbModel::Hct, BornRadiiSet::Mbondi),
+        (2, GbModel::ObcI, BornRadiiSet::Mbondi2),
+        (5, GbModel::ObcII, BornRadiiSet::Mbondi2),
+        (8, GbModel::GbNeck2, BornRadiiSet::Mbondi3),
+    ] {
+        let scratch = ScratchDir::new(&format!("gb_sp_igb{igb}"));
+        let top = base_top.with_born_radii(radii_set);
+        let (prmtop, inpcrd) =
+            write_gb_scratch_inputs(&scratch, &top, &coords, &format!("gb igb={igb}"));
+
+        let cntrl = format!(
+            "imin=1, maxcyc=0, ntb=0, igb={igb}, cut=999.0, rgbmax=25.0, intdiel=1.0, extdiel=78.5, saltcon=0.0, gbsa=0, rbornstat=1"
+        );
+        let sander_forces =
+            run_sander_forcedump(&sander_bin, scratch.path(), &prmtop, &inpcrd, None, &cntrl);
+        let mdout = std::fs::read_to_string(scratch.path().join("mdout")).expect("read mdout");
+        let sander_egb = parse_mdout_egb(&mdout).expect("parse EGB from sander mdout");
+
+        // Run a 1-step zero-dt MD single-point if rbornstat block wasn't emitted under maxcyc=0.
+        let sander_radii = match parse_mdout_born_radii(&mdout, coords.len()) {
+            Ok(r) => r,
+            Err(_) => {
+                let rborn_in = scratch.path().join("rborn.in");
+                std::fs::write(
+                    &rborn_in,
+                    format!(
+                        "rbornstat\n &cntrl\n  imin=0, nstlim=1, dt=0.0, ntx=1, irest=0, ntb=0, igb={igb}, cut=999.0, rgbmax=25.0, intdiel=1.0, extdiel=78.5, saltcon=0.0, gbsa=0, rbornstat=1,\n /\n"
+                    ),
+                )
+                .expect("write rborn.in");
+                let status = Command::new(&sander_bin)
+                    .current_dir(scratch.path())
+                    .args(["-O", "-i"])
+                    .arg(&rborn_in)
+                    .arg("-p")
+                    .arg(&prmtop)
+                    .arg("-c")
+                    .arg(&inpcrd)
+                    .args(["-o", "rborn.out"])
+                    .status()
+                    .expect("spawn sander for rbornstat");
+                assert!(status.success(), "sander rbornstat failed for igb={igb}");
+                let rborn_out =
+                    std::fs::read_to_string(scratch.path().join("rborn.out")).expect("rborn.out");
+                parse_mdout_born_radii(&rborn_out, coords.len())
+                    .expect("parse Born radii from rborn.out")
+            }
+        };
+
+        let gb_params = gb_oracle_params(model);
+        let our_radii = compute_born_radii(&top, &coords, &gb_params);
+        let mut max_rad_err = 0.0_f64;
+        for (i, (&ours, &theirs)) in our_radii.iter().zip(sander_radii.iter()).enumerate() {
+            let err = (ours - theirs).abs();
+            max_rad_err = max_rad_err.max(err);
+            assert!(
+                err < 5e-3,
+                "igb={igb} atom {i}: Born radius mismatch ours={ours:.6}, sander={theirs:.6}"
+            );
+        }
+
+        let mut ctx = ForceContext::with_options(
+            &top,
+            &coords,
+            ForceOptions {
+                cutoff: 999.0,
+                gb_params: Some(gb_params),
+                ..ForceOptions::default()
+            },
+        );
+        let mut our_forces = vec![[0.0; 3]; coords.len()];
+        let comp = ctx.compute_forces(&top, &coords, &mut our_forces);
+
+        let egb_diff = (comp.gb - sander_egb).abs();
+        assert!(
+            egb_diff < 5e-2,
+            "igb={igb}: EGB mismatch: ours={:.6}, sander={:.6}, diff={egb_diff:.6}",
+            comp.gb,
+            sander_egb
+        );
+
+        let mut max_err = 0.0_f64;
+        for (i, (ours, theirs)) in our_forces.iter().zip(sander_forces.iter()).enumerate() {
+            for d in 0..3 {
+                let err = (ours[d] - theirs[d]).abs();
+                if err > max_err {
+                    max_err = err;
+                }
+                assert!(
+                    err < 5e-2,
+                    "igb={igb} atom {i} dim {d}: force mismatch ours={:.6}, sander={:.6}",
+                    ours[d],
+                    theirs[d]
+                );
+            }
+        }
+        eprintln!(
+            "igb={igb}: EGB ours={:.4} sander={:.4} (diff={egb_diff:.2e}), max |dR|={max_rad_err:.2e}, max |dF|={max_err:.2e}",
+            comp.gb, sander_egb
+        );
+    }
+}
+
+#[test]
+fn sander_gb_minimization_parity_igb8() {
+    use rst_core::topology::BornRadiiSet;
+    use rst_mm::gb::GbModel;
+
+    let Some(sander_bin) = sander() else {
+        return;
+    };
+
+    let (_, base_top, coords, _) = load_pdb_fixture("ff19sb_peptide");
+    let top = base_top.with_born_radii(BornRadiiSet::Mbondi3);
+    let scratch = ScratchDir::new("gb_min_igb8");
+    let (prmtop, inpcrd) = write_gb_scratch_inputs(&scratch, &top, &coords, "gb min igb=8");
+
+    let sander_min = run_sander_minimize(
+        &sander_bin,
+        scratch.path(),
+        &prmtop,
+        &inpcrd,
+        "imin=1, maxcyc=200, ncyc=50, ntb=0, igb=8, cut=999.0, rgbmax=25.0, intdiel=1.0, extdiel=78.5, saltcon=0.0, gbsa=0, drms=1e-3, ntxo=1",
+    );
+
+    let gb_params = gb_oracle_params(GbModel::GbNeck2);
+
+    let mut eval_ctx = ForceContext::with_options(
+        &top,
+        &coords,
+        ForceOptions {
+            cutoff: 999.0,
+            gb_params: Some(gb_params.clone()),
+            ..ForceOptions::default()
+        },
+    );
+    let mut tmp_f = vec![[0.0; 3]; coords.len()];
+    let init_e = eval_ctx.compute_forces(&top, &coords, &mut tmp_f).total();
+    let sander_e = eval_ctx
+        .compute_forces(&top, &sander_min.positions, &mut tmp_f)
+        .total();
+
+    let cfg = MinimizeConfig {
+        max_cycles: 200,
+        sd_cycles: 50,
+        convergence_rms: 1e-3,
+        cutoff: 999.0,
+        gb_params: Some(gb_params),
+        ..MinimizeConfig::default()
+    };
+    let ours = minimize(&top, &coords, None, &cfg).expect("GB minimization failed");
+    assert!(ours.energy_components.gb < 0.0);
+    assert!(ours.final_energy < init_e);
+    assert!(
+        (ours.final_energy - sander_e).abs() < 5.0,
+        "GB igb=8 min energy: ours={:.4}, sander={:.4}",
+        ours.final_energy,
+        sander_e
+    );
 }

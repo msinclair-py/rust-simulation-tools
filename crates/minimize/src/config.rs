@@ -4,6 +4,7 @@
 //! energy minimization runs.  Default values follow AMBER conventions.
 
 use rst_core::selection::SubsetSelection;
+use rst_mm::gb::GbParams;
 
 /// Configuration for energy minimization.
 ///
@@ -45,6 +46,8 @@ pub struct MinimizeConfig {
     pub restraint_weight: f64,
     /// Initial step size for line minimization (default 0.01).
     pub initial_step_size: f64,
+    /// Optional Generalized Born implicit-solvent parameters (`None` = vacuum / explicit PBC).
+    pub gb_params: Option<GbParams>,
 }
 
 impl Default for MinimizeConfig {
@@ -57,6 +60,7 @@ impl Default for MinimizeConfig {
             restraints: None,
             restraint_weight: 0.0,
             initial_step_size: 0.01,
+            gb_params: None,
         }
     }
 }
@@ -75,6 +79,7 @@ mod tests {
         assert!(cfg.restraints.is_none());
         assert!((cfg.restraint_weight - 0.0).abs() < f64::EPSILON);
         assert!((cfg.initial_step_size - 0.01).abs() < f64::EPSILON);
+        assert!(cfg.gb_params.is_none());
     }
 
     #[test]
@@ -87,6 +92,7 @@ mod tests {
             restraints: Some(SubsetSelection::Expr("water".to_string())),
             restraint_weight: 5.0,
             initial_step_size: 0.005,
+            gb_params: Some(GbParams::default()),
         };
         assert_eq!(cfg.max_cycles, 5000);
         assert_eq!(cfg.sd_cycles, 500);

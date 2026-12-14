@@ -1058,6 +1058,7 @@ enum PyGbModel {
     Hct = 0,
     ObcI = 1,
     ObcII = 2,
+    GbNeck2 = 3,
 }
 
 impl PyGbModel {
@@ -1066,6 +1067,7 @@ impl PyGbModel {
             PyGbModel::Hct => GbModel::Hct,
             PyGbModel::ObcI => GbModel::ObcI,
             PyGbModel::ObcII => GbModel::ObcII,
+            PyGbModel::GbNeck2 => GbModel::GbNeck2,
         }
     }
 
@@ -1074,6 +1076,7 @@ impl PyGbModel {
             GbModel::Hct => PyGbModel::Hct,
             GbModel::ObcI => PyGbModel::ObcI,
             GbModel::ObcII => PyGbModel::ObcII,
+            GbModel::GbNeck2 => PyGbModel::GbNeck2,
         }
     }
 }
@@ -1100,10 +1103,9 @@ impl PyGbParams {
         rgbmax: Option<f64>,
         cutoff: Option<f64>,
     ) -> Self {
-        let mut params = GbParams::default();
-        if let Some(m) = model {
-            params.model = m.to_rust();
-        }
+        let mut params = model
+            .map(|m| GbParams::for_model(m.to_rust()))
+            .unwrap_or_default();
         if let Some(v) = solute_dielectric {
             params.solute_dielectric = v;
         }
@@ -3076,6 +3078,7 @@ impl PyMinimizeConfig {
         restraint_weight=None,
         initial_step_size=None,
         restraint_mask=None,
+        gb_params=None,
     ))]
     fn new(
         max_cycles: Option<usize>,
@@ -3086,6 +3089,7 @@ impl PyMinimizeConfig {
         restraint_weight: Option<f64>,
         initial_step_size: Option<f64>,
         restraint_mask: Option<String>,
+        gb_params: Option<&PyGbParams>,
     ) -> PyResult<Self> {
         let restraints_sel = match (restraints, restraint_mask) {
             (Some(_), Some(_)) => {
@@ -3118,6 +3122,7 @@ impl PyMinimizeConfig {
         if let Some(v) = initial_step_size {
             config.initial_step_size = v;
         }
+        config.gb_params = gb_params.map(|p| p.inner.clone());
         Ok(PyMinimizeConfig { inner: config })
     }
 
@@ -3169,6 +3174,13 @@ impl PyMinimizeConfig {
     #[getter]
     fn initial_step_size(&self) -> f64 {
         self.inner.initial_step_size
+    }
+    #[getter]
+    fn gb_params(&self) -> Option<PyGbParams> {
+        self.inner
+            .gb_params
+            .clone()
+            .map(|inner| PyGbParams { inner })
     }
 
     fn __repr__(&self) -> String {
@@ -3228,6 +3240,10 @@ impl PyEnergyComponents {
     #[getter]
     fn elec_14(&self) -> f64 {
         self.inner.elec_14
+    }
+    #[getter]
+    fn gb(&self) -> f64 {
+        self.inner.gb
     }
     #[getter]
     fn restraint(&self) -> f64 {

@@ -6,7 +6,10 @@ import numpy as np
 import pytest
 
 from rust_simulation_tools import (
+    GbModel,
+    GbParams,
     MinimizeConfig,
+    compute_gb_energy,
     compute_mm_energy,
     minimize,
     minimize_topology,
@@ -202,3 +205,34 @@ def test_minimize_validates_array_shape_and_box_dimensions():
             np.zeros((topo.n_atoms, 3), dtype=np.float64),
             box_dimensions=(10.0, 10.0),
         )
+
+
+def test_implicit_solvent_minimization_gbneck2_and_periodic_rejection():
+    topo = read_prmtop(str(SOLUTE_DIR / "solute.prmtop"))
+    coords, _ = read_inpcrd(str(SOLUTE_DIR / "solute.inpcrd"))
+
+    gb = GbParams(model=GbModel.GbNeck2, salt_concentration=0.0)
+    assert gb.model == GbModel.GbNeck2
+    assert gb.offset == pytest.approx(0.195141)
+
+    cfg = MinimizeConfig(max_cycles=10, sd_cycles=5, gb_params=gb)
+    assert cfg.gb_params is not None
+    assert cfg.gb_params.model == GbModel.GbNeck2
+
+    # Periodic + GB must raise ValueError.
+    with pytest.raises(ValueError, match="periodic"):
+        minimize(
+            topo,
+            coords,
+            config=cfg,
+            box_dimensions=(50.0, 50.0, 50.0),
+        )
+
+    # Non-periodic implicit-solvent minimization runs and reports EGB.
+    init_mm = compute_mm_energy(topo, coords).total()
+    init_gb = compute_gb_energy(topo, coords, gb).total
+    res = minimize(topo, coords, config=cfg)
+    assert res.energy_components.gb < 0.0
+    assert res.final_energy <= init_mm + init_gb + 1e-6
+    recomputed_gb = compute_gb_energy(topo, res.positions, gb).total
+    assert res.energy_components.gb == pytest.approx(recomputed_gb, rel=1e-9, abs=1e-9)
