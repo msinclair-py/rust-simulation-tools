@@ -196,6 +196,10 @@ impl ForceContext {
         restraints: Option<PositionalRestraints>,
         gb_params: Option<GbParams>,
     ) -> Self {
+        assert!(
+            box_dims.is_none() || gb_params.is_none(),
+            "ForceContext does not support combining a periodic box with Generalized Born implicit solvent"
+        );
         let mm = MmModel::new(topology);
         let periodic = box_dims.map(|dims| {
             let mut neighbor_list = NeighborList::new(cutoff, NEIGHBOR_LIST_SKIN);

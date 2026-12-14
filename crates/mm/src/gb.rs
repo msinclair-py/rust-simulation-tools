@@ -199,9 +199,29 @@ fn gbneck2_screen(atomic_number: i32, nucleic: bool) -> f64 {
     }
 }
 
+/// Per-atom OBC polynomial coefficients `(alpha, beta, gamma)`.
+#[derive(Debug, Clone, Copy)]
+struct ObcCoeffs {
+    alpha: f64,
+    beta: f64,
+    gamma: f64,
+}
+
+impl ObcCoeffs {
+    /// Evaluate `(tanh(p), d(tanh(p))/d(psi_rho))` for `p = alpha*x - beta*x^2 + gamma*x^3`.
+    #[inline]
+    fn tanh_and_deriv(self, psi_rho: f64) -> (f64, f64) {
+        let psi2 = psi_rho * psi_rho;
+        let psi3 = psi2 * psi_rho;
+        let t = (self.alpha * psi_rho - self.beta * psi2 + self.gamma * psi3).tanh();
+        let dt = (1.0 - t * t) * (self.alpha - 2.0 * self.beta * psi_rho + 3.0 * self.gamma * psi2);
+        (t, dt)
+    }
+}
+
 /// GB-Neck2 (`igb=8`) element-specific `(alpha, beta, gamma)` parameters (`mdread2.F90`).
-fn gbneck2_obc_params(atomic_number: i32, nucleic: bool) -> (f64, f64, f64) {
-    if nucleic {
+fn gbneck2_obc_params(atomic_number: i32, nucleic: bool) -> ObcCoeffs {
+    let (alpha, beta, gamma) = if nucleic {
         match atomic_number {
             1 => (0.537050, 0.362861, 0.116704),
             6 => (0.331670, 0.196842, 0.093422),
@@ -218,7 +238,8 @@ fn gbneck2_obc_params(atomic_number: i32, nucleic: bool) -> (f64, f64, f64) {
             8 | 16 => (0.867814, 0.876635, 0.387882),
             _ => (1.0, 0.8, 4.851),
         }
-    }
+    };
+    ObcCoeffs { alpha, beta, gamma }
 }
 
 /// Bilinear interpolation weights along one axis of the 21×21 neck lookup table.
@@ -287,14 +308,16 @@ fn lookup_neck(ai: NeckAxisInterp, aj: NeckAxisInterp) -> (f64, f64) {
 
 /// Per-atom precomputed GB parameters for a topology and `GbParams`.
 struct PreparedGbAtoms {
+    /// Whether OBC `tanh` rescaling is applied (`false` only for `GbModel::Hct`).
+    use_obc: bool,
     /// Intrinsic radii `a_i` (Å).
     radii: Vec<f64>,
     /// Offset radii `ρ_i = a_i - offset` (Å).
     rho: Vec<f64>,
     /// Scaled offset radii `s_j = screen_j * ρ_j` (Å).
     scaled_rho: Vec<f64>,
-    /// Per-atom `(alpha, beta, gamma)` OBC parameters.
-    obc: Vec<(f64, f64, f64)>,
+    /// Per-atom OBC polynomial coefficients.
+    obc: Vec<ObcCoeffs>,
     /// Precomputed neck table axis interpolation (populated only for `GbNeck2`).
     neck_interp: Vec<NeckAxisInterp>,
 }
@@ -305,67 +328,95 @@ impl PreparedGbAtoms {
         let radii = topology.radii().to_vec();
         let rho: Vec<f64> = radii.iter().map(|&r| r - params.offset).collect();
 
-        match params.model {
-            GbModel::GbNeck2 => {
-                let res_of = topology.atom_residue_indices();
-                let res_labels = topology.residue_labels();
-                let atomic_nums = topology.atomic_numbers();
-                let mut scaled_rho = Vec::with_capacity(n);
-                let mut obc = Vec::with_capacity(n);
-                let mut neck_interp = Vec::with_capacity(n);
-                for i in 0..n {
-                    let nucleic = is_nucleic_residue(&res_labels[res_of[i]]);
-                    let z = atomic_nums[i];
-                    scaled_rho.push(gbneck2_screen(z, nucleic) * rho[i]);
-                    obc.push(gbneck2_obc_params(z, nucleic));
-                    neck_interp.push(NeckAxisInterp::from_radius(radii[i]));
-                }
-                Self {
-                    radii,
-                    rho,
-                    scaled_rho,
-                    obc,
-                    neck_interp,
-                }
+        if matches!(params.model, GbModel::GbNeck2) {
+            let res_of = topology.atom_residue_indices();
+            let res_labels = topology.residue_labels();
+            let atomic_nums = topology.atomic_numbers();
+            let mut scaled_rho = Vec::with_capacity(n);
+            let mut obc = Vec::with_capacity(n);
+            let mut neck_interp = Vec::with_capacity(n);
+            for i in 0..n {
+                let nucleic = is_nucleic_residue(&res_labels[res_of[i]]);
+                let z = atomic_nums[i];
+                scaled_rho.push(gbneck2_screen(z, nucleic) * rho[i]);
+                obc.push(gbneck2_obc_params(z, nucleic));
+                neck_interp.push(NeckAxisInterp::from_radius(radii[i]));
             }
-            GbModel::Hct | GbModel::ObcI | GbModel::ObcII => {
-                let (alpha, beta, gamma) = match params.model {
-                    GbModel::Hct => (1.0, 0.0, 0.0),
-                    GbModel::ObcI => (0.8, 0.0, 2.909125),
-                    GbModel::ObcII => (1.0, 0.8, 4.85),
-                    GbModel::GbNeck2 => unreachable!(),
-                };
-                let screen = topology.screen();
-                let scaled_rho = (0..n).map(|i| screen[i] * rho[i]).collect();
-                let obc = vec![(alpha, beta, gamma); n];
-                Self {
-                    radii,
-                    rho,
-                    scaled_rho,
-                    obc,
-                    neck_interp: Vec::new(),
-                }
-            }
+            return Self {
+                use_obc: true,
+                radii,
+                rho,
+                scaled_rho,
+                obc,
+                neck_interp,
+            };
+        }
+
+        let (use_obc, coeffs) = match params.model {
+            GbModel::Hct => (
+                false,
+                ObcCoeffs {
+                    alpha: 1.0,
+                    beta: 0.0,
+                    gamma: 0.0,
+                },
+            ),
+            GbModel::ObcI => (
+                true,
+                ObcCoeffs {
+                    alpha: 0.8,
+                    beta: 0.0,
+                    gamma: 2.909125,
+                },
+            ),
+            GbModel::ObcII => (
+                true,
+                ObcCoeffs {
+                    alpha: 1.0,
+                    beta: 0.8,
+                    gamma: 4.85,
+                },
+            ),
+            GbModel::GbNeck2 => unreachable!(),
+        };
+        let screen = topology.screen();
+        let scaled_rho = (0..n).map(|i| screen[i] * rho[i]).collect();
+        Self {
+            use_obc,
+            radii,
+            rho,
+            scaled_rho,
+            obc: vec![coeffs; n],
+            neck_interp: Vec::new(),
         }
     }
+
+    #[inline]
+    fn has_neck(&self) -> bool {
+        !self.neck_interp.is_empty()
+    }
+}
+
+/// Integration bounds `(l, u)` for HCT pairwise descreening, or `None` when skipped.
+#[inline]
+fn hct_bounds(rho_i: f64, sj: f64, r: f64, rgbmax: f64) -> Option<(f64, f64)> {
+    if r >= rgbmax + sj.max(0.0) || rho_i >= r + sj {
+        return None;
+    }
+    let u = (r + sj).min(rgbmax);
+    let l = rho_i.max((r - sj).abs());
+    if (sj >= 0.0 && l >= u) || l <= 0.0 || u <= 0.0 {
+        return None;
+    }
+    Some((l, u))
 }
 
 /// Compute pairwise HCT descreening contribution `I_HCT(i, j)` of partner `j` on atom `i`.
 #[inline]
 fn hct_descreening(rho_i: f64, sj: f64, r: f64, rgbmax: f64) -> f64 {
-    if r >= rgbmax + sj.max(0.0) || rho_i >= r + sj {
+    let Some((l, u)) = hct_bounds(rho_i, sj, r, rgbmax) else {
         return 0.0;
-    }
-
-    let u = (r + sj).min(rgbmax);
-    let l = rho_i.max((r - sj).abs());
-    if sj >= 0.0 && l >= u {
-        return 0.0;
-    }
-    if l <= 0.0 || u <= 0.0 {
-        return 0.0;
-    }
-
+    };
     let l_inv = 1.0 / l;
     let u_inv = 1.0 / u;
 
@@ -389,25 +440,34 @@ fn hct_descreening(rho_i: f64, sj: f64, r: f64, rgbmax: f64) -> f64 {
 /// the inner-sphere shell derivative cancels `dI/dL * dL/dr` identically).
 #[inline]
 fn hct_descreening_deriv(rho_i: f64, sj: f64, r: f64, rgbmax: f64) -> f64 {
-    if r >= rgbmax + sj.max(0.0) || rho_i >= r + sj {
+    let Some((l, u)) = hct_bounds(rho_i, sj, r, rgbmax) else {
         return 0.0;
-    }
-
-    let u = (r + sj).min(rgbmax);
-    let l = rho_i.max((r - sj).abs());
-    if sj >= 0.0 && l >= u {
-        return 0.0;
-    }
-    if l <= 0.0 || u <= 0.0 {
-        return 0.0;
-    }
-
+    };
     let l_inv = 1.0 / l;
     let u_inv = 1.0 / u;
     let inv_r2 = 1.0 / (r * r);
 
     0.125 * (u_inv * u_inv - l_inv * l_inv) * (1.0 + sj * sj * inv_r2)
         - 0.25 * (l / u).ln() * inv_r2
+}
+
+/// Pairwise GB-Neck2 neck descreening contribution `S_neck * I_neck(i, j)`.
+#[inline]
+fn neck_descreening(
+    rad_i: f64,
+    rad_j: f64,
+    interp_i: NeckAxisInterp,
+    interp_j: NeckAxisInterp,
+    r: f64,
+) -> f64 {
+    if r >= rad_i + rad_j + GBNECK2_NECK_CUT {
+        return 0.0;
+    }
+    let (d0, m0) = lookup_neck(interp_i, interp_j);
+    let diff = r - d0;
+    let diff2 = diff * diff;
+    let diff6 = diff2 * diff2 * diff2;
+    GBNECK2_NECK_SCALE * m0 / (1.0 + diff2 + 0.3 * diff6)
 }
 
 /// Radial derivative `d(S_neck * I_neck(i, j)) / dr` for `GbModel::GbNeck2`.
@@ -431,15 +491,22 @@ fn neck_descreening_deriv(
     -GBNECK2_NECK_SCALE * m0 * (2.0 * diff + 1.8 * diff5) / (denom * denom)
 }
 
+/// Intermediate state from Born-radius evaluation, reused by force chain-rule terms.
+struct BornRadiiState {
+    born_radii: Vec<f64>,
+    psi: Vec<f64>,
+    clamped: Vec<bool>,
+}
+
 /// Compute effective Born radii, descreening sums `psi`, and `clamped` flags.
 fn compute_born_radii_internal(
     prepared: &PreparedGbAtoms,
     coords: &[[f64; 3]],
     params: &GbParams,
-) -> (Vec<f64>, Vec<f64>, Vec<bool>) {
+) -> BornRadiiState {
     let n = prepared.rho.len();
     let cutoff_sq = params.cutoff * params.cutoff;
-    let is_neck2 = matches!(params.model, GbModel::GbNeck2);
+    let has_neck = prepared.has_neck();
 
     let psi: Vec<f64> = (0..n)
         .into_par_iter()
@@ -468,13 +535,14 @@ fn compute_born_radii_internal(
 
                 psi_i += hct_descreening(rho_i, sj, r, params.rgbmax);
 
-                if is_neck2 && r < rad_i + prepared.radii[j] + GBNECK2_NECK_CUT {
-                    let (d0, m0) = lookup_neck(prepared.neck_interp[i], prepared.neck_interp[j]);
-                    let diff = r - d0;
-                    let diff2 = diff * diff;
-                    let diff6 = diff2 * diff2 * diff2;
-                    let ineck = m0 / (1.0 + diff2 + 0.3 * diff6);
-                    psi_i += GBNECK2_NECK_SCALE * ineck;
+                if has_neck {
+                    psi_i += neck_descreening(
+                        rad_i,
+                        prepared.radii[j],
+                        prepared.neck_interp[i],
+                        prepared.neck_interp[j],
+                        r,
+                    );
                 }
             }
 
@@ -487,15 +555,11 @@ fn compute_born_radii_internal(
     for i in 0..n {
         let rho_i = prepared.rho[i];
 
-        let inv_r = if matches!(params.model, GbModel::Hct) {
-            1.0 / rho_i - psi[i]
-        } else {
-            let (alpha, beta, gamma) = prepared.obc[i];
-            let psi_rho = psi[i] * rho_i;
-            let psi2 = psi_rho * psi_rho;
-            let psi3 = psi2 * psi_rho;
-            let tanh_val = (alpha * psi_rho - beta * psi2 + gamma * psi3).tanh();
+        let inv_r = if prepared.use_obc {
+            let (tanh_val, _) = prepared.obc[i].tanh_and_deriv(psi[i] * rho_i);
             1.0 / rho_i - tanh_val / prepared.radii[i]
+        } else {
+            1.0 / rho_i - psi[i]
         };
 
         if inv_r > 0.0 {
@@ -512,7 +576,11 @@ fn compute_born_radii_internal(
         }
     }
 
-    (born_radii, psi, clamped)
+    BornRadiiState {
+        born_radii,
+        psi,
+        clamped,
+    }
 }
 
 /// Compute effective Born radii in Å for `igb=1, 2, 5, 8`.
@@ -520,8 +588,7 @@ fn compute_born_radii_internal(
 /// Coordinates must be in Angstroms. Returns Born radii in Angstroms.
 pub fn compute_born_radii(topology: &Topology, coords: &[[f64; 3]], params: &GbParams) -> Vec<f64> {
     let prepared = PreparedGbAtoms::new(topology, params);
-    let (born_radii, _, _) = compute_born_radii_internal(&prepared, coords, params);
-    born_radii
+    compute_born_radii_internal(&prepared, coords, params).born_radii
 }
 
 /// Precomputed constants and pairwise kernel for GB polar solvation energy.
@@ -695,7 +762,11 @@ pub fn compute_gb_energy_forces(
     assert_eq!(forces.len(), n, "force array length mismatch");
 
     let prepared = PreparedGbAtoms::new(topology, params);
-    let (born_radii, psi, clamped) = compute_born_radii_internal(&prepared, coords, params);
+    let BornRadiiState {
+        born_radii,
+        psi,
+        clamped,
+    } = compute_born_radii_internal(&prepared, coords, params);
 
     let q = topology.charges();
     let kernel = GbKernel::new(params);
@@ -778,29 +849,23 @@ pub fn compute_gb_energy_forces(
     }
 
     // 3. Convert dE/dR_i to dE/dPsi_i.
-    let is_hct = matches!(params.model, GbModel::Hct);
     let mut de_dpsi = vec![0.0f64; n];
     for i in 0..n {
         if clamped[i] {
             continue;
         }
         let ri = born_radii[i];
-        if is_hct {
-            de_dpsi[i] = de_dr[i] * ri * ri;
-        } else {
+        if prepared.use_obc {
             let rho_i = prepared.rho[i];
-            let (alpha, beta, gamma) = prepared.obc[i];
-            let psi_rho = psi[i] * rho_i;
-            let psi2 = psi_rho * psi_rho;
-            let psi3 = psi2 * psi_rho;
-            let t = (alpha * psi_rho - beta * psi2 + gamma * psi3).tanh();
-            let dt_dpsi = (1.0 - t * t) * (alpha - 2.0 * beta * psi_rho + 3.0 * gamma * psi2);
+            let (_, dt_dpsi) = prepared.obc[i].tanh_and_deriv(psi[i] * rho_i);
             de_dpsi[i] = de_dr[i] * ri * ri * (rho_i / prepared.radii[i]) * dt_dpsi;
+        } else {
+            de_dpsi[i] = de_dr[i] * ri * ri;
         }
     }
 
     // 4. Born-radius chain-rule forces from dPsi_i/dr_ij and dPsi_j/dr_ij.
-    let is_neck2 = matches!(params.model, GbModel::GbNeck2);
+    let has_neck = prepared.has_neck();
     let chain_forces = (0..n)
         .into_par_iter()
         .fold(
@@ -828,7 +893,7 @@ pub fn compute_gb_energy_forces(
                     let mut di_ij_dr = hct_descreening_deriv(rho_i, sj, r, params.rgbmax);
                     let mut di_ji_dr = hct_descreening_deriv(rho_j, si, r, params.rgbmax);
 
-                    if is_neck2 {
+                    if has_neck {
                         let rad_j = prepared.radii[j];
                         di_ij_dr += neck_descreening_deriv(
                             rad_i,
