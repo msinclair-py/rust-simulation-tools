@@ -105,7 +105,7 @@ pub fn write_prmtop_string(top: &Topology) -> Result<String, String> {
 
     out.push_str("%VERSION  VERSION_STAMP = V0001.000  DATE = 01/01/00  00:00:00\n");
 
-    write_flag_format(&mut out, "TITLE", "(20a4)");
+    write_flag_format(&mut out, "TITLE", "20a4");
     write_title_line(&mut out, top.title());
 
     write_integer_section(&mut out, "POINTERS", &build_pointers(top, &enc));
@@ -207,7 +207,7 @@ pub fn write_prmtop_string(top: &Topology) -> Result<String, String> {
         write_float_section(&mut out, "BOX_DIMENSIONS", &dims);
     }
 
-    write_flag_format(&mut out, "RADIUS_SET", "(1a80)");
+    write_flag_format(&mut out, "RADIUS_SET", "1a80");
     let _ = writeln!(out, "{:<80}", top.radius_set_label());
     write_float_section(&mut out, "RADII", top.radii());
     write_float_section(&mut out, "SCREEN", top.screen());
@@ -323,6 +323,10 @@ fn write_cmap_sections(out: &mut String, top: &Topology) {
 
 /// Write a `%FLAG` and `%FORMAT` header pair.
 fn write_flag_format(out: &mut String, flag: &str, format: &str) {
+    debug_assert!(
+        !format.starts_with('(') && !format.ends_with(')'),
+        "write_flag_format adds parentheses itself; got {format:?} for {flag}"
+    );
     let _ = writeln!(out, "%FLAG {}", flag);
     let _ = writeln!(out, "%FORMAT({})", format);
 }
@@ -532,6 +536,20 @@ mod tests {
             .with_born_radii(BornRadiiSet::Mbondi3)
             .repartition_hydrogen_masses(DEFAULT_HMR_MASS, false)
             .unwrap();
+
+        let content = write_prmtop_string(&transformed).unwrap();
+        assert!(
+            content.contains("%FORMAT(20a4)\n"),
+            "TITLE must use %FORMAT(20a4)"
+        );
+        assert!(
+            content.contains("%FORMAT(1a80)\n"),
+            "RADIUS_SET must use %FORMAT(1a80)"
+        );
+        assert!(
+            !content.contains("%FORMAT(("),
+            "prmtop must not emit double-parenthesized %FORMAT headers"
+        );
 
         let path = std::env::temp_dir().join("rst_topology_write_prmtop_roundtrip.prmtop");
         transformed.write_prmtop(&path).unwrap();
