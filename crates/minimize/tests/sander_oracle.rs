@@ -29,7 +29,7 @@ use rst_core::mol2::parse_mol2_file;
 use rst_core::pdb::parse_pdb;
 use rst_core::topology::Topology;
 use rst_minimize::config::MinimizeConfig;
-use rst_minimize::force::ForceContext;
+use rst_minimize::force::{ForceContext, ForceOptions};
 use rst_minimize::minimizer::minimize;
 use rst_minimize::restraints::PositionalRestraints;
 
@@ -1659,7 +1659,15 @@ fn sander_gb_single_point_energy_and_forces_igb_1_2_5_8() {
             );
         }
 
-        let mut ctx = ForceContext::with_options(&top, &coords, None, 999.0, None, Some(gb_params));
+        let mut ctx = ForceContext::with_options(
+            &top,
+            &coords,
+            ForceOptions {
+                cutoff: 999.0,
+                gb_params: Some(gb_params),
+                ..ForceOptions::default()
+            },
+        );
         let mut our_forces = vec![[0.0; 3]; coords.len()];
         let comp = ctx.compute_forces(&top, &coords, &mut our_forces);
 
@@ -1717,8 +1725,15 @@ fn sander_gb_minimization_parity_igb8() {
 
     let gb_params = gb_oracle_params(GbModel::GbNeck2);
 
-    let mut eval_ctx =
-        ForceContext::with_options(&top, &coords, None, 999.0, None, Some(gb_params.clone()));
+    let mut eval_ctx = ForceContext::with_options(
+        &top,
+        &coords,
+        ForceOptions {
+            cutoff: 999.0,
+            gb_params: Some(gb_params.clone()),
+            ..ForceOptions::default()
+        },
+    );
     let mut tmp_f = vec![[0.0; 3]; coords.len()];
     let init_e = eval_ctx.compute_forces(&top, &coords, &mut tmp_f).total();
     let sander_e = eval_ctx

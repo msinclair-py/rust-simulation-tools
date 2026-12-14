@@ -328,31 +328,30 @@ impl PreparedGbAtoms {
         let radii = topology.radii().to_vec();
         let rho: Vec<f64> = radii.iter().map(|&r| r - params.offset).collect();
 
-        if matches!(params.model, GbModel::GbNeck2) {
-            let res_of = topology.atom_residue_indices();
-            let res_labels = topology.residue_labels();
-            let atomic_nums = topology.atomic_numbers();
-            let mut scaled_rho = Vec::with_capacity(n);
-            let mut obc = Vec::with_capacity(n);
-            let mut neck_interp = Vec::with_capacity(n);
-            for i in 0..n {
-                let nucleic = is_nucleic_residue(&res_labels[res_of[i]]);
-                let z = atomic_nums[i];
-                scaled_rho.push(gbneck2_screen(z, nucleic) * rho[i]);
-                obc.push(gbneck2_obc_params(z, nucleic));
-                neck_interp.push(NeckAxisInterp::from_radius(radii[i]));
-            }
-            return Self {
-                use_obc: true,
-                radii,
-                rho,
-                scaled_rho,
-                obc,
-                neck_interp,
-            };
-        }
-
         let (use_obc, coeffs) = match params.model {
+            GbModel::GbNeck2 => {
+                let res_of = topology.atom_residue_indices();
+                let res_labels = topology.residue_labels();
+                let atomic_nums = topology.atomic_numbers();
+                let mut scaled_rho = Vec::with_capacity(n);
+                let mut obc = Vec::with_capacity(n);
+                let mut neck_interp = Vec::with_capacity(n);
+                for i in 0..n {
+                    let nucleic = is_nucleic_residue(&res_labels[res_of[i]]);
+                    let z = atomic_nums[i];
+                    scaled_rho.push(gbneck2_screen(z, nucleic) * rho[i]);
+                    obc.push(gbneck2_obc_params(z, nucleic));
+                    neck_interp.push(NeckAxisInterp::from_radius(radii[i]));
+                }
+                return Self {
+                    use_obc: true,
+                    radii,
+                    rho,
+                    scaled_rho,
+                    obc,
+                    neck_interp,
+                };
+            }
             GbModel::Hct => (
                 false,
                 ObcCoeffs {
@@ -377,7 +376,6 @@ impl PreparedGbAtoms {
                     gamma: 4.85,
                 },
             ),
-            GbModel::GbNeck2 => unreachable!(),
         };
         let screen = topology.screen();
         let scaled_rho = (0..n).map(|i| screen[i] * rho[i]).collect();
@@ -451,6 +449,26 @@ fn hct_descreening_deriv(rho_i: f64, sj: f64, r: f64, rgbmax: f64) -> f64 {
         - 0.25 * (l / u).ln() * inv_r2
 }
 
+/// Lookup `(m0, diff, diff2, denom)` for a GB-Neck2 pair within cutoff, or `None` outside cutoff.
+#[inline]
+fn neck_pair_terms(
+    rad_i: f64,
+    rad_j: f64,
+    interp_i: NeckAxisInterp,
+    interp_j: NeckAxisInterp,
+    r: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if r >= rad_i + rad_j + GBNECK2_NECK_CUT {
+        return None;
+    }
+    let (d0, m0) = lookup_neck(interp_i, interp_j);
+    let diff = r - d0;
+    let diff2 = diff * diff;
+    let diff6 = diff2 * diff2 * diff2;
+    let denom = 1.0 + diff2 + 0.3 * diff6;
+    Some((m0, diff, diff2, denom))
+}
+
 /// Pairwise GB-Neck2 neck descreening contribution `S_neck * I_neck(i, j)`.
 #[inline]
 fn neck_descreening(
@@ -460,14 +478,10 @@ fn neck_descreening(
     interp_j: NeckAxisInterp,
     r: f64,
 ) -> f64 {
-    if r >= rad_i + rad_j + GBNECK2_NECK_CUT {
+    let Some((m0, _, _, denom)) = neck_pair_terms(rad_i, rad_j, interp_i, interp_j, r) else {
         return 0.0;
-    }
-    let (d0, m0) = lookup_neck(interp_i, interp_j);
-    let diff = r - d0;
-    let diff2 = diff * diff;
-    let diff6 = diff2 * diff2 * diff2;
-    GBNECK2_NECK_SCALE * m0 / (1.0 + diff2 + 0.3 * diff6)
+    };
+    GBNECK2_NECK_SCALE * m0 / denom
 }
 
 /// Radial derivative `d(S_neck * I_neck(i, j)) / dr` for `GbModel::GbNeck2`.
@@ -479,15 +493,11 @@ fn neck_descreening_deriv(
     interp_j: NeckAxisInterp,
     r: f64,
 ) -> f64 {
-    if r >= rad_i + rad_j + GBNECK2_NECK_CUT {
+    let Some((m0, diff, diff2, denom)) = neck_pair_terms(rad_i, rad_j, interp_i, interp_j, r)
+    else {
         return 0.0;
-    }
-    let (d0, m0) = lookup_neck(interp_i, interp_j);
-    let diff = r - d0;
-    let diff2 = diff * diff;
+    };
     let diff5 = diff2 * diff2 * diff;
-    let diff6 = diff5 * diff;
-    let denom = 1.0 + diff2 + 0.3 * diff6;
     -GBNECK2_NECK_SCALE * m0 * (2.0 * diff + 1.8 * diff5) / (denom * denom)
 }
 

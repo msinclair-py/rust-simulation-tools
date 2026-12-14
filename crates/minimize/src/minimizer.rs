@@ -17,7 +17,7 @@ use log::info;
 use rst_core::topology::Topology;
 
 use crate::config::MinimizeConfig;
-use crate::force::{EnergyComponents, ForceContext};
+use crate::force::{EnergyComponents, ForceContext, ForceOptions};
 use crate::restraints::PositionalRestraints;
 
 /// Maximum deviation (in degrees) from 90° allowed for orthorhombic PME boxes.
@@ -566,10 +566,12 @@ pub fn minimize(
     let mut ctx = ForceContext::with_options(
         topology,
         &coords,
-        box_dims,
-        config.cutoff,
-        restraints,
-        config.gb_params.clone(),
+        ForceOptions {
+            box_dims,
+            cutoff: config.cutoff,
+            restraints,
+            gb_params: config.gb_params.clone(),
+        },
     );
 
     // --- Allocate working arrays ---

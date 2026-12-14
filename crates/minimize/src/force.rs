@@ -156,6 +156,30 @@ struct Periodic {
     pme: PmeCalculator,
 }
 
+/// Configuration for constructing a [`ForceContext`].
+#[derive(Debug, Clone)]
+pub struct ForceOptions {
+    /// Orthorhombic periodic box dimensions in Angstroms (`None` = non-periodic).
+    pub box_dims: Option<[f64; 3]>,
+    /// Direct-space cutoff in Angstroms (periodic only; default `10.0`).
+    pub cutoff: f64,
+    /// Optional harmonic positional restraints.
+    pub restraints: Option<PositionalRestraints>,
+    /// Optional Generalized Born implicit-solvent parameters (non-periodic only).
+    pub gb_params: Option<GbParams>,
+}
+
+impl Default for ForceOptions {
+    fn default() -> Self {
+        Self {
+            box_dims: None,
+            cutoff: 10.0,
+            restraints: None,
+            gb_params: None,
+        }
+    }
+}
+
 impl ForceContext {
     /// Create a new force evaluation context without positional restraints.
     ///
@@ -172,7 +196,15 @@ impl ForceContext {
         box_dims: Option<[f64; 3]>,
         cutoff: f64,
     ) -> Self {
-        Self::with_restraints(topology, positions, box_dims, cutoff, None)
+        Self::with_options(
+            topology,
+            positions,
+            ForceOptions {
+                box_dims,
+                cutoff,
+                ..ForceOptions::default()
+            },
+        )
     }
 
     /// Create a new force evaluation context with optional positional restraints.
@@ -183,28 +215,38 @@ impl ForceContext {
         cutoff: f64,
         restraints: Option<PositionalRestraints>,
     ) -> Self {
-        Self::with_options(topology, positions, box_dims, cutoff, restraints, None)
+        Self::with_options(
+            topology,
+            positions,
+            ForceOptions {
+                box_dims,
+                cutoff,
+                restraints,
+                gb_params: None,
+            },
+        )
     }
 
-    /// Create a new force evaluation context with optional positional restraints
-    /// and optional Generalized Born implicit-solvent parameters.
+    /// Create a new force evaluation context from [`ForceOptions`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if both `options.box_dims` and `options.gb_params` are `Some`.
     pub fn with_options(
         topology: &Topology,
         positions: &[[f64; 3]],
-        box_dims: Option<[f64; 3]>,
-        cutoff: f64,
-        restraints: Option<PositionalRestraints>,
-        gb_params: Option<GbParams>,
+        options: ForceOptions,
     ) -> Self {
         assert!(
-            box_dims.is_none() || gb_params.is_none(),
+            options.box_dims.is_none() || options.gb_params.is_none(),
             "ForceContext does not support combining a periodic box with Generalized Born implicit solvent"
         );
         let mm = MmModel::new(topology);
-        let periodic = box_dims.map(|dims| {
-            let mut neighbor_list = NeighborList::new(cutoff, NEIGHBOR_LIST_SKIN);
+        let periodic = options.box_dims.map(|dims| {
+            let mut neighbor_list = NeighborList::new(options.cutoff, NEIGHBOR_LIST_SKIN);
             neighbor_list.build(positions, &dims);
-            let pme = PmeCalculator::new(dims, cutoff, topology.n_atoms(), topology.charges());
+            let pme =
+                PmeCalculator::new(dims, options.cutoff, topology.n_atoms(), topology.charges());
             Periodic {
                 box_dims: dims,
                 neighbor_list,
@@ -214,8 +256,8 @@ impl ForceContext {
         Self {
             mm,
             periodic,
-            restraints,
-            gb_params,
+            restraints: options.restraints,
+            gb_params: options.gb_params,
         }
     }
 
