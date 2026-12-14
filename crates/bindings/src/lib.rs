@@ -2465,6 +2465,27 @@ impl PySystem {
         coords_to_array2(&self.inner.positions()).to_pyarray(py)
     }
 
+    /// Add an explicit covalent bond between two 0-based global atom indices.
+    fn add_bond(&mut self, atom1: usize, atom2: usize) -> PyResult<()> {
+        self.inner
+            .add_bond_checked(atom1, atom2)
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Add an explicit covalent bond between two atoms specified by 0-based
+    /// residue index and atom name.
+    fn add_bond_by_name(
+        &mut self,
+        res1: usize,
+        atom1: &str,
+        res2: usize,
+        atom2: &str,
+    ) -> PyResult<()> {
+        self.inner
+            .add_bond_by_name(res1, atom1, res2, atom2)
+            .map_err(PyValueError::new_err)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "<System: {} atoms, {} residues, charge={:.2}>",
@@ -2572,6 +2593,44 @@ impl PyResidueTemplate {
 /// builder.add_ions(system, "Na+", count="neutralize")
 /// builder.write_amber(system, "system.prmtop", "system.inpcrd")
 /// ```
+/// Invoke a `SystemBuilder` loader with an optional Python residue-renaming callback.
+fn load_with_optional_renamer(
+    residue_renamer: Option<&Bound<'_, PyAny>>,
+    load_plain: impl FnOnce() -> Result<rst_tleap::System, String>,
+    load_with_hook: impl FnOnce(
+        &mut dyn FnMut(char, i32, &str) -> Option<String>,
+    ) -> Result<rst_tleap::System, String>,
+) -> PyResult<rst_tleap::System> {
+    if let Some(cb) = residue_renamer {
+        if !cb.is_callable() {
+            return Err(PyTypeError::new_err("residue_renamer must be callable"));
+        }
+        let mut py_err: Option<PyErr> = None;
+        let mut hook = |chain: char, seq: i32, name: &str| {
+            if py_err.is_some() {
+                return None;
+            }
+            match cb
+                .call1((chain.to_string(), seq, name))
+                .and_then(|v| v.extract::<Option<String>>())
+            {
+                Ok(opt) => opt,
+                Err(e) => {
+                    py_err = Some(e);
+                    None
+                }
+            }
+        };
+        let res = load_with_hook(&mut hook);
+        if let Some(err) = py_err {
+            return Err(err);
+        }
+        res.map_err(PyIOError::new_err)
+    } else {
+        load_plain().map_err(PyIOError::new_err)
+    }
+}
+
 #[pyclass(name = "SystemBuilder")]
 struct PySystemBuilder {
     inner: rst_tleap::SystemBuilder,
@@ -2697,14 +2756,35 @@ impl PySystemBuilder {
         self.inner.set_born_radii(radius_set.to_rust());
     }
 
+    /// Whether automatic disulfide detection (`SSBOND` / `SG`–`SG < 2.5 Å`) is enabled.
+    #[getter]
+    fn auto_detect_disulfides(&self) -> bool {
+        self.inner.auto_detect_disulfides()
+    }
+
+    /// Enable or disable automatic disulfide detection on `load_pdb` / `load_mmcif` (default: `True`).
+    fn set_auto_detect_disulfides(&mut self, enabled: bool) {
+        self.inner.set_auto_detect_disulfides(enabled);
+    }
+
     // -- Structure loading --
 
     /// Load a PDB file and return a System.
-    fn load_pdb(&self, path: &str) -> PyResult<PySystem> {
-        let system = self
-            .inner
-            .load_pdb(std::path::Path::new(path))
-            .map_err(PyIOError::new_err)?;
+    ///
+    /// Optional `residue_renamer` callable `(chain_id: str, res_seq: int, res_name: str) -> str | None`
+    /// overrides residue names before disulfide detection and template matching.
+    #[pyo3(signature = (path, residue_renamer=None))]
+    fn load_pdb(
+        &self,
+        path: &str,
+        residue_renamer: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PySystem> {
+        let p = std::path::Path::new(path);
+        let system = load_with_optional_renamer(
+            residue_renamer,
+            || self.inner.load_pdb(p),
+            |hook| self.inner.load_pdb_with_renamer(p, hook),
+        )?;
         Ok(PySystem { inner: system })
     }
 
@@ -2718,11 +2798,21 @@ impl PySystemBuilder {
     }
 
     /// Load an mmCIF file and return a System.
-    fn load_mmcif(&self, path: &str) -> PyResult<PySystem> {
-        let system = self
-            .inner
-            .load_mmcif(std::path::Path::new(path))
-            .map_err(PyIOError::new_err)?;
+    ///
+    /// Optional `residue_renamer` callable `(chain_id: str, res_seq: int, res_name: str) -> str | None`
+    /// overrides residue names before disulfide detection and template matching.
+    #[pyo3(signature = (path, residue_renamer=None))]
+    fn load_mmcif(
+        &self,
+        path: &str,
+        residue_renamer: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PySystem> {
+        let p = std::path::Path::new(path);
+        let system = load_with_optional_renamer(
+            residue_renamer,
+            || self.inner.load_mmcif(p),
+            |hook| self.inner.load_mmcif_with_renamer(p, hook),
+        )?;
         Ok(PySystem { inner: system })
     }
 
@@ -2766,6 +2856,29 @@ impl PySystemBuilder {
             .load_ligand_with_options(std::path::Path::new(path), &options)
             .map_err(PyValueError::new_err)?;
         Ok(PySystem { inner: system })
+    }
+
+    /// Add an explicit covalent bond between two 0-based global atom indices
+    /// (matching `tleap`'s `bond` command).
+    fn add_bond(&self, system: &mut PySystem, atom1: usize, atom2: usize) -> PyResult<()> {
+        self.inner
+            .add_bond(&mut system.inner, atom1, atom2)
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Add an explicit covalent bond between two atoms identified by 0-based
+    /// residue index and atom name.
+    fn add_bond_by_name(
+        &self,
+        system: &mut PySystem,
+        res1: usize,
+        atom1: &str,
+        res2: usize,
+        atom2: &str,
+    ) -> PyResult<()> {
+        self.inner
+            .add_bond_by_name(&mut system.inner, res1, atom1, res2, atom2)
+            .map_err(PyValueError::new_err)
     }
 
     /// Combine multiple systems into one.

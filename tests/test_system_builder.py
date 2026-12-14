@@ -234,3 +234,73 @@ USER_CHARGES
     builder = rst.SystemBuilder()
     builder.register_residue_template(tmpl)
     builder.load_custom_lib(str(lib_path_1))
+
+
+def test_missing_atom_reconstruction_renamer_disulfides_and_add_bond(tmp_path):
+    builder = rst.SystemBuilder()
+    builder.load_protein_ff19sb()
+
+    assert builder.auto_detect_disulfides is True
+
+    cys_pdb = tmp_path / "cys_tri.pdb"
+    cys_pdb.write_text(
+        "SSBOND   1 CYS A    1    CYS A    3                          1555   1555  2.05\n"
+        "ATOM      1  N   CYS A   1       0.000   0.000   0.000  1.00  0.00           N\n"
+        "ATOM      2  CA  CYS A   1       1.458   0.000   0.000  1.00  0.00           C\n"
+        "ATOM      3  C   CYS A   1       2.009   1.420   0.000  1.00  0.00           C\n"
+        "ATOM      4  O   CYS A   1       1.251   2.390   0.000  1.00  0.00           O\n"
+        "ATOM      5  CB  CYS A   1       1.986  -0.760  -1.217  1.00  0.00           C\n"
+        "ATOM      6  SG  CYS A   1       1.500  -2.500  -1.200  1.00  0.00           S\n"
+        "ATOM      7  HG  CYS A   1       2.500  -3.000  -1.200  1.00  0.00           H\n"
+        "ATOM      8  N   HIS A   2       3.326   1.550   0.000  1.00  0.00           N\n"
+        "ATOM      9  CA  HIS A   2       4.010   2.830   0.000  1.00  0.00           C\n"
+        "ATOM     10  C   HIS A   2       5.510   2.600   0.000  1.00  0.00           C\n"
+        "ATOM     11  O   HIS A   2       6.050   1.500   0.000  1.00  0.00           O\n"
+        "ATOM     12  CB  HIS A   2       3.550   3.650  -1.210  1.00  0.00           C\n"
+        "ATOM     13  N   CYS A   3       6.180   3.740   0.000  1.00  0.00           N\n"
+        "ATOM     14  CA  CYS A   3       7.620   3.800   0.000  1.00  0.00           C\n"
+        "ATOM     15  C   CYS A   3       8.200   5.200   0.000  1.00  0.00           C\n"
+        "ATOM     16  O   CYS A   3       7.500   6.200   0.000  1.00  0.00           O\n"
+        "ATOM     17  CB  CYS A   3       4.000  -0.900  -1.200  1.00  0.00           C\n"
+        "ATOM     18  SG  CYS A   3       3.550  -2.500  -1.200  1.00  0.00           S\n"
+        "ATOM     19  HG  CYS A   3       4.200  -3.200  -1.200  1.00  0.00           H\n"
+        "END\n"
+    )
+
+    # Auto-detect disulfides + residue_renamer (HIS -> HIP) + missing atom reconstruction.
+    sys_auto = builder.load_pdb(
+        str(cys_pdb),
+        residue_renamer=lambda chain, seq, name: "HIP" if name == "HIS" else None,
+    )
+    # NCYX (12) + HIP (18) + CCYX (11) = 41 atoms, net charge +1.0 (N-term +1, HIP +1, C-term -1).
+    assert sys_auto.n_atoms == 41
+    assert np.isclose(sys_auto.total_charge, 1.0, atol=1e-4)
+    topo_auto = builder.parameterize(sys_auto)
+    assert topo_auto.n_atoms == 41
+
+    # Opt-out of automatic disulfide detection keeps CYS + HG: NCYS (13) + HIE (17) + CCYS (12) = 42.
+    builder.set_auto_detect_disulfides(False)
+    assert builder.auto_detect_disulfides is False
+    sys_no_ss = builder.load_pdb(str(cys_pdb))
+    assert sys_no_ss.n_atoms == 42
+
+    # Manual add_bond / add_bond_by_name on CYX + error validation.
+    cyx_pdb = tmp_path / "cyx_tri.pdb"
+    cyx_pdb.write_text(cys_pdb.read_text().replace(" CYS ", " CYX "))
+    sys_manual = builder.load_pdb(str(cyx_pdb))
+    builder.add_bond_by_name(sys_manual, 0, "SG", 2, "SG")
+    sys_manual.add_bond_by_name(0, "SG", 2, "SG")  # idempotent
+    builder.parameterize(sys_manual)
+
+    with pytest.raises(ValueError):
+        builder.add_bond(sys_manual, 0, 0)
+    with pytest.raises(ValueError):
+        sys_manual.add_bond(0, sys_manual.n_atoms)
+    with pytest.raises(TypeError):
+        builder.load_pdb(str(cys_pdb), residue_renamer="not_callable")  # type: ignore[arg-type]
+
+    def _boom(_chain: str, _seq: int, _name: str) -> str | None:
+        raise RuntimeError("hook failed")
+
+    with pytest.raises(RuntimeError, match="hook failed"):
+        builder.load_pdb(str(cys_pdb), residue_renamer=_boom)
