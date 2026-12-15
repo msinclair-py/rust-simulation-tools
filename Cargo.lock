@@ -746,6 +746,7 @@ checksum = "7a2d987857b319362043e95f5353c0535c1f58eec5336fdfcf626430af7def58"
 name = "rst-am1"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "nalgebra",
 ]
 
@@ -753,6 +754,7 @@ dependencies = [
 name = "rst-antechamber"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "log",
  "rst-am1",
  "rst-core",
@@ -793,6 +795,7 @@ dependencies = [
 name = "rst-ipsae"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "flate2",
  "rayon",
  "rst-core",
@@ -805,6 +808,7 @@ dependencies = [
 name = "rst-minimize"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "log",
  "rayon",
  "rst-core",
@@ -818,6 +822,7 @@ dependencies = [
 name = "rst-mm"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "rayon",
  "rst-core",
 ]
@@ -848,6 +853,7 @@ dependencies = [
 name = "rst-tleap"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "log",
  "rst-antechamber",
  "rst-core",
