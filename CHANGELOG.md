@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.5.0](https://github.com/msinclair-py/rust-simulation-tools/compare/v0.4.1...v0.5.0) (2026-12-14)
+
+
+### Features
+
+* **am1,antechamber,tleap:** Empirical parameter fallback (parmchk2) and AM1 geometry optimization ([#117](https://github.com/msinclair-py/rust-simulation-tools/issues/117)) ([b35c2c6](https://github.com/msinclair-py/rust-simulation-tools/commit/b35c2c6044d7f7c693f56adf2a6e2a5c1f8bbb22))
+* **core,antechamber,tleap:** embedded nucleic/TIP3P/ff14SB/phosaa19SB force fields, LJ pair overrides, and programmatic residue prep ([#118](https://github.com/msinclair-py/rust-simulation-tools/issues/118)) ([dd9360b](https://github.com/msinclair-py/rust-simulation-tools/commit/dd9360bfa53995c69a689f664678e5086aa1fef9))
+* **core,tleap,bindings:** missing atom/H reconstruction, custom bonds, and automatic disulfide detection ([#113](https://github.com/msinclair-py/rust-simulation-tools/issues/113)) ([#119](https://github.com/msinclair-py/rust-simulation-tools/issues/119)) ([d40c2f4](https://github.com/msinclair-py/rust-simulation-tools/commit/d40c2f43418aaaf593fd944cee895c7a463b6c58))
+* **core,tleap:** Born radii sets, Hydrogen mass repartitioning, and Topology Prmtop serialization ([#116](https://github.com/msinclair-py/rust-simulation-tools/issues/116)) ([c3e67c0](https://github.com/msinclair-py/rust-simulation-tools/commit/c3e67c0565596bea7b8eef6373a20790eed37315))
+* **mm,minimize,mmpbsa:** unified GB kernel (igb=1,2,5,8) and implicit-solvent minimization ([#120](https://github.com/msinclair-py/rust-simulation-tools/issues/120)) ([df8f7a5](https://github.com/msinclair-py/rust-simulation-tools/commit/df8f7a563999d1e756f3b3c33b2ac6374d6d70ab))
+* **mmpbsa:** 3-trajectory binding, PB decomposition, alanine scanning, and inp=2 nonpolar solvation ([#121](https://github.com/msinclair-py/rust-simulation-tools/issues/121)) ([ee029af](https://github.com/msinclair-py/rust-simulation-tools/commit/ee029af9425888be91420944561b2773c5fdc11d))
+
+
+### Bug Fixes
+
+* **core:** remove double parentheses in prmtop TITLE and RADIUS_SET %FORMAT headers ([#123](https://github.com/msinclair-py/rust-simulation-tools/issues/123)) ([57164a4](https://github.com/msinclair-py/rust-simulation-tools/commit/57164a4c0cdcf01af79ff8465d3b247d1798bafb))
+* **ipsae:** handle Result from ZipFile::name in zip 9 ([9bfa727](https://github.com/msinclair-py/rust-simulation-tools/commit/9bfa727d1c6914ee919f9889a5faf219cd1abfe0))
+
 ## [0.4.1](https://github.com/msinclair-py/rust-simulation-tools/compare/v0.4.0...v0.4.1) (2026-12-10)
 
 
