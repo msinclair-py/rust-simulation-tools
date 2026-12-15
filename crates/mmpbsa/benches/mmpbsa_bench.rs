@@ -35,11 +35,17 @@ use std::hint::black_box;
 // ============================================================================
 
 /// Build a synthetic Topology with `n_residues` residues, each containing
-/// `atoms_per_residue` atoms arranged as a simple chain. This produces a
-/// topology with bonds, angles, dihedrals, exclusions, charges, LJ parameters,
-/// radii, and screening factors -- enough to exercise every energy term.
-fn build_synthetic_topology(n_residues: usize, atoms_per_residue: usize) -> Topology {
+/// `atoms_per_residue` atoms arranged as a simple chain. If `split_at_res` is
+/// `Some(r)`, no covalent bond/angle/dihedral crosses between residue `r - 1`
+/// and residue `r` (so `0..r` and `r..n_residues` form a valid non-covalent
+/// receptor-ligand complex).
+fn build_synthetic_topology_split(
+    n_residues: usize,
+    atoms_per_residue: usize,
+    split_at_res: Option<usize>,
+) -> Topology {
     let n_atoms = n_residues * atoms_per_residue;
+    let split_atom = split_at_res.map(|r| r * atoms_per_residue);
     let n_types = 4; // small number of atom types
 
     let mut b = TopologyBuilder::new("synthetic");
@@ -68,9 +74,17 @@ fn build_synthetic_topology(n_residues: usize, atoms_per_residue: usize) -> Topo
         }
     }
 
-    // Bonds: the atoms form one chain (within and across residues).
+    let crosses_split = |lo: usize, hi: usize| match split_atom {
+        Some(s) => lo < s && hi >= s,
+        None => false,
+    };
+
+    // Bonds: the atoms form one (or two disconnected) chains.
     let bt = b.add_bond_type(BondType { k: 300.0, r0: 1.52 });
     for i in 1..n_atoms {
+        if crosses_split(i - 1, i) {
+            continue;
+        }
         b.add_bond(Bond {
             i: i - 1,
             j: i,
@@ -78,13 +92,16 @@ fn build_synthetic_topology(n_residues: usize, atoms_per_residue: usize) -> Topo
         });
     }
 
-    // Angles and dihedrals: sequential runs along the chain, at most one
+    // Angles and dihedrals: sequential runs along each chain, at most one
     // per atom to keep setup fast for large systems.
     let at = b.add_angle_type(AngleType {
         k: 50.0,
         theta0: 1.911,
     });
     for i in 0..n_atoms.saturating_sub(2) {
+        if crosses_split(i, i + 2) {
+            continue;
+        }
         b.add_angle(Angle {
             i,
             j: i + 1,
@@ -100,6 +117,9 @@ fn build_synthetic_topology(n_residues: usize, atoms_per_residue: usize) -> Topo
         scnb: 2.0,
     });
     for i in 0..n_atoms.saturating_sub(3) {
+        if crosses_split(i, i + 3) {
+            continue;
+        }
         b.add_dihedral(Dihedral {
             i,
             j: i + 1,
@@ -111,6 +131,10 @@ fn build_synthetic_topology(n_residues: usize, atoms_per_residue: usize) -> Topo
         });
     }
     b.build().expect("synthetic topology")
+}
+
+fn build_synthetic_topology(n_residues: usize, atoms_per_residue: usize) -> Topology {
+    build_synthetic_topology_split(n_residues, atoms_per_residue, None)
 }
 
 /// Generate synthetic coordinates arranged in a loose helix so atoms are
@@ -403,7 +427,7 @@ fn bench_binding_single_frame(c: &mut Criterion) {
 
     for &(n_receptor_res, n_ligand_res, atoms_per_res) in &[(20, 10, 10), (50, 25, 10)] {
         let total_res = n_receptor_res + n_ligand_res;
-        let top = build_synthetic_topology(total_res, atoms_per_res);
+        let top = build_synthetic_topology_split(total_res, atoms_per_res, Some(n_receptor_res));
         let coords = build_synthetic_coords(top.n_atoms());
         let label = format!(
             "{}atoms_{}r_{}l",
@@ -443,7 +467,7 @@ fn bench_binding_single_frame_pb(c: &mut Criterion) {
     let n_ligand_res = 5;
     let atoms_per_res = 5;
     let total_res = n_receptor_res + n_ligand_res;
-    let top = build_synthetic_topology(total_res, atoms_per_res);
+    let top = build_synthetic_topology_split(total_res, atoms_per_res, Some(n_receptor_res));
     let coords = build_synthetic_coords(top.n_atoms());
     let label = format!(
         "{}atoms_{}r_{}l",
@@ -493,7 +517,7 @@ fn bench_decomposition(c: &mut Criterion) {
 
     for &(n_receptor_res, n_ligand_res, atoms_per_res) in &[(15, 5, 8), (30, 10, 8)] {
         let total_res = n_receptor_res + n_ligand_res;
-        let top = build_synthetic_topology(total_res, atoms_per_res);
+        let top = build_synthetic_topology_split(total_res, atoms_per_res, Some(n_receptor_res));
         let coords = build_synthetic_coords(top.n_atoms());
         let label = format!(
             "{}atoms_{}res",
