@@ -32,7 +32,7 @@ pub struct UnwrappedTrajectory {
     pub box_lengths: Vec<[f64; 3]>,
 }
 
-/// Read `range` of a DCD file and unwrap it with [`unwrap_system`].
+/// Read `range` of a DCD file and unwrap it with [`FragmentUnwrapper`].
 ///
 /// Every selected frame must carry a unit cell. Optional `fragment_indices` and/or `topology`
 /// reconstruct broken covalent Fragments in the initial frame and unwrap multi-atom Fragments
@@ -51,22 +51,35 @@ pub fn unwrap_dcd(
         ));
     }
 
-    let mut trajectory = Vec::new();
+    let mut positions = Vec::new();
     let mut box_lengths = Vec::new();
+    let mut unwrapper: Option<FragmentUnwrapper> = None;
+
     for frame in reader.frames(range).map_err(UnwrapDcdError::Invalid)? {
-        let frame = frame.map_err(UnwrapDcdError::Io)?;
+        let mut frame = frame.map_err(UnwrapDcdError::Io)?;
         let lengths = frame.box_lengths().ok_or_else(|| {
             UnwrapDcdError::Invalid(format!(
                 "Frame {} missing unit cell information",
                 frame.index
             ))
         })?;
-        trajectory.push(frame.positions);
+        let state = match unwrapper.as_mut() {
+            Some(u) => u,
+            None => {
+                let u = FragmentUnwrapper::new(frame.positions.len(), fragment_indices, topology)
+                    .map_err(|e| {
+                    UnwrapDcdError::Invalid(format!("Unwrapping failed: {}", e))
+                })?;
+                unwrapper.insert(u)
+            }
+        };
+        state
+            .unwrap_frame_in_place(&mut frame.positions, lengths)
+            .map_err(|e| UnwrapDcdError::Invalid(format!("Unwrapping failed: {}", e)))?;
+        positions.push(frame.positions);
         box_lengths.push(lengths);
     }
 
-    let positions = unwrap_system(&trajectory, &box_lengths, fragment_indices, topology)
-        .map_err(|e| UnwrapDcdError::Invalid(format!("Unwrapping failed: {}", e)))?;
     Ok(UnwrappedTrajectory {
         positions,
         box_lengths,
@@ -88,11 +101,12 @@ fn bfs_component(
     start: usize,
     adj: &[Vec<usize>],
     visited: &mut [bool],
+    queue: &mut VecDeque<usize>,
     mut allow_neighbor: impl FnMut(usize) -> bool,
     mut on_edge: impl FnMut(usize, usize),
 ) {
     visited[start] = true;
-    let mut queue = VecDeque::new();
+    queue.clear();
     queue.push_back(start);
     while let Some(u) = queue.pop_front() {
         for &v in &adj[u] {
@@ -110,6 +124,7 @@ pub fn fragment_indices_from_topology(topology: &Topology) -> Vec<usize> {
     let n = topology.n_atoms();
     let adj = bond_adjacency(n, topology.bonds());
     let mut visited = vec![false; n];
+    let mut queue = VecDeque::new();
     let mut fragments = vec![0usize; n];
     let mut next_frag = 0usize;
 
@@ -122,6 +137,7 @@ pub fn fragment_indices_from_topology(topology: &Topology) -> Vec<usize> {
             start,
             &adj,
             &mut visited,
+            &mut queue,
             |_| true,
             |_, v| fragments[v] = next_frag,
         );
@@ -170,6 +186,7 @@ fn build_spanning_forest(
         (None, Some(topo)) => {
             let adj = bond_adjacency(num_atoms, topo.bonds());
             let mut visited = vec![false; num_atoms];
+            let mut queue = VecDeque::new();
             for start in 0..num_atoms {
                 if visited[start] {
                     continue;
@@ -179,6 +196,7 @@ fn build_spanning_forest(
                     start,
                     &adj,
                     &mut visited,
+                    &mut queue,
                     |_| true,
                     |u, v| edges.push((u, v)),
                 );
@@ -206,6 +224,7 @@ fn build_spanning_forest(
                 groups[g].push(atom);
             }
             let mut visited = vec![false; num_atoms];
+            let mut queue = VecDeque::new();
             for group in groups {
                 let primary_anchor = group[0];
                 let target_frag = frags[primary_anchor];
@@ -223,6 +242,7 @@ fn build_spanning_forest(
                         start,
                         &adj,
                         &mut visited,
+                        &mut queue,
                         |v| frags[v] == target_frag,
                         |u, v| {
                             edges.push((u, v));
@@ -246,19 +266,37 @@ fn build_spanning_forest(
     }
 }
 
-#[inline]
-fn nearest_image_shift(diff: f64, box_len: f64) -> f64 {
-    if diff.abs() <= 0.5 * box_len {
-        0.0
-    } else {
-        -(diff / box_len).round() * box_len
+#[derive(Clone, Copy)]
+struct FrameBox {
+    dims: [f64; 3],
+    half: [f64; 3],
+    inv: [f64; 3],
+}
+
+impl FrameBox {
+    #[inline]
+    fn new(dims: [f64; 3]) -> Self {
+        Self {
+            dims,
+            half: [0.5 * dims[0], 0.5 * dims[1], 0.5 * dims[2]],
+            inv: [1.0 / dims[0], 1.0 / dims[1], 1.0 / dims[2]],
+        }
+    }
+
+    #[inline]
+    fn shift(&self, diff: f64, d: usize) -> f64 {
+        if diff.abs() <= self.half[d] {
+            0.0
+        } else {
+            -(diff * self.inv[d]).round() * self.dims[d]
+        }
     }
 }
 
 fn assemble_components_by_centroid(
     coords: &mut [[f64; 3]],
     components: &[Vec<usize>],
-    box_dims: &[f64; 3],
+    frame_box: &FrameBox,
 ) {
     if components.len() <= 1 {
         return;
@@ -266,10 +304,11 @@ fn assemble_components_by_centroid(
     let ref_center = geometric_center(coords, &components[0]);
     for comp in &components[1..] {
         let comp_center = geometric_center(coords, comp);
-        let mut shift = [0.0; 3];
-        for d in 0..3 {
-            shift[d] = nearest_image_shift(comp_center[d] - ref_center[d], box_dims[d]);
-        }
+        let shift = [
+            frame_box.shift(comp_center[0] - ref_center[0], 0),
+            frame_box.shift(comp_center[1] - ref_center[1], 1),
+            frame_box.shift(comp_center[2] - ref_center[2], 2),
+        ];
         for &atom in comp {
             coords[atom][0] += shift[0];
             coords[atom][1] += shift[1];
@@ -288,8 +327,10 @@ pub fn reimage_frame(coords: &mut [[f64; 3]], bonds: &[Bond], box_dims: [f64; 3]
     if n_atoms <= 1 || box_dims.iter().any(|&l| !l.is_finite() || l <= 0.0) {
         return;
     }
+    let frame_box = FrameBox::new(box_dims);
     let adj = bond_adjacency(n_atoms, bonds);
     let mut visited = vec![false; n_atoms];
+    let mut queue = VecDeque::new();
     let mut components = Vec::new();
 
     for start in 0..n_atoms {
@@ -301,11 +342,12 @@ pub fn reimage_frame(coords: &mut [[f64; 3]], bonds: &[Bond], box_dims: [f64; 3]
             start,
             &adj,
             &mut visited,
+            &mut queue,
             |_| true,
             |u, v| {
                 for d in 0..3 {
                     let diff = coords[v][d] - coords[u][d];
-                    coords[v][d] += nearest_image_shift(diff, box_dims[d]);
+                    coords[v][d] += frame_box.shift(diff, d);
                 }
                 comp.push(v);
             },
@@ -313,7 +355,7 @@ pub fn reimage_frame(coords: &mut [[f64; 3]], bonds: &[Bond], box_dims: [f64; 3]
         components.push(comp);
     }
 
-    assemble_components_by_centroid(coords, &components, &box_dims);
+    assemble_components_by_centroid(coords, &components, &frame_box);
 }
 
 /// Why [`unwrap_system`] failed.
@@ -337,6 +379,10 @@ pub enum UnwrapError {
         expected: usize,
     },
     TopologyAtomMismatch {
+        got: usize,
+        expected: usize,
+    },
+    BufferLengthMismatch {
         got: usize,
         expected: usize,
     },
@@ -366,11 +412,262 @@ impl std::fmt::Display for UnwrapError {
                 f,
                 "topology atom count ({got}) must match trajectory atom count ({expected})"
             ),
+            Self::BufferLengthMismatch { got, expected } => write!(
+                f,
+                "coordinate buffer length ({got}) does not match expected length ({expected})"
+            ),
         }
     }
 }
 
 impl std::error::Error for UnwrapError {}
+
+fn validate_box_dims(frame: usize, dims: [f64; 3]) -> Result<(), UnwrapError> {
+    if dims.iter().any(|&len| !len.is_finite() || len <= 0.0) {
+        return Err(UnwrapError::InvalidBoxDimensions { frame, dims });
+    }
+    Ok(())
+}
+
+fn validate_all_boxes(n_atoms: usize, box_dimensions: &[[f64; 3]]) -> Result<(), UnwrapError> {
+    if n_atoms > 0 {
+        for (idx, &b) in box_dimensions.iter().enumerate() {
+            validate_box_dims(idx, b)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_fragment_and_topology(
+    n_atoms: usize,
+    fragment_indices: Option<&[usize]>,
+    topology: Option<&Topology>,
+) -> Result<(), UnwrapError> {
+    if let Some(frags) = fragment_indices {
+        if frags.len() != n_atoms {
+            return Err(UnwrapError::FragmentIndicesLengthMismatch {
+                got: frags.len(),
+                expected: n_atoms,
+            });
+        }
+    }
+    if let Some(topo) = topology {
+        if topo.n_atoms() != n_atoms {
+            return Err(UnwrapError::TopologyAtomMismatch {
+                got: topo.n_atoms(),
+                expected: n_atoms,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn unwrap_frame_0(forest: &SpanningForest, frame0: &mut [[f64; 3]], frame_box: &FrameBox) {
+    for &(parent, child) in &forest.edges {
+        for d in 0..3 {
+            let diff = frame0[child][d] - frame0[parent][d];
+            frame0[child][d] += frame_box.shift(diff, d);
+        }
+    }
+    for components in &forest.complex_groups {
+        assemble_components_by_centroid(frame0, components, frame_box);
+    }
+}
+
+fn unwrap_frame_next(
+    forest: &SpanningForest,
+    prev_raw: &[[f64; 3]],
+    prev_unwrapped: &[[f64; 3]],
+    curr_raw: &[[f64; 3]],
+    out: &mut [[f64; 3]],
+    frame_box: &FrameBox,
+) {
+    for &anchor in &forest.anchors {
+        for d in 0..3 {
+            let raw_delta = curr_raw[anchor][d] - prev_raw[anchor][d];
+            let step = raw_delta + frame_box.shift(raw_delta, d);
+            out[anchor][d] = prev_unwrapped[anchor][d] + step;
+        }
+    }
+    for &(parent, child) in forest.complex_links.iter().chain(&forest.edges) {
+        for d in 0..3 {
+            let dr_prev = prev_unwrapped[child][d] - prev_unwrapped[parent][d];
+            let dr_raw = curr_raw[child][d] - curr_raw[parent][d];
+            let dr_curr = dr_raw + frame_box.shift(dr_raw - dr_prev, d);
+            out[child][d] = out[parent][d] + dr_curr;
+        }
+    }
+}
+
+/// Stateful streaming periodic boundary unwrapper for covalent Fragments.
+///
+/// Precomputes the spanning forest once and unwraps frames sequentially in place
+/// without per-frame allocations.
+pub struct FragmentUnwrapper {
+    num_atoms: usize,
+    forest: SpanningForest,
+    prev_raw: Vec<[f64; 3]>,
+    curr_raw: Vec<[f64; 3]>,
+    prev_unwrapped: Vec<[f64; 3]>,
+    frame_index: usize,
+}
+
+impl FragmentUnwrapper {
+    /// Create a streaming unwrapper for `num_atoms` atoms.
+    pub fn new(
+        num_atoms: usize,
+        fragment_indices: Option<&[usize]>,
+        topology: Option<&Topology>,
+    ) -> Result<Self, UnwrapError> {
+        validate_fragment_and_topology(num_atoms, fragment_indices, topology)?;
+        let forest = build_spanning_forest(num_atoms, fragment_indices, topology);
+        Ok(Self {
+            num_atoms,
+            forest,
+            prev_raw: vec![[0.0; 3]; num_atoms],
+            curr_raw: vec![[0.0; 3]; num_atoms],
+            prev_unwrapped: vec![[0.0; 3]; num_atoms],
+            frame_index: 0,
+        })
+    }
+
+    /// Unwrap the next trajectory frame in place using orthorhombic `box_dims` (Å).
+    pub fn unwrap_frame_in_place(
+        &mut self,
+        coords: &mut [[f64; 3]],
+        box_dims: [f64; 3],
+    ) -> Result<(), UnwrapError> {
+        if coords.len() != self.num_atoms {
+            return Err(UnwrapError::AtomCountMismatch {
+                frame: self.frame_index,
+                got: coords.len(),
+                expected: self.num_atoms,
+            });
+        }
+        if self.num_atoms == 0 {
+            self.frame_index += 1;
+            return Ok(());
+        }
+        validate_box_dims(self.frame_index, box_dims)?;
+        let frame_box = FrameBox::new(box_dims);
+
+        if self.frame_index == 0 {
+            self.prev_raw.copy_from_slice(coords);
+            unwrap_frame_0(&self.forest, coords, &frame_box);
+            self.prev_unwrapped.copy_from_slice(coords);
+        } else {
+            self.curr_raw.copy_from_slice(coords);
+            unwrap_frame_next(
+                &self.forest,
+                &self.prev_raw,
+                &self.prev_unwrapped,
+                &self.curr_raw,
+                coords,
+                &frame_box,
+            );
+            std::mem::swap(&mut self.prev_raw, &mut self.curr_raw);
+            self.prev_unwrapped.copy_from_slice(coords);
+        }
+        self.frame_index += 1;
+        Ok(())
+    }
+}
+
+/// Unwrap a contiguous trajectory into a preallocated output slice.
+///
+/// `coords` and `out` store `n_frames * n_atoms` positions with `n_atoms` stride per frame.
+pub fn unwrap_system_into(
+    coords: &[[f64; 3]],
+    n_atoms: usize,
+    box_dimensions: &[[f64; 3]],
+    fragment_indices: Option<&[usize]>,
+    topology: Option<&Topology>,
+    out: &mut [[f64; 3]],
+) -> Result<(), UnwrapError> {
+    let num_frames = box_dimensions.len();
+    let expected_len = num_frames.saturating_mul(n_atoms);
+    if coords.len() != expected_len {
+        return Err(UnwrapError::BufferLengthMismatch {
+            got: coords.len(),
+            expected: expected_len,
+        });
+    }
+    if out.len() != expected_len {
+        return Err(UnwrapError::BufferLengthMismatch {
+            got: out.len(),
+            expected: expected_len,
+        });
+    }
+    if num_frames == 0 {
+        return Ok(());
+    }
+    validate_all_boxes(n_atoms, box_dimensions)?;
+    validate_fragment_and_topology(n_atoms, fragment_indices, topology)?;
+    if n_atoms == 0 {
+        return Ok(());
+    }
+
+    let forest = build_spanning_forest(n_atoms, fragment_indices, topology);
+
+    let frame0_out = &mut out[..n_atoms];
+    frame0_out.copy_from_slice(&coords[..n_atoms]);
+    let box0 = FrameBox::new(box_dimensions[0]);
+    unwrap_frame_0(&forest, frame0_out, &box0);
+
+    for frame_idx in 1..num_frames {
+        let prev_start = (frame_idx - 1) * n_atoms;
+        let curr_start = frame_idx * n_atoms;
+        let curr_end = curr_start + n_atoms;
+        let prev_raw = &coords[prev_start..curr_start];
+        let curr_raw = &coords[curr_start..curr_end];
+        let (done, rest) = out.split_at_mut(curr_start);
+        let prev_unwrapped = &done[prev_start..curr_start];
+        let curr_out = &mut rest[..n_atoms];
+        let frame_box = FrameBox::new(box_dimensions[frame_idx]);
+        unwrap_frame_next(
+            &forest,
+            prev_raw,
+            prev_unwrapped,
+            curr_raw,
+            curr_out,
+            &frame_box,
+        );
+    }
+
+    Ok(())
+}
+
+/// Unwrap a contiguous trajectory in place.
+///
+/// `coords` stores `n_frames * n_atoms` positions with `n_atoms` stride per frame.
+pub fn unwrap_system_in_place(
+    coords: &mut [[f64; 3]],
+    n_atoms: usize,
+    box_dimensions: &[[f64; 3]],
+    fragment_indices: Option<&[usize]>,
+    topology: Option<&Topology>,
+) -> Result<(), UnwrapError> {
+    let num_frames = box_dimensions.len();
+    let expected_len = num_frames.saturating_mul(n_atoms);
+    if coords.len() != expected_len {
+        return Err(UnwrapError::BufferLengthMismatch {
+            got: coords.len(),
+            expected: expected_len,
+        });
+    }
+    if num_frames == 0 {
+        return Ok(());
+    }
+    validate_all_boxes(n_atoms, box_dimensions)?;
+    let mut unwrapper = FragmentUnwrapper::new(n_atoms, fragment_indices, topology)?;
+    if n_atoms == 0 {
+        return Ok(());
+    }
+    for (frame, &box_dims) in coords.chunks_exact_mut(n_atoms).zip(box_dimensions.iter()) {
+        unwrapper.unwrap_frame_in_place(frame, box_dims)?;
+    }
+    Ok(())
+}
 
 /// Unwrap a trajectory to remove periodic boundary artifacts.
 ///
@@ -403,32 +700,8 @@ pub fn unwrap_system(
             });
         }
     }
-    if num_atoms > 0 {
-        for (idx, b) in box_dimensions.iter().enumerate() {
-            if b.iter().any(|&len| !len.is_finite() || len <= 0.0) {
-                return Err(UnwrapError::InvalidBoxDimensions {
-                    frame: idx,
-                    dims: *b,
-                });
-            }
-        }
-    }
-    if let Some(frags) = fragment_indices {
-        if frags.len() != num_atoms {
-            return Err(UnwrapError::FragmentIndicesLengthMismatch {
-                got: frags.len(),
-                expected: num_atoms,
-            });
-        }
-    }
-    if let Some(topo) = topology {
-        if topo.n_atoms() != num_atoms {
-            return Err(UnwrapError::TopologyAtomMismatch {
-                got: topo.n_atoms(),
-                expected: num_atoms,
-            });
-        }
-    }
+    validate_all_boxes(num_atoms, box_dimensions)?;
+    validate_fragment_and_topology(num_atoms, fragment_indices, topology)?;
 
     let forest = build_spanning_forest(num_atoms, fragment_indices, topology);
     let mut result = Vec::with_capacity(num_frames);
@@ -436,15 +709,9 @@ pub fn unwrap_system(
     // Frame 0: make each bonded component whole using minimum-image shifts, then assemble
     // multi-component fragments by centroid minimum-image around their primary component.
     let mut frame0 = trajectory[0].clone();
-    let box0 = &box_dimensions[0];
-    for &(parent, child) in &forest.edges {
-        for d in 0..3 {
-            let diff = frame0[child][d] - frame0[parent][d];
-            frame0[child][d] += nearest_image_shift(diff, box0[d]);
-        }
-    }
-    for components in &forest.complex_groups {
-        assemble_components_by_centroid(&mut frame0, components, box0);
+    if num_atoms > 0 {
+        let box0 = FrameBox::new(box_dimensions[0]);
+        unwrap_frame_0(&forest, &mut frame0, &box0);
     }
     result.push(frame0);
 
@@ -452,28 +719,18 @@ pub fn unwrap_system(
     // (immune to NPT box-size drift across many boundary crossings) and preserve
     // intra-fragment bond/edge continuity relative to the prior frame.
     for frame_idx in 1..num_frames {
-        let box_dims = &box_dimensions[frame_idx];
-        let prev_unwrapped = &result[frame_idx - 1];
-        let prev_raw = &trajectory[frame_idx - 1];
-        let curr_raw = &trajectory[frame_idx];
         let mut frame = vec![[0.0; 3]; num_atoms];
-
-        for &anchor in &forest.anchors {
-            for d in 0..3 {
-                let raw_delta = curr_raw[anchor][d] - prev_raw[anchor][d];
-                let step = raw_delta + nearest_image_shift(raw_delta, box_dims[d]);
-                frame[anchor][d] = prev_unwrapped[anchor][d] + step;
-            }
+        if num_atoms > 0 {
+            let frame_box = FrameBox::new(box_dimensions[frame_idx]);
+            unwrap_frame_next(
+                &forest,
+                &trajectory[frame_idx - 1],
+                &result[frame_idx - 1],
+                &trajectory[frame_idx],
+                &mut frame,
+                &frame_box,
+            );
         }
-        for &(parent, child) in forest.complex_links.iter().chain(&forest.edges) {
-            for d in 0..3 {
-                let dr_prev = prev_unwrapped[child][d] - prev_unwrapped[parent][d];
-                let dr_raw = curr_raw[child][d] - curr_raw[parent][d];
-                let dr_curr = dr_raw + nearest_image_shift(dr_raw - dr_prev, box_dims[d]);
-                frame[child][d] = frame[parent][d] + dr_curr;
-            }
-        }
-
         result.push(frame);
     }
 
@@ -719,5 +976,119 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn flat_into_in_place_and_fragment_unwrapper_match_unwrap_system() {
+        use crate::topology::{Atom, Bond, BondType, LjTable, TopologyBuilder};
+
+        let mut b = TopologyBuilder::new("flat_unwrap_complex");
+        b.set_lj_table(LjTable::from_rmin_half_epsilon(&[(1.7, 0.1)]));
+        let bt = b.add_bond_type(BondType { k: 300.0, r0: 1.5 });
+        b.add_residue("MOL");
+        for i in 0..4 {
+            b.add_atom(Atom {
+                name: format!("C{i}"),
+                amber_type: "C".into(),
+                lj_type: 0,
+                charge: 0.0,
+                atomic_number: 6,
+                mass: 12.0,
+                radius: 1.7,
+                screen: 0.72,
+            });
+        }
+        b.add_bond(Bond { i: 0, j: 1, ty: bt });
+        b.add_bond(Bond { i: 2, j: 3, ty: bt });
+        let topo = b.into_topology().unwrap();
+
+        let n_atoms = 4;
+        let n_frames = 8;
+        let mut nested = Vec::with_capacity(n_frames);
+        let mut flat = Vec::with_capacity(n_frames * n_atoms);
+        let mut boxes = Vec::with_capacity(n_frames);
+        let mut x0 = 9.4_f64;
+        for t in 0..n_frames {
+            let l = 10.0 + 0.1 * (t as f64);
+            let frame = vec![
+                [x0.rem_euclid(l), 1.0, 2.0],
+                [(x0 + 1.2).rem_euclid(l), 1.0, 2.0],
+                [(x0 + 2.5).rem_euclid(l), 2.0, 2.0],
+                [(x0 + 3.7).rem_euclid(l), 2.0, 2.0],
+            ];
+            flat.extend_from_slice(&frame);
+            nested.push(frame);
+            boxes.push([l, l, l]);
+            x0 += 2.8;
+        }
+
+        let frags = [0usize, 0, 0, 0];
+        let modes: [(Option<&[usize]>, Option<&Topology>); 4] = [
+            (None, None),
+            (Some(&frags), None),
+            (None, Some(&topo)),
+            (Some(&frags), Some(&topo)),
+        ];
+
+        for (frag_opt, topo_opt) in modes {
+            let expected = unwrap_system(&nested, &boxes, frag_opt, topo_opt).unwrap();
+
+            let mut out = vec![[0.0; 3]; flat.len()];
+            unwrap_system_into(&flat, n_atoms, &boxes, frag_opt, topo_opt, &mut out).unwrap();
+
+            let mut in_place = flat.clone();
+            unwrap_system_in_place(&mut in_place, n_atoms, &boxes, frag_opt, topo_opt).unwrap();
+
+            let mut streamed = flat.clone();
+            let mut unwrapper = FragmentUnwrapper::new(n_atoms, frag_opt, topo_opt).unwrap();
+            for (t, frame) in streamed.chunks_exact_mut(n_atoms).enumerate() {
+                unwrapper.unwrap_frame_in_place(frame, boxes[t]).unwrap();
+            }
+
+            for f in 0..n_frames {
+                for a in 0..n_atoms {
+                    let idx = f * n_atoms + a;
+                    for d in 0..3 {
+                        assert!(
+                            (out[idx][d] - expected[f][a][d]).abs() < 1e-12,
+                            "into mismatch at frame {f} atom {a} dim {d}"
+                        );
+                        assert!(
+                            (in_place[idx][d] - expected[f][a][d]).abs() < 1e-12,
+                            "in_place mismatch at frame {f} atom {a} dim {d}"
+                        );
+                        assert!(
+                            (streamed[idx][d] - expected[f][a][d]).abs() < 1e-12,
+                            "streamed mismatch at frame {f} atom {a} dim {d}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flat_unwrap_validates_buffer_lengths_and_boxes() {
+        let coords = vec![[1.0, 2.0, 3.0]; 6]; // 2 frames x 3 atoms
+        let boxes = [[10.0, 10.0, 10.0]; 2];
+        let mut out = [[0.0; 3]; 6];
+
+        // Wrong coords length for n_frames * n_atoms
+        assert!(unwrap_system_into(&coords[..5], 3, &boxes, None, None, &mut out[..5]).is_err());
+        assert!(unwrap_system_in_place(&mut coords[..5].to_vec(), 3, &boxes, None, None).is_err());
+        // Wrong output buffer length
+        assert!(unwrap_system_into(&coords, 3, &boxes, None, None, &mut out[..3]).is_err());
+        // Invalid box dimensions
+        assert!(unwrap_system_in_place(
+            &mut coords.clone(),
+            3,
+            &[[0.0, 10.0, 10.0], [10.0; 3]],
+            None,
+            None
+        )
+        .is_err());
+        // Empty trajectory is valid
+        assert!(unwrap_system_into(&[], 3, &[], None, None, &mut []).is_ok());
+        assert!(unwrap_system_in_place(&mut [], 3, &[], None, None).is_ok());
     }
 }

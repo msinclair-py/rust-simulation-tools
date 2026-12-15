@@ -273,3 +273,66 @@ fn improper_on_atom_0_is_refused_when_swapping_would_flip_its_energy() {
     assert!(write_prmtop_string(&build(std::f64::consts::PI)).is_ok());
     assert!(write_prmtop_string(&build(std::f64::consts::FRAC_PI_2)).is_err());
 }
+
+#[test]
+fn into_topology_and_cached_residue_indices_match_build_and_subset() {
+    let mut b = TopologyBuilder::new("into_topology_test");
+    b.set_lj_table(LjTable::from_rmin_half_epsilon(&[
+        (1.908, 0.1094),
+        (1.487, 0.0157),
+    ]));
+    b.add_residue("RA");
+    b.add_atom(atom("H0", 1, 1, 0.1));
+    b.add_atom(atom("C1", 6, 0, -0.3));
+    b.add_atom(atom("C2", 6, 0, 0.25));
+    b.add_residue("RB");
+    b.add_atom(atom("C3", 6, 0, -0.05));
+    b.add_atom(atom("C4", 6, 0, 0.0));
+    b.add_atom(atom("C5", 6, 0, 0.0));
+    let bt = b.add_bond_type(BondType {
+        k: 310.0,
+        r0: 1.526,
+    });
+    for (i, j) in [(0, 1), (1, 2), (2, 3), (3, 4), (2, 5)] {
+        b.add_bond(Bond { i, j, ty: bt });
+    }
+    let built = b.build().unwrap();
+    let owned = b.into_topology().unwrap();
+    assert_same(&built, &owned);
+
+    assert_eq!(owned.atom_residue_indices_slice(), &[0, 0, 0, 1, 1, 1]);
+    assert_eq!(
+        owned.atom_residue_indices_slice(),
+        owned.atom_residue_indices().as_slice()
+    );
+    for i in 0..owned.n_atoms() {
+        assert_eq!(owned.excluded_partners(i), built.excluded_partners(i));
+    }
+
+    let sub = owned.subset(&[2, 3, 4, 5]).unwrap();
+    assert_eq!(sub.atom_residue_indices_slice(), &[0, 1, 1, 1]);
+    assert_eq!(
+        sub.atom_residue_indices_slice(),
+        sub.atom_residue_indices().as_slice()
+    );
+    assert_eq!(sub.excluded_partners(0), &[1, 2, 3]);
+    assert_eq!(sub.excluded_partners(1), &[2, 3]);
+    assert_eq!(sub.excluded_partners(2), &[3]);
+    assert_eq!(sub.excluded_partners(3), &[] as &[usize]);
+}
+
+#[test]
+fn apply_born_radii_in_place_matches_with_born_radii() {
+    let base = mixed_scee_topology();
+    for set in [
+        BornRadiiSet::Bondi,
+        BornRadiiSet::Mbondi,
+        BornRadiiSet::Mbondi2,
+        BornRadiiSet::Mbondi3,
+    ] {
+        let expected = base.with_born_radii(set);
+        let mut actual = base.clone();
+        actual.apply_born_radii(set);
+        assert_same(&expected, &actual);
+    }
+}

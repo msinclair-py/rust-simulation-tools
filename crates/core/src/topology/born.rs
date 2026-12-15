@@ -35,6 +35,14 @@ impl Topology {
     /// Return a new [`Topology`] with intrinsic Born radii, GB screening factors,
     /// and `RADIUS_SET` label assigned according to `set`.
     pub fn with_born_radii(&self, set: BornRadiiSet) -> Topology {
+        let mut out = self.clone();
+        out.apply_born_radii(set);
+        out
+    }
+
+    /// Assign intrinsic Born radii, GB screening factors, and `RADIUS_SET` label
+    /// in place according to `set`.
+    pub fn apply_born_radii(&mut self, set: BornRadiiSet) {
         let n = self.n_atoms();
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         for b in &self.bonds {
@@ -42,15 +50,15 @@ impl Topology {
             adj[b.j].push(b.i);
         }
 
-        let mut radii = Vec::with_capacity(n);
-        let mut screen = Vec::with_capacity(n);
+        self.radii.resize(n, 0.0);
+        self.screen.resize(n, 0.0);
         for i in 0..n {
-            radii.push(self.assign_base_radius(i, set, &adj[i]));
-            screen.push(assign_screen(self.atomic_numbers[i]));
+            self.radii[i] = self.assign_base_radius(i, set, &adj[i]);
+            self.screen[i] = assign_screen(self.atomic_numbers[i]);
         }
 
         if set == BornRadiiSet::Mbondi3 {
-            let res_of = self.atom_residue_indices();
+            let res_of = &self.atom_residue_indices;
             for i in 0..n {
                 let res_name = self.residue_labels[res_of[i]].trim();
                 let atom_name = self.atom_names[i].trim();
@@ -59,21 +67,21 @@ impl Topology {
                     "GLU" | "ASP" | "GL4" | "AS4" | "CGLU" | "NGLU" | "CASP" | "NASP"
                 ) && (atom_name.starts_with("OE") || atom_name.starts_with("OD"))
                 {
-                    radii[i] = 1.40;
+                    self.radii[i] = 1.40;
                 } else if matches!(res_name, "ARG" | "CARG" | "NARG")
                     && (atom_name.starts_with("HH") || atom_name.starts_with("HE"))
                 {
-                    radii[i] = 1.17;
+                    self.radii[i] = 1.17;
                 }
 
                 // C-terminal carboxylate oxygens (OXT and its sibling carboxylate O).
                 if atom_name == "OXT" {
-                    radii[i] = 1.40;
+                    self.radii[i] = 1.40;
                     let mut found_sibling = false;
                     for &c in &adj[i] {
                         for &nb in &adj[c] {
                             if nb != i && self.atomic_numbers[nb] == 8 {
-                                radii[nb] = 1.40;
+                                self.radii[nb] = 1.40;
                                 found_sibling = true;
                             }
                         }
@@ -83,17 +91,13 @@ impl Topology {
                         && res_of[i - 1] == res_of[i]
                         && self.atomic_numbers[i - 1] == 8
                     {
-                        radii[i - 1] = 1.40;
+                        self.radii[i - 1] = 1.40;
                     }
                 }
             }
         }
 
-        let mut out = self.clone();
-        out.radii = radii;
-        out.screen = screen;
-        out.radius_set_label = set.prmtop_label().to_owned();
-        out
+        self.radius_set_label = set.prmtop_label().to_owned();
     }
 
     /// Assign the intrinsic Born radius (Å) for atom `i` before `mbondi3` residue overrides.
