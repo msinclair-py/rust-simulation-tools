@@ -6,6 +6,24 @@
 use rst_core::selection::SubsetSelection;
 use rst_mm::gb::GbParams;
 
+/// Minimization algorithm selection.
+///
+/// Defaults to [`MinimizeMethod::SdCg`] (steepest descent followed by
+/// Polak-Ribière+ conjugate gradient), matching AMBER `sander` conventions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MinimizeMethod {
+    /// Steepest descent for `sd_cycles`, then Polak-Ribière+ conjugate gradient
+    /// with Strong Wolfe line search (default).
+    #[default]
+    SdCg,
+    /// Steepest descent pre-relaxation for `sd_cycles`, then two-loop L-BFGS
+    /// with Armijo backtracking and a `0.25 Å` per-atom step cap.
+    Lbfgs {
+        /// Number of `(s, y)` curvature pairs retained in memory (recommended: `20`).
+        history: usize,
+    },
+}
+
 /// Configuration for energy minimization.
 ///
 /// All length quantities are in Angstroms and energy quantities in kcal/mol
@@ -14,12 +32,13 @@ use rst_mm::gb::GbParams;
 /// # Examples
 ///
 /// ```
-/// use rst_minimize::config::MinimizeConfig;
+/// use rst_minimize::config::{MinimizeConfig, MinimizeMethod};
 ///
 /// // Use the defaults (1000 cycles, 100 SD then CG).
 /// let cfg = MinimizeConfig::default();
 /// assert_eq!(cfg.max_cycles, 1000);
 /// assert_eq!(cfg.sd_cycles, 100);
+/// assert_eq!(cfg.method, MinimizeMethod::SdCg);
 ///
 /// // Override specific fields.
 /// let cfg = MinimizeConfig {
@@ -34,7 +53,7 @@ pub struct MinimizeConfig {
     /// Maximum number of minimization cycles (default 1000).
     pub max_cycles: usize,
     /// Number of steepest descent cycles before switching to conjugate gradient
-    /// (default 100).
+    /// or L-BFGS (default 100).
     pub sd_cycles: usize,
     /// RMS gradient convergence criterion in kcal/(mol*A) (default 0.01).
     pub convergence_rms: f64,
@@ -48,6 +67,8 @@ pub struct MinimizeConfig {
     pub initial_step_size: f64,
     /// Optional Generalized Born implicit-solvent parameters (`None` = vacuum / explicit PBC).
     pub gb_params: Option<GbParams>,
+    /// Minimization algorithm (default [`MinimizeMethod::SdCg`]).
+    pub method: MinimizeMethod,
 }
 
 impl Default for MinimizeConfig {
@@ -61,6 +82,7 @@ impl Default for MinimizeConfig {
             restraint_weight: 0.0,
             initial_step_size: 0.01,
             gb_params: None,
+            method: MinimizeMethod::SdCg,
         }
     }
 }
@@ -80,6 +102,7 @@ mod tests {
         assert!((cfg.restraint_weight - 0.0).abs() < f64::EPSILON);
         assert!((cfg.initial_step_size - 0.01).abs() < f64::EPSILON);
         assert!(cfg.gb_params.is_none());
+        assert_eq!(cfg.method, MinimizeMethod::SdCg);
     }
 
     #[test]
@@ -93,6 +116,7 @@ mod tests {
             restraint_weight: 5.0,
             initial_step_size: 0.005,
             gb_params: Some(GbParams::default()),
+            method: MinimizeMethod::Lbfgs { history: 20 },
         };
         assert_eq!(cfg.max_cycles, 5000);
         assert_eq!(cfg.sd_cycles, 500);
@@ -101,6 +125,7 @@ mod tests {
         assert!(matches!(cfg.restraints, Some(SubsetSelection::Expr(ref s)) if s == "water"));
         assert!((cfg.restraint_weight - 5.0).abs() < f64::EPSILON);
         assert!((cfg.initial_step_size - 0.005).abs() < f64::EPSILON);
+        assert_eq!(cfg.method, MinimizeMethod::Lbfgs { history: 20 });
     }
 
     #[test]

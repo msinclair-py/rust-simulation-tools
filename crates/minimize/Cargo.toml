@@ -7,6 +7,7 @@ edition = "2021"
 rst-core = { path = "../core" }
 rst-mm = { path = "../mm" }
 rustfft = "6"
+realfft = "3"
 rayon = "1.11.0"
 thiserror = "2"
 log = "0.4"

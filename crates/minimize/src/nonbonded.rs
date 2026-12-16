@@ -8,29 +8,119 @@
 //! Energy is in kcal/mol, forces in kcal/(mol·Å), positions and box in Å.
 
 use crate::neighbor_list::NeighborList;
+use rayon::prelude::*;
 use rst_core::topology::Topology;
-use rst_mm::nonbonded::{delta, lj, MIN_R2};
+use rst_mm::nonbonded::MIN_R2;
 use rst_mm::MmModel;
 
-/// Fast rational approximation of the complementary error function.
+/// Minimum neighbor-list pair count to engage Rayon parallelism in direct-space.
+pub(crate) const DIRECT_PAR_THRESHOLD: usize = 16_384;
+
+/// Fast rational approximation of the complementary error function and `exp(-x^2)`.
 ///
-/// Abramowitz & Stegun formula 7.1.26, max error ~ 1.5e-7.
-#[inline]
-pub(crate) fn erfc_approx(x: f64) -> f64 {
+/// Abramowitz & Stegun formula 7.1.26 (max error ~ 1.5e-7) evaluated in Horner
+/// form, returning `(erfc(x), exp(-x^2))` with a single `exp()` call.
+#[inline(always)]
+pub(crate) fn erfc_and_exp(x: f64) -> (f64, f64) {
     let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let t4 = t3 * t;
-    let t5 = t4 * t;
-    let poly = 0.254_829_592 * t - 0.284_496_736 * t2 + 1.421_413_741 * t3 - 1.453_152_027 * t4
-        + 1.061_405_429 * t5;
-    poly * (-x * x).exp()
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    let exp_mx2 = (-x * x).exp();
+    (poly * exp_mx2, exp_mx2)
+}
+
+/// Evaluate a slice of pre-filtered `(u32, u32)` nonbonded pairs, accumulating
+/// forces into `forces` and returning `(vdw, elec_direct)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_direct_pairs(
+    pairs: &[(u32, u32)],
+    topology: &Topology,
+    q: &[f64],
+    positions: &[[f64; 3]],
+    forces: &mut [[f64; 3]],
+    box_dims: &[f64; 3],
+    inv_box: &[f64; 3],
+    cutoff_sq: f64,
+    ewald_alpha: f64,
+    two_alpha_over_sqrt_pi: f64,
+) -> (f64, f64) {
+    let lx = box_dims[0];
+    let ly = box_dims[1];
+    let lz = box_dims[2];
+    let inv_lx = inv_box[0];
+    let inv_ly = inv_box[1];
+    let inv_lz = inv_box[2];
+
+    let mut vdw_energy = 0.0f64;
+    let mut elec_energy = 0.0f64;
+
+    for &(i_u32, j_u32) in pairs {
+        let i = i_u32 as usize;
+        let j = j_u32 as usize;
+
+        let pi = positions[i];
+        let pj = positions[j];
+        let mut dx = pi[0] - pj[0];
+        dx -= (dx * inv_lx).round() * lx;
+        let mut dy = pi[1] - pj[1];
+        dy -= (dy * inv_ly).round() * ly;
+        let mut dz = pi[2] - pj[2];
+        dz -= (dz * inv_lz).round() * lz;
+
+        let r2 = dx * dx + dy * dy + dz * dz;
+        if r2 >= cutoff_sq || r2 < MIN_R2 {
+            continue;
+        }
+
+        let inv_r2 = 1.0 / r2;
+        let mut f_over_r = 0.0f64;
+
+        let (a, b) = topology.lj_ab(i, j);
+        if a != 0.0 || b != 0.0 {
+            let inv_r6 = inv_r2 * inv_r2 * inv_r2;
+            let inv_r12 = inv_r6 * inv_r6;
+            vdw_energy += a * inv_r12 - b * inv_r6;
+            f_over_r += (12.0 * a * inv_r12 - 6.0 * b * inv_r6) * inv_r2;
+        }
+
+        let qq = q[i] * q[j];
+        if qq != 0.0 {
+            // E = q_i q_j erfc(αr)/r;
+            // F/r = q_i q_j [erfc(αr)/r³ + 2α/√π exp(-α²r²)/r²]
+            let r = r2.sqrt();
+            let inv_r = 1.0 / r;
+            let (erfc_val, exp_val) = erfc_and_exp(ewald_alpha * r);
+            let erfc_over_r = erfc_val * inv_r;
+            elec_energy += qq * erfc_over_r;
+            f_over_r += qq * (erfc_over_r + two_alpha_over_sqrt_pi * exp_val) * inv_r2;
+        }
+
+        if f_over_r != 0.0 {
+            let fx = f_over_r * dx;
+            let fy = f_over_r * dy;
+            let fz = f_over_r * dz;
+            forces[i][0] += fx;
+            forces[i][1] += fy;
+            forces[i][2] += fz;
+            forces[j][0] -= fx;
+            forces[j][1] -= fy;
+            forces[j][2] -= fz;
+        }
+    }
+
+    (vdw_energy, elec_energy)
 }
 
 /// LJ plus direct-space Ewald electrostatics for every non-excluded
 /// neighbour-list pair within the cutoff, returning `(vdw, elec_direct)`.
 ///
-/// Forces are **added** to `forces`.
+/// Forces are **added** to `forces`. When `neighbor_list.pairs.len() >= 16_384`,
+/// evaluation is parallelized across threads using reusable per-thread force
+/// buffers in `thread_forces`.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_direct_space_forces(
     topology: &Topology,
     mm: &MmModel,
@@ -39,46 +129,68 @@ pub fn compute_direct_space_forces(
     neighbor_list: &NeighborList,
     box_dims: &[f64; 3],
     ewald_alpha: f64,
+    thread_forces: &mut Vec<Vec<[f64; 3]>>,
 ) -> (f64, f64) {
     let cutoff_sq = neighbor_list.cutoff * neighbor_list.cutoff;
-    // 2α/√π
     let two_alpha_over_sqrt_pi = ewald_alpha * std::f64::consts::FRAC_2_SQRT_PI;
-    let alpha_sq = ewald_alpha * ewald_alpha;
-    let excluded = mm.excluded();
+    let inv_box = [1.0 / box_dims[0], 1.0 / box_dims[1], 1.0 / box_dims[2]];
     let q = mm.scaled_charges();
+    let pairs = &neighbor_list.pairs;
 
-    let mut vdw_energy = 0.0f64;
-    let mut elec_energy = 0.0f64;
+    let n_threads = rayon::current_num_threads();
+    if pairs.len() < DIRECT_PAR_THRESHOLD || n_threads <= 1 {
+        return eval_direct_pairs(
+            pairs,
+            topology,
+            q,
+            positions,
+            forces,
+            box_dims,
+            &inv_box,
+            cutoff_sq,
+            ewald_alpha,
+            two_alpha_over_sqrt_pi,
+        );
+    }
 
-    for &(i, j) in &neighbor_list.pairs {
-        if excluded.contains(i, j) {
-            continue;
+    let n_atoms = positions.len();
+    let chunk_size = pairs.len().div_ceil(n_threads);
+    let n_chunks = pairs.len().div_ceil(chunk_size);
+
+    if thread_forces.len() < n_chunks {
+        thread_forces.resize_with(n_chunks, || vec![[0.0; 3]; n_atoms]);
+    }
+    for buf in &mut thread_forces[..n_chunks] {
+        if buf.len() != n_atoms {
+            buf.resize(n_atoms, [0.0; 3]);
         }
-        let d = delta(&positions[i], &positions[j], Some(box_dims));
-        let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-        if r2 >= cutoff_sq || r2 < MIN_R2 {
-            continue;
-        }
+    }
 
-        let (a, b) = topology.lj_ab(i, j);
-        let (e_lj, f_lj_over_r) = lj(a, b, r2);
-        vdw_energy += e_lj;
+    let (vdw_energy, elec_energy) = pairs
+        .par_chunks(chunk_size)
+        .zip(thread_forces[..n_chunks].par_iter_mut())
+        .map(|(chunk, local_forces)| {
+            local_forces.fill([0.0; 3]);
+            eval_direct_pairs(
+                chunk,
+                topology,
+                q,
+                positions,
+                local_forces,
+                box_dims,
+                &inv_box,
+                cutoff_sq,
+                ewald_alpha,
+                two_alpha_over_sqrt_pi,
+            )
+        })
+        .reduce(|| (0.0, 0.0), |(v1, e1), (v2, e2)| (v1 + v2, e1 + e2));
 
-        // E = q_i q_j erfc(αr)/r;
-        // F/r = q_i q_j [erfc(αr)/r³ + 2α/√π exp(-α²r²)/r²]
-        let r = r2.sqrt();
-        let inv_r = 1.0 / r;
-        let qq = q[i] * q[j];
-        let erfc_val = erfc_approx(ewald_alpha * r);
-        elec_energy += qq * erfc_val * inv_r;
-        let f_elec_over_r = qq
-            * (erfc_val * inv_r * inv_r * inv_r
-                + two_alpha_over_sqrt_pi * (-alpha_sq * r2).exp() * inv_r * inv_r);
-
-        let f = f_lj_over_r + f_elec_over_r;
-        for k in 0..3 {
-            forces[i][k] += f * d[k];
-            forces[j][k] -= f * d[k];
+    for buf in &thread_forces[..n_chunks] {
+        for (dst, src) in forces.iter_mut().zip(buf.iter()) {
+            dst[0] += src[0];
+            dst[1] += src[1];
+            dst[2] += src[2];
         }
     }
 
@@ -121,11 +233,20 @@ mod tests {
     /// `(vdw, elec, forces)` of the direct-space sum with a 14 Å cutoff.
     fn direct(top: &Topology, positions: &[[f64; 3]], alpha: f64) -> (f64, f64, Vec<[f64; 3]>) {
         let mut nlist = NeighborList::new(14.0, 0.0);
-        nlist.build(positions, &BOX);
+        nlist.build(top, positions, &BOX);
         let mm = MmModel::new(top);
         let mut forces = vec![[0.0; 3]; positions.len()];
-        let (vdw, elec) =
-            compute_direct_space_forces(top, &mm, positions, &mut forces, &nlist, &BOX, alpha);
+        let mut scratch = Vec::new();
+        let (vdw, elec) = compute_direct_space_forces(
+            top,
+            &mm,
+            positions,
+            &mut forces,
+            &nlist,
+            &BOX,
+            alpha,
+            &mut scratch,
+        );
         (vdw, elec, forces)
     }
 
@@ -214,8 +335,90 @@ mod tests {
             (2.0, 0.00468),
             (3.0, 0.0000221),
         ] {
-            let rel_err = ((erfc_approx(x) - expected) / expected).abs();
-            assert!(rel_err < 0.01, "erfc({x}) = {}", erfc_approx(x));
+            let (erfc_v, exp_v) = erfc_and_exp(x);
+            let rel_err = ((erfc_v - expected) / expected).abs();
+            assert!(rel_err < 0.01, "erfc({x}) = {erfc_v}");
+            assert!((exp_v - (-x * x).exp()).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn parallel_direct_space_matches_serial_above_threshold() {
+        // 320 atoms on a 3D grid inside a 24 Å box with 11 Å cutoff -> > 20,000 pairs (>= 16,384).
+        let mut charges = Vec::new();
+        let mut positions = Vec::new();
+        let box_dims = [24.0; 3];
+        let mut idx = 0usize;
+        for ix in 0..8 {
+            for iy in 0..8 {
+                for iz in 0..5 {
+                    positions.push([
+                        ix as f64 * 3.0 + 0.5,
+                        iy as f64 * 3.0 + 0.5,
+                        iz as f64 * 4.8 + 0.5,
+                    ]);
+                    charges.push(if idx.is_multiple_of(2) { 0.4 } else { -0.4 });
+                    idx += 1;
+                }
+            }
+        }
+        let top = topology(&charges, (1.0e5, 1.0e2), &[]);
+        let mm = MmModel::new(&top);
+        let mut nlist = NeighborList::new(11.0, 1.0);
+        nlist.build(&top, &positions, &box_dims);
+        assert!(
+            nlist.pairs.len() >= DIRECT_PAR_THRESHOLD,
+            "expected >= {} pairs, got {}",
+            DIRECT_PAR_THRESHOLD,
+            nlist.pairs.len()
+        );
+
+        let alpha = 0.3;
+        let inv_box = [1.0 / box_dims[0], 1.0 / box_dims[1], 1.0 / box_dims[2]];
+        let mut f_serial = vec![[0.0; 3]; positions.len()];
+        let (vdw_s, elec_s) = eval_direct_pairs(
+            &nlist.pairs,
+            &top,
+            mm.scaled_charges(),
+            &positions,
+            &mut f_serial,
+            &box_dims,
+            &inv_box,
+            nlist.cutoff * nlist.cutoff,
+            alpha,
+            alpha * std::f64::consts::FRAC_2_SQRT_PI,
+        );
+
+        let mut f_par = vec![[0.0; 3]; positions.len()];
+        let mut scratch = Vec::new();
+        let (vdw_p, elec_p) = compute_direct_space_forces(
+            &top,
+            &mm,
+            &positions,
+            &mut f_par,
+            &nlist,
+            &box_dims,
+            alpha,
+            &mut scratch,
+        );
+
+        assert!(
+            (vdw_p - vdw_s).abs() < 1e-10 * vdw_s.abs().max(1.0),
+            "vdw mismatch: par={vdw_p} vs serial={vdw_s}"
+        );
+        assert!(
+            (elec_p - elec_s).abs() < 1e-10 * elec_s.abs().max(1.0),
+            "elec mismatch: par={elec_p} vs serial={elec_s}"
+        );
+        for (i, (fp, fs)) in f_par.iter().zip(f_serial.iter()).enumerate() {
+            for d in 0..3 {
+                assert!(
+                    (fp[d] - fs[d]).abs() < 1e-10 * fs[d].abs().max(1.0),
+                    "force mismatch at atom {i} dim {d}: par={} vs serial={}",
+                    fp[d],
+                    fs[d]
+                );
+            }
         }
     }
 }

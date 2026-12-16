@@ -22,7 +22,9 @@
 //! - Energies in kcal/mol
 //! - Forces in kcal/(mol*A)
 
-use crate::nonbonded::erfc_approx;
+use crate::nonbonded::erfc_and_exp;
+use rayon::prelude::*;
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rst_core::units::COULOMB_KCAL_ANGSTROM;
 use rst_mm::nonbonded::delta;
 use rustfft::num_complex::Complex64;
@@ -42,6 +44,9 @@ const DEFAULT_GRID_SPACING: f64 = 1.0;
 
 /// B-spline order (4 = cubic B-spline, standard for PME).
 const PME_ORDER: usize = 4;
+
+/// Minimum atom count to engage Rayon parallelism in `interpolate_forces`.
+const PME_INTERP_PAR_THRESHOLD: usize = 1_024;
 
 // ============================================================================
 // Utility: smooth FFT grid sizes
@@ -121,6 +126,7 @@ fn bspline4(u: f64) -> f64 {
 /// - `[3, 4)`: `-(4 - u)^2 / 2`
 ///
 /// Returns 0 outside `[0, 4)`.
+#[cfg(test)]
 #[inline]
 fn bspline4_deriv(u: f64) -> f64 {
     if !(0.0..4.0).contains(&u) {
@@ -138,23 +144,18 @@ fn bspline4_deriv(u: f64) -> f64 {
     }
 }
 
-/// Compute B-spline values for a single fractional coordinate.
-///
-/// Given the fractional grid coordinate `w` (e.g., `x * nx / box_x`),
-/// fills `spline_values` with the 4 B-spline weights and returns the
-/// integer grid index of the first affected grid point.
-///
-/// # Arguments
-///
-/// * `w` - Fractional grid coordinate (may be outside `[0, grid_dim)`)
-/// * `grid_dim` - Number of grid points along this axis
-/// * `spline_values` - Output array of length `PME_ORDER` for B-spline weights
-/// * `spline_derivs` - Output array of length `PME_ORDER` for B-spline derivatives
-///
-/// # Returns
-///
-/// The integer grid index of the first affected grid point.
-#[inline]
+/// Compute wrapped `[usize; 4]` grid indices starting at `i0` modulo `n` without `%`.
+#[inline(always)]
+fn wrapped_indices(i0: usize, n: usize) -> [usize; PME_ORDER] {
+    let i1 = if i0 + 1 < n { i0 + 1 } else { 0 };
+    let i2 = if i1 + 1 < n { i1 + 1 } else { 0 };
+    let i3 = if i2 + 1 < n { i2 + 1 } else { 0 };
+    [i0, i1, i2, i3]
+}
+
+/// Compute branchless 4th-order B-spline values and derivatives for a single
+/// fractional coordinate `w`, returning the first wrapped grid index.
+#[inline(always)]
 fn compute_bspline_1d(
     w: f64,
     grid_dim: usize,
@@ -165,173 +166,245 @@ fn compute_bspline_1d(
     let gd = grid_dim as f64;
     let w_wrapped = w - (w / gd).floor() * gd;
 
-    let iw = w_wrapped.floor() as usize;
-    let frac = w_wrapped - iw as f64;
+    let iw = (w_wrapped.floor() as usize).min(grid_dim - 1);
+    let f = w_wrapped - iw as f64;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let omf = 1.0 - f;
+    let omf2 = omf * omf;
+    let omf3 = omf2 * omf;
+    const INV6: f64 = 1.0 / 6.0;
 
-    // B-spline arguments: the spline support covers grid points
-    // iw - (order-1), ..., iw
-    // which maps to u values: order - 1 + frac, ..., frac
-    // For order=4: u values are (3+frac), (2+frac), (1+frac), frac
-    // But the standard PME convention is:
-    //   grid points: iw - (order-1) + k for k = 0..order-1
-    //   u = order - 1 - k + frac
-    for k in 0..PME_ORDER {
-        let u = (PME_ORDER - 1 - k) as f64 + frac;
-        spline_values[k] = bspline4(u);
-        spline_derivs[k] = bspline4_deriv(u);
+    // Unrolled branchless M_4(3-k + f) and M_4'(3-k + f) for k = 0..4:
+    //   k=0: u = 3 + f -> M_4 = (1-f)^3 / 6,             dM_4 = -(1-f)^2 / 2
+    //   k=1: u = 2 + f -> M_4 = (4 - 6f^2 + 3f^3) / 6,   dM_4 = -2f + 1.5f^2
+    //   k=2: u = 1 + f -> M_4 = (1 + 3f + 3f^2 - 3f^3)/6, dM_4 = 0.5 + f - 1.5f^2
+    //   k=3: u = f     -> M_4 = f^3 / 6,                 dM_4 = 0.5f^2
+    spline_values[0] = omf3 * INV6;
+    spline_values[1] = (4.0 - 6.0 * f2 + 3.0 * f3) * INV6;
+    spline_values[2] = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) * INV6;
+    spline_values[3] = f3 * INV6;
+
+    spline_derivs[0] = -0.5 * omf2;
+    spline_derivs[1] = -2.0 * f + 1.5 * f2;
+    spline_derivs[2] = 0.5 + f - 1.5 * f2;
+    spline_derivs[3] = 0.5 * f2;
+
+    // First grid point in the stencil: (iw - 3) mod grid_dim
+    if iw >= PME_ORDER - 1 {
+        iw - (PME_ORDER - 1)
+    } else {
+        (iw + grid_dim - (PME_ORDER - 1)) % grid_dim
     }
+}
 
-    // The first grid point in the stencil (may need periodic wrapping)
-    // iw - (order - 1) with periodic wrapping
-    (iw + grid_dim - (PME_ORDER - 1)) % grid_dim
+/// Cached 4th-order B-spline data for one atom, populated in `spread_charges`
+/// and reused directly in `interpolate_forces`.
+#[derive(Clone, Copy, Default)]
+struct AtomSpline {
+    /// Precomputed wrapped grid offsets along x: `((ix0 + k) % nx) * ny * nz`.
+    gx: [usize; PME_ORDER],
+    /// Precomputed wrapped grid offsets along y: `((iy0 + k) % ny) * nz`.
+    gy: [usize; PME_ORDER],
+    /// Precomputed wrapped grid indices along z: `(iz0 + k) % nz`.
+    gz: [usize; PME_ORDER],
+    sx: [f64; PME_ORDER],
+    sy: [f64; PME_ORDER],
+    sz: [f64; PME_ORDER],
+    dx: [f64; PME_ORDER],
+    dy: [f64; PME_ORDER],
+    dz: [f64; PME_ORDER],
 }
 
 // ============================================================================
-// 3D FFT composed from 1D transforms
+// 3D R2C FFT composed from realfft (Z) + rustfft (Y, X) with Rayon pencils
 // ============================================================================
 
-/// Plans for forward and inverse 1D FFTs along each axis.
+/// Plans for 3D R2C/C2R FFT (real-to-complex along Z, complex along Y and X).
 struct FftPlans {
-    forward_x: Arc<dyn Fft<f64>>,
+    r2c_z: Arc<dyn RealToComplex<f64>>,
+    c2r_z: Arc<dyn ComplexToReal<f64>>,
     forward_y: Arc<dyn Fft<f64>>,
-    forward_z: Arc<dyn Fft<f64>>,
-    inverse_x: Arc<dyn Fft<f64>>,
     inverse_y: Arc<dyn Fft<f64>>,
-    inverse_z: Arc<dyn Fft<f64>>,
+    forward_x: Arc<dyn Fft<f64>>,
+    inverse_x: Arc<dyn Fft<f64>>,
 }
 
 impl FftPlans {
     fn new(dims: [usize; 3]) -> Self {
-        let mut planner = FftPlanner::new();
+        let mut r_planner = RealFftPlanner::<f64>::new();
+        let mut c_planner = FftPlanner::<f64>::new();
         FftPlans {
-            forward_x: planner.plan_fft_forward(dims[0]),
-            forward_y: planner.plan_fft_forward(dims[1]),
-            forward_z: planner.plan_fft_forward(dims[2]),
-            inverse_x: planner.plan_fft_inverse(dims[0]),
-            inverse_y: planner.plan_fft_inverse(dims[1]),
-            inverse_z: planner.plan_fft_inverse(dims[2]),
+            r2c_z: r_planner.plan_fft_forward(dims[2]),
+            c2r_z: r_planner.plan_fft_inverse(dims[2]),
+            forward_y: c_planner.plan_fft_forward(dims[1]),
+            inverse_y: c_planner.plan_fft_inverse(dims[1]),
+            forward_x: c_planner.plan_fft_forward(dims[0]),
+            inverse_x: c_planner.plan_fft_inverse(dims[0]),
         }
     }
 }
 
-/// Perform a forward 3D FFT in-place on a complex grid of dimensions `[nx, ny, nz]`.
+/// Execute the fused 3D R2C PME reciprocal convolution:
 ///
-/// The 3D transform is decomposed into batches of 1D FFTs:
-/// 1. Transform along z (contiguous in memory) for each (x, y)
-/// 2. Transform along y for each (x, z)
-/// 3. Transform along x for each (y, z)
-fn fft3d_forward(
-    data: &mut [Complex64],
-    dims: [usize; 3],
-    plans: &FftPlans,
-    scratch: &mut Vec<Complex64>,
-) {
-    let [nx, ny, nz] = dims;
-    debug_assert_eq!(data.len(), nx * ny * nz);
-
-    // FFT along z: for each (ix, iy), transform data[ix*ny*nz + iy*nz .. +nz]
-    let scratch_len = plans.forward_z.get_inplace_scratch_len();
-    scratch.resize(scratch_len, Complex64::new(0.0, 0.0));
-    for ix in 0..nx {
-        for iy in 0..ny {
-            let offset = ix * ny * nz + iy * nz;
-            plans
-                .forward_z
-                .process_with_scratch(&mut data[offset..offset + nz], scratch);
-        }
-    }
-
-    // FFT along y: for each (ix, iz), gather y-stride, transform, scatter back
-    let scratch_len = plans.forward_y.get_inplace_scratch_len().max(ny);
-    scratch.resize(scratch_len, Complex64::new(0.0, 0.0));
-    let mut row_buf = vec![Complex64::new(0.0, 0.0); ny];
-    for ix in 0..nx {
-        for iz in 0..nz {
-            // Gather
-            for iy in 0..ny {
-                row_buf[iy] = data[ix * ny * nz + iy * nz + iz];
-            }
-            plans.forward_y.process_with_scratch(&mut row_buf, scratch);
-            // Scatter
-            for iy in 0..ny {
-                data[ix * ny * nz + iy * nz + iz] = row_buf[iy];
-            }
-        }
-    }
-
-    // FFT along x: for each (iy, iz), gather x-stride, transform, scatter back
-    let scratch_len = plans.forward_x.get_inplace_scratch_len().max(nx);
-    scratch.resize(scratch_len, Complex64::new(0.0, 0.0));
-    let mut row_buf = vec![Complex64::new(0.0, 0.0); nx];
-    for iy in 0..ny {
-        for iz in 0..nz {
-            for ix in 0..nx {
-                row_buf[ix] = data[ix * ny * nz + iy * nz + iz];
-            }
-            plans.forward_x.process_with_scratch(&mut row_buf, scratch);
-            for ix in 0..nx {
-                data[ix * ny * nz + iy * nz + iz] = row_buf[ix];
-            }
-        }
-    }
-}
-
-/// Perform an inverse 3D FFT in-place on a complex grid of dimensions `[nx, ny, nz]`.
+/// 1. Parallel R2C along Z + forward C2C along Y per X-slab into `half_buf` `[nx, ny, nz_half]`.
+/// 2. Parallel transpose `[nx, ny, nz_half] -> [ny, nz_half, nx]` + forward X + multiply `bc_half`
+///    (accumulating the Hermitian-weighted reciprocal sum `sum |Q(k)|^2 * bc(k)`) + inverse X.
+/// 3. Parallel transpose back + inverse Y + C2R along Z into `grid` (scaled by `force_prefactor`).
 ///
-/// Same decomposition as forward but using inverse plans. The result is NOT
-/// normalized; the caller must divide by `nx * ny * nz` if needed.
-fn fft3d_inverse(
-    data: &mut [Complex64],
+/// Returns the unscaled reciprocal sum `sum_{k != 0} |Q(k)|^2 * bc(k)`.
+#[allow(clippy::too_many_arguments)]
+fn pme_r2c_convolve(
+    grid: &mut [f64],
     dims: [usize; 3],
+    bc_half: &[f64],
     plans: &FftPlans,
-    scratch: &mut Vec<Complex64>,
-) {
+    half_buf: &mut [Complex64],
+    trans_buf: &mut [Complex64],
+    force_prefactor: f64,
+) -> f64 {
     let [nx, ny, nz] = dims;
-    debug_assert_eq!(data.len(), nx * ny * nz);
+    let nz_half = nz / 2 + 1;
+    let ny_nzh = ny * nz_half;
+    let ny_nz = ny * nz;
+    let nz_even = nz.is_multiple_of(2);
+    let nyquist_iz = nz / 2;
 
-    // Inverse FFT along x
-    let scratch_len = plans.inverse_x.get_inplace_scratch_len().max(nx);
-    scratch.resize(scratch_len, Complex64::new(0.0, 0.0));
-    let mut row_buf = vec![Complex64::new(0.0, 0.0); nx];
-    for iy in 0..ny {
-        for iz in 0..nz {
-            for ix in 0..nx {
-                row_buf[ix] = data[ix * ny * nz + iy * nz + iz];
-            }
-            plans.inverse_x.process_with_scratch(&mut row_buf, scratch);
-            for ix in 0..nx {
-                data[ix * ny * nz + iy * nz + iz] = row_buf[ix];
-            }
-        }
+    debug_assert_eq!(grid.len(), nx * ny_nz);
+    debug_assert_eq!(bc_half.len(), nx * ny_nzh);
+    debug_assert_eq!(half_buf.len(), nx * ny_nzh);
+    debug_assert_eq!(trans_buf.len(), nx * ny_nzh);
+
+    // Stage 1: Parallel R2C along Z + forward C2C along Y per X-slab.
+    {
+        let grid_ref: &[f64] = grid;
+        let r2c_z = &*plans.r2c_z;
+        let fft_y = &*plans.forward_y;
+        half_buf.par_chunks_mut(ny_nzh).enumerate().for_each_init(
+            || {
+                (
+                    vec![0.0f64; nz],
+                    r2c_z.make_scratch_vec(),
+                    vec![Complex64::new(0.0, 0.0); ny],
+                    vec![Complex64::new(0.0, 0.0); fft_y.get_inplace_scratch_len()],
+                )
+            },
+            |(in_z, scr_z, col_y, scr_y), (ix, slab)| {
+                let src_base = ix * ny_nz;
+                for iy in 0..ny {
+                    in_z.copy_from_slice(&grid_ref[src_base + iy * nz..src_base + (iy + 1) * nz]);
+                    r2c_z
+                        .process_with_scratch(
+                            in_z,
+                            &mut slab[iy * nz_half..(iy + 1) * nz_half],
+                            scr_z,
+                        )
+                        .expect("realfft R2C failed");
+                }
+                for iz in 0..nz_half {
+                    for iy in 0..ny {
+                        col_y[iy] = slab[iy * nz_half + iz];
+                    }
+                    fft_y.process_with_scratch(col_y, scr_y);
+                    for iy in 0..ny {
+                        slab[iy * nz_half + iz] = col_y[iy];
+                    }
+                }
+            },
+        );
     }
 
-    // Inverse FFT along y
-    let scratch_len = plans.inverse_y.get_inplace_scratch_len().max(ny);
-    scratch.resize(scratch_len, Complex64::new(0.0, 0.0));
-    let mut row_buf = vec![Complex64::new(0.0, 0.0); ny];
-    for ix in 0..nx {
-        for iz in 0..nz {
-            for iy in 0..ny {
-                row_buf[iy] = data[ix * ny * nz + iy * nz + iz];
-            }
-            plans.inverse_y.process_with_scratch(&mut row_buf, scratch);
-            for iy in 0..ny {
-                data[ix * ny * nz + iy * nz + iz] = row_buf[iy];
-            }
-        }
+    // Stage 2: Parallel transpose + forward X + energy & BC multiply + inverse X.
+    let recip_sum: f64 = {
+        let half_ref: &[Complex64] = half_buf;
+        let fft_x = &*plans.forward_x;
+        let ifft_x = &*plans.inverse_x;
+        trans_buf
+            .par_chunks_mut(nx)
+            .enumerate()
+            .map_init(
+                || {
+                    let slen = fft_x
+                        .get_inplace_scratch_len()
+                        .max(ifft_x.get_inplace_scratch_len());
+                    vec![Complex64::new(0.0, 0.0); slen]
+                },
+                |scr_x, (yz, x_line)| {
+                    let iy = yz / nz_half;
+                    let iz = yz % nz_half;
+                    // Hermitian weight: DC (iz == 0) and Nyquist (iz == nz/2 for even nz)
+                    // are self-conjugate (weight 1); interior kz modes have conjugate partners (weight 2).
+                    let herm_weight = if iz == 0 || (nz_even && iz == nyquist_iz) {
+                        1.0
+                    } else {
+                        2.0
+                    };
+                    for ix in 0..nx {
+                        x_line[ix] = half_ref[ix * ny_nzh + yz];
+                    }
+                    fft_x.process_with_scratch(x_line, scr_x);
+                    let mut local_sum = 0.0;
+                    for ix in 0..nx {
+                        let bc = bc_half[(ix * ny + iy) * nz_half + iz];
+                        let q_re = x_line[ix].re;
+                        let q_im = x_line[ix].im;
+                        local_sum += herm_weight * (q_re * q_re + q_im * q_im) * bc;
+                        x_line[ix] = Complex64::new(q_re * bc, q_im * bc);
+                    }
+                    ifft_x.process_with_scratch(x_line, scr_x);
+                    local_sum
+                },
+            )
+            .sum()
+    };
+
+    // Stage 3: Parallel transpose back + inverse Y + C2R along Z + scale into `grid`.
+    {
+        let trans_ref: &[Complex64] = trans_buf;
+        let ifft_y = &*plans.inverse_y;
+        let c2r_z = &*plans.c2r_z;
+        grid.par_chunks_mut(ny_nz).enumerate().for_each_init(
+            || {
+                (
+                    vec![Complex64::new(0.0, 0.0); ny_nzh],
+                    vec![Complex64::new(0.0, 0.0); ny],
+                    vec![Complex64::new(0.0, 0.0); ifft_y.get_inplace_scratch_len()],
+                    c2r_z.make_scratch_vec(),
+                )
+            },
+            |(slab, col_y, scr_y, scr_z), (ix, out_slab)| {
+                for yz in 0..ny_nzh {
+                    slab[yz] = trans_ref[yz * nx + ix];
+                }
+                for iz in 0..nz_half {
+                    for iy in 0..ny {
+                        col_y[iy] = slab[iy * nz_half + iz];
+                    }
+                    ifft_y.process_with_scratch(col_y, scr_y);
+                    for iy in 0..ny {
+                        slab[iy * nz_half + iz] = col_y[iy];
+                    }
+                }
+                for iy in 0..ny {
+                    let z_in = &mut slab[iy * nz_half..(iy + 1) * nz_half];
+                    // Enforce real DC & Nyquist (guards against ~1e-16 FP noise for realfft C2R).
+                    z_in[0].im = 0.0;
+                    if nz_even {
+                        z_in[nz_half - 1].im = 0.0;
+                    }
+                    let z_out = &mut out_slab[iy * nz..(iy + 1) * nz];
+                    c2r_z
+                        .process_with_scratch(z_in, z_out, scr_z)
+                        .expect("realfft C2R failed");
+                    for v in z_out.iter_mut() {
+                        *v *= force_prefactor;
+                    }
+                }
+            },
+        );
     }
 
-    // Inverse FFT along z
-    let scratch_len = plans.inverse_z.get_inplace_scratch_len();
-    scratch.resize(scratch_len, Complex64::new(0.0, 0.0));
-    for ix in 0..nx {
-        for iy in 0..ny {
-            let offset = ix * ny * nz + iy * nz;
-            plans
-                .inverse_z
-                .process_with_scratch(&mut data[offset..offset + nz], scratch);
-        }
-    }
+    recip_sum
 }
 
 // ============================================================================
@@ -371,7 +444,8 @@ fn bspline_moduli_squared(n: usize, order: usize) -> Vec<f64> {
     result
 }
 
-/// Compute the combined influence function (BC grid) on the reciprocal-space grid.
+/// Compute the combined influence function (BC grid) on the half-spectrum
+/// reciprocal-space grid `[nx, ny, nz / 2 + 1]`.
 ///
 /// For each reciprocal-space point `(mx, my, mz)`:
 /// ```text
@@ -382,7 +456,8 @@ fn bspline_moduli_squared(n: usize, order: usize) -> Vec<f64> {
 /// is set to zero (no net-charge correction needed for neutral systems).
 fn compute_influence_function(dims: [usize; 3], box_dims: [f64; 3], alpha: f64) -> Vec<f64> {
     let [nx, ny, nz] = dims;
-    let total = nx * ny * nz;
+    let nz_half = nz / 2 + 1;
+    let total_half = nx * ny * nz_half;
 
     let bmod_x = bspline_moduli_squared(nx, PME_ORDER);
     let bmod_y = bspline_moduli_squared(ny, PME_ORDER);
@@ -395,11 +470,9 @@ fn compute_influence_function(dims: [usize; 3], box_dims: [f64; 3], alpha: f64) 
         2.0 * PI / box_dims[2],
     ];
 
-    let mut bc = vec![0.0; total];
+    let mut bc = vec![0.0; total_half];
 
     for ix in 0..nx {
-        // Wrap frequency index: mx in [0, nx/2] maps to positive freq,
-        // (nx/2, nx) maps to negative freq.
         let mx = if ix <= nx / 2 {
             ix as f64
         } else {
@@ -415,20 +488,14 @@ fn compute_influence_function(dims: [usize; 3], box_dims: [f64; 3], alpha: f64) 
             };
             let ky = my * two_pi_over_box[1];
 
-            for iz in 0..nz {
-                let mz = if iz <= nz / 2 {
-                    iz as f64
-                } else {
-                    iz as f64 - nz as f64
-                };
+            for iz in 0..nz_half {
+                let mz = iz as f64;
                 let kz = mz * two_pi_over_box[2];
 
                 let k2 = kx * kx + ky * ky + kz * kz;
-
-                let idx = ix * ny * nz + iy * nz + iz;
+                let idx = (ix * ny + iy) * nz_half + iz;
 
                 if k2 < 1.0e-30 {
-                    // Zero-frequency term: set to zero (assumes charge neutrality).
                     bc[idx] = 0.0;
                 } else {
                     let gaussian = (-k2 * inv_4alpha2).exp();
@@ -448,8 +515,9 @@ fn compute_influence_function(dims: [usize; 3], box_dims: [f64; 3], alpha: f64) 
 
 /// Particle Mesh Ewald calculator for reciprocal-space electrostatics.
 ///
-/// Precomputes FFT plans, influence functions, and working buffers. Created
-/// once for a given box geometry and reused across force evaluations.
+/// Precomputes R2C/C2R FFT plans, half-spectrum influence functions, and
+/// working buffers. Created once for a given box geometry and reused across
+/// force evaluations.
 ///
 /// # Units
 ///
@@ -462,30 +530,24 @@ pub struct PmeCalculator {
     alpha: f64,
     /// FFT grid dimensions `[nx, ny, nz]`.
     grid_dims: [usize; 3],
-    /// Real-valued charge grid, length `nx * ny * nz`.
+    /// Real-valued charge/potential grid, length `nx * ny * nz`.
     charge_grid: Vec<f64>,
-    /// Complex grid for FFT, length `nx * ny * nz`.
-    fft_grid: Vec<Complex64>,
-    /// Influence function (BC values) on the reciprocal grid.
+    /// Half-spectrum complex buffer `[nx, ny, nz/2 + 1]`.
+    half_buf: Vec<Complex64>,
+    /// Transposed half-spectrum complex buffer `[ny, nz/2 + 1, nx]` for contiguous X pencils.
+    trans_buf: Vec<Complex64>,
+    /// Influence function (BC values) on the half-spectrum reciprocal grid `[nx, ny, nz/2 + 1]`.
     bc_grid: Vec<f64>,
     /// FFT plans for forward and inverse transforms.
     fft_plans: FftPlans,
-    /// Reusable scratch buffer for FFT operations.
-    fft_scratch: Vec<Complex64>,
+    /// Cached per-atom B-spline weights, derivatives, and wrapped grid offsets.
+    splines: Vec<AtomSpline>,
     /// Box dimensions used to compute the current influence function.
     current_box: [f64; 3],
 }
 
 impl PmeCalculator {
     /// Create a new PME calculator.
-    ///
-    /// # Arguments
-    ///
-    /// * `box_dims` - Periodic box dimensions `[x, y, z]` in Angstroms.
-    /// * `cutoff` - Real-space cutoff in Angstroms.
-    /// * `n_atoms` - Number of atoms (used only for capacity hints).
-    /// * `charges` - Atomic charges in elementary charge units (`e`). Only used for
-    ///   validating array length; charges are passed again at each force call.
     ///
     /// # Panics
     ///
@@ -500,10 +562,8 @@ impl PmeCalculator {
         );
         assert!(cutoff > 0.0, "cutoff must be positive, got {cutoff}");
 
-        // Ewald splitting parameter
         let alpha = (-EWALD_TOLERANCE.ln()).sqrt() / cutoff;
 
-        // Grid dimensions: choose smooth sizes >= box_dim / grid_spacing
         let grid_dims = [
             next_smooth_size((box_dims[0] / DEFAULT_GRID_SPACING).ceil() as usize),
             next_smooth_size((box_dims[1] / DEFAULT_GRID_SPACING).ceil() as usize),
@@ -511,6 +571,7 @@ impl PmeCalculator {
         ];
 
         let total = grid_dims[0] * grid_dims[1] * grid_dims[2];
+        let total_half = grid_dims[0] * grid_dims[1] * (grid_dims[2] / 2 + 1);
 
         let fft_plans = FftPlans::new(grid_dims);
         let bc_grid = compute_influence_function(grid_dims, box_dims, alpha);
@@ -526,10 +587,11 @@ impl PmeCalculator {
             alpha,
             grid_dims,
             charge_grid: vec![0.0; total],
-            fft_grid: vec![Complex64::new(0.0, 0.0); total],
+            half_buf: vec![Complex64::new(0.0, 0.0); total_half],
+            trans_buf: vec![Complex64::new(0.0, 0.0); total_half],
             bc_grid,
             fft_plans,
-            fft_scratch: Vec::new(),
+            splines: vec![AtomSpline::default(); n_atoms],
             current_box: box_dims,
         }
     }
@@ -548,9 +610,6 @@ impl PmeCalculator {
     }
 
     /// Recompute the influence function if the box dimensions have changed.
-    ///
-    /// This should be called before `compute_reciprocal_forces` if the box
-    /// has changed since the last call (e.g., during NPT simulations).
     pub fn update_box(&mut self, box_dims: &[f64; 3]) {
         if (self.current_box[0] - box_dims[0]).abs() > 1.0e-10
             || (self.current_box[1] - box_dims[1]).abs() > 1.0e-10
@@ -563,23 +622,9 @@ impl PmeCalculator {
 
     /// Compute reciprocal-space energy and forces.
     ///
-    /// Forces are **added** to the `forces` array (not overwritten). This allows
-    /// accumulation with other force contributions.
-    ///
+    /// Forces are **added** to the `forces` array (not overwritten).
     /// Returns the reciprocal-space energy including the self-energy correction
     /// term, in kcal/mol.
-    ///
-    /// # Arguments
-    ///
-    /// * `positions` - Atomic positions in Angstroms.
-    /// * `charges` - Atomic charges in elementary charge units (`e`).
-    /// * `box_dims` - Current periodic box dimensions `[x, y, z]` in Angstroms.
-    /// * `forces` - Mutable force array; reciprocal-space forces are added here.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `positions.len() != charges.len()` or
-    /// `positions.len() != forces.len()`.
     pub fn compute_reciprocal_forces(
         &mut self,
         positions: &[[f64; 3]],
@@ -591,234 +636,167 @@ impl PmeCalculator {
         assert_eq!(charges.len(), n_atoms);
         assert_eq!(forces.len(), n_atoms);
 
-        // Update influence function if box changed
         self.update_box(box_dims);
 
-        let [nx, ny, nz] = self.grid_dims;
-        let total = nx * ny * nz;
-
-        // ----------------------------------------------------------------
-        // Step 1: Zero the charge grid and spread charges
-        // ----------------------------------------------------------------
-        self.charge_grid.iter_mut().for_each(|v| *v = 0.0);
+        // Step 1: Zero the charge grid and spread charges (caching B-splines).
+        self.charge_grid.fill(0.0);
         self.spread_charges(positions, charges, box_dims);
 
-        // ----------------------------------------------------------------
-        // Step 2: Copy real charge grid to complex buffer and forward FFT
-        // ----------------------------------------------------------------
-        for i in 0..total {
-            self.fft_grid[i] = Complex64::new(self.charge_grid[i], 0.0);
-        }
-        fft3d_forward(
-            &mut self.fft_grid,
-            self.grid_dims,
-            &self.fft_plans,
-            &mut self.fft_scratch,
-        );
-
-        // ----------------------------------------------------------------
-        // Step 3: Compute reciprocal energy and apply influence function
-        // ----------------------------------------------------------------
-        // Following Essmann et al. (1995), the reciprocal energy is:
-        //   E_recip = (1/2) * sum_{k!=0} |Q(k)|^2 * theta_rec(k) * |F(k)|^2
-        //
-        // where theta_rec(k) = (1/(pi*V)) * exp(-pi^2*M^2/alpha^2) / M^2
-        //                     = (4*pi/V) * exp(-k^2/(4*alpha^2)) / k^2
-        // and k = 2*pi*M.
-        //
-        // Our bc_grid already contains |F(k)|^2 * exp(-k^2/(4*alpha^2)) / k^2,
-        // so with elementary charges (e):
-        //   E_recip = COULOMB_KCAL_ANGSTROM * (2*pi/V) * sum_{k!=0} |Q(k)|^2 * bc_grid(k)
+        // Steps 2–4: Fused 3D R2C forward FFT, energy + influence multiply, and C2R inverse FFT.
         let volume = box_dims[0] * box_dims[1] * box_dims[2];
         let energy_prefactor = COULOMB_KCAL_ANGSTROM * 2.0 * PI / volume;
-
-        let mut e_recip = 0.0;
-        for i in 0..total {
-            let q_re = self.fft_grid[i].re;
-            let q_im = self.fft_grid[i].im;
-            let q_sq = q_re * q_re + q_im * q_im;
-            e_recip += q_sq * self.bc_grid[i];
-
-            // Multiply Q(k) by G(k) for the inverse transform.
-            // The result after iFFT will be the convolution = potential on grid.
-            self.fft_grid[i] = Complex64::new(q_re * self.bc_grid[i], q_im * self.bc_grid[i]);
-        }
-        e_recip *= energy_prefactor;
-
-        // ----------------------------------------------------------------
-        // Step 4: Inverse FFT to get the potential on the real-space grid
-        // ----------------------------------------------------------------
-        fft3d_inverse(
-            &mut self.fft_grid,
-            self.grid_dims,
-            &self.fft_plans,
-            &mut self.fft_scratch,
-        );
-
-        // After the inverse FFT (unnormalized in rustfft), fft_grid[r] contains
-        // N * theta(r), where theta(r) = (1/N) sum_k bc*Q_hat*exp(ikr).
-        //
-        // The force derivation via Parseval's theorem shows:
-        //   F_i = -q_i * 2 * energy_prefactor * N * sum_r theta(r) * dW_i/dr_i
-        //       = -q_i * 2 * energy_prefactor * sum_r fft_grid[r] * dW_i/dr_i
-        //
-        // So we store phi(r) = 2 * energy_prefactor * fft_grid[r].re on the grid
-        // and then F_i = -q_i * sum_r phi(r) * dW_i/dr_i.
         let force_prefactor = 2.0 * energy_prefactor;
-        for i in 0..total {
-            self.charge_grid[i] = self.fft_grid[i].re * force_prefactor;
-        }
 
-        // ----------------------------------------------------------------
-        // Step 5: Interpolate forces back to atoms
-        // ----------------------------------------------------------------
-        self.interpolate_forces(positions, charges, box_dims, forces);
+        let recip_sum = pme_r2c_convolve(
+            &mut self.charge_grid,
+            self.grid_dims,
+            &self.bc_grid,
+            &self.fft_plans,
+            &mut self.half_buf,
+            &mut self.trans_buf,
+            force_prefactor,
+        );
+        let e_recip = recip_sum * energy_prefactor;
 
-        // ----------------------------------------------------------------
-        // Step 6: Self-energy correction
-        // ----------------------------------------------------------------
-        // E_self = -COULOMB_KCAL_ANGSTROM * alpha / sqrt(pi) * sum(q_i^2)
+        // Step 5: Interpolate forces back to atoms using cached B-splines.
+        self.interpolate_forces(charges, box_dims, forces);
+
+        // Step 6: Self-energy correction.
         let e_self = self.self_energy_correction(charges);
 
         e_recip + e_self
     }
 
-    /// Spread atomic charges onto the FFT grid using 4th-order B-splines.
-    ///
-    /// Each atom's charge is distributed over a 4x4x4 neighborhood of grid
-    /// points using the product of 1D B-spline weights.
+    /// Spread atomic charges onto the FFT grid using 4th-order B-splines,
+    /// caching spline values, derivatives, and wrapped grid offsets for
+    /// reuse in [`interpolate_forces`](Self::interpolate_forces).
     #[inline]
     fn spread_charges(&mut self, positions: &[[f64; 3]], charges: &[f64], box_dims: &[f64; 3]) {
         let [nx, ny, nz] = self.grid_dims;
-        let nx_f = nx as f64;
-        let ny_f = ny as f64;
-        let nz_f = nz as f64;
+        let ny_nz = ny * nz;
+        let scale_x = nx as f64 / box_dims[0];
+        let scale_y = ny as f64 / box_dims[1];
+        let scale_z = nz as f64 / box_dims[2];
 
-        for (atom_idx, pos) in positions.iter().enumerate() {
+        if self.splines.len() != positions.len() {
+            self.splines.resize(positions.len(), AtomSpline::default());
+        }
+
+        for ((atom_idx, pos), spline) in positions.iter().enumerate().zip(self.splines.iter_mut()) {
             let q = charges[atom_idx];
             if q.abs() < 1.0e-20 {
                 continue;
             }
 
-            // Fractional grid coordinates
-            let wx = pos[0] * nx_f / box_dims[0];
-            let wy = pos[1] * ny_f / box_dims[1];
-            let wz = pos[2] * nz_f / box_dims[2];
+            let ix0 = compute_bspline_1d(pos[0] * scale_x, nx, &mut spline.sx, &mut spline.dx);
+            let iy0 = compute_bspline_1d(pos[1] * scale_y, ny, &mut spline.sy, &mut spline.dy);
+            let iz0 = compute_bspline_1d(pos[2] * scale_z, nz, &mut spline.sz, &mut spline.dz);
 
-            let mut sx = [0.0; PME_ORDER];
-            let mut sy = [0.0; PME_ORDER];
-            let mut sz = [0.0; PME_ORDER];
-            let mut dx = [0.0; PME_ORDER];
-            let mut dy = [0.0; PME_ORDER];
-            let mut dz = [0.0; PME_ORDER];
+            let gx_raw = wrapped_indices(ix0, nx);
+            let gy_raw = wrapped_indices(iy0, ny);
+            let gz = wrapped_indices(iz0, nz);
 
-            let ix0 = compute_bspline_1d(wx, nx, &mut sx, &mut dx);
-            let iy0 = compute_bspline_1d(wy, ny, &mut sy, &mut dy);
-            let iz0 = compute_bspline_1d(wz, nz, &mut sz, &mut dz);
+            spline.gx = [
+                gx_raw[0] * ny_nz,
+                gx_raw[1] * ny_nz,
+                gx_raw[2] * ny_nz,
+                gx_raw[3] * ny_nz,
+            ];
+            spline.gy = [
+                gy_raw[0] * nz,
+                gy_raw[1] * nz,
+                gy_raw[2] * nz,
+                gy_raw[3] * nz,
+            ];
+            spline.gz = gz;
+
+            let sx = &spline.sx;
+            let sy = &spline.sy;
+            let sz = &spline.sz;
 
             for kx in 0..PME_ORDER {
-                let gx = (ix0 + kx) % nx;
+                let base_x = spline.gx[kx];
                 let qsx = q * sx[kx];
                 for ky in 0..PME_ORDER {
-                    let gy = (iy0 + ky) % ny;
+                    let base_xy = base_x + spline.gy[ky];
                     let qsxy = qsx * sy[ky];
-                    for kz in 0..PME_ORDER {
-                        let gz = (iz0 + kz) % nz;
-                        let weight = qsxy * sz[kz];
-                        self.charge_grid[gx * ny * nz + gy * nz + gz] += weight;
-                    }
+                    self.charge_grid[base_xy + gz[0]] += qsxy * sz[0];
+                    self.charge_grid[base_xy + gz[1]] += qsxy * sz[1];
+                    self.charge_grid[base_xy + gz[2]] += qsxy * sz[2];
+                    self.charge_grid[base_xy + gz[3]] += qsxy * sz[3];
                 }
             }
         }
     }
 
-    /// Interpolate forces from the potential grid back to atoms.
-    ///
-    /// The force on each atom is computed as the negative gradient of the
-    /// potential at the atom's position, obtained by differentiating the
-    /// B-spline interpolation. Forces are added to the existing values in
-    /// the `forces` array.
+    /// Interpolate forces from the potential grid back to atoms using the
+    /// B-spline tables cached during `spread_charges`.
     #[inline]
-    fn interpolate_forces(
-        &self,
-        positions: &[[f64; 3]],
-        charges: &[f64],
-        box_dims: &[f64; 3],
-        forces: &mut [[f64; 3]],
-    ) {
+    fn interpolate_forces(&self, charges: &[f64], box_dims: &[f64; 3], forces: &mut [[f64; 3]]) {
         let [nx, ny, nz] = self.grid_dims;
-        let nx_f = nx as f64;
-        let ny_f = ny as f64;
-        let nz_f = nz as f64;
+        let scale_x = nx as f64 / box_dims[0];
+        let scale_y = ny as f64 / box_dims[1];
+        let scale_z = nz as f64 / box_dims[2];
+        let grid = &self.charge_grid;
+        let splines = &self.splines[..charges.len()];
 
-        // Scale factors for converting grid-space derivatives to real-space:
-        // d/dx = d/dw * dw/dx = d/dw * (n / box_dim)
-        let scale_x = nx_f / box_dims[0];
-        let scale_y = ny_f / box_dims[1];
-        let scale_z = nz_f / box_dims[2];
-
-        for (atom_idx, pos) in positions.iter().enumerate() {
-            let q = charges[atom_idx];
+        let eval_atom = |q: f64, spline: &AtomSpline, f_out: &mut [f64; 3]| {
             if q.abs() < 1.0e-20 {
-                continue;
+                return;
             }
-
-            let wx = pos[0] * scale_x;
-            let wy = pos[1] * scale_y;
-            let wz = pos[2] * scale_z;
-
-            let mut sx = [0.0; PME_ORDER];
-            let mut sy = [0.0; PME_ORDER];
-            let mut sz = [0.0; PME_ORDER];
-            let mut dx = [0.0; PME_ORDER];
-            let mut dy = [0.0; PME_ORDER];
-            let mut dz = [0.0; PME_ORDER];
-
-            let ix0 = compute_bspline_1d(wx, nx, &mut sx, &mut dx);
-            let iy0 = compute_bspline_1d(wy, ny, &mut sy, &mut dy);
-            let iz0 = compute_bspline_1d(wz, nz, &mut sz, &mut dz);
+            let gx = &spline.gx;
+            let gy = &spline.gy;
+            let gz = &spline.gz;
+            let sx = &spline.sx;
+            let sy = &spline.sy;
+            let sz = &spline.sz;
+            let dx = &spline.dx;
+            let dy = &spline.dy;
+            let dz = &spline.dz;
 
             let mut fx = 0.0;
             let mut fy = 0.0;
             let mut fz = 0.0;
 
             for kx in 0..PME_ORDER {
-                let gx = (ix0 + kx) % nx;
+                let base_x = gx[kx];
+                let sx_k = sx[kx];
+                let dx_k = dx[kx];
                 for ky in 0..PME_ORDER {
-                    let gy = (iy0 + ky) % ny;
-                    for kz in 0..PME_ORDER {
-                        let gz = (iz0 + kz) % nz;
-                        let theta = self.charge_grid[gx * ny * nz + gy * nz + gz];
+                    let base_xy = base_x + gy[ky];
+                    let t0 = grid[base_xy + gz[0]];
+                    let t1 = grid[base_xy + gz[1]];
+                    let t2 = grid[base_xy + gz[2]];
+                    let t3 = grid[base_xy + gz[3]];
 
-                        // Force = -q * grad(theta)
-                        // grad_x(theta) = sum theta(grid) * dM/du_x * M(u_y) * M(u_z) * (nx/box_x)
-                        fx += theta * dx[kx] * sy[ky] * sz[kz];
-                        fy += theta * sx[kx] * dy[ky] * sz[kz];
-                        fz += theta * sx[kx] * sy[ky] * dz[kz];
-                    }
+                    let sum_s = t0 * sz[0] + t1 * sz[1] + t2 * sz[2] + t3 * sz[3];
+                    let sum_d = t0 * dz[0] + t1 * dz[1] + t2 * dz[2] + t3 * dz[3];
+
+                    fx += dx_k * sy[ky] * sum_s;
+                    fy += sx_k * dy[ky] * sum_s;
+                    fz += sx_k * sy[ky] * sum_d;
                 }
             }
 
-            // Apply charge and scale factors.
-            // The negative sign gives the force from F = -q * grad(theta).
-            forces[atom_idx][0] -= q * fx * scale_x;
-            forces[atom_idx][1] -= q * fy * scale_y;
-            forces[atom_idx][2] -= q * fz * scale_z;
+            f_out[0] -= q * fx * scale_x;
+            f_out[1] -= q * fy * scale_y;
+            f_out[2] -= q * fz * scale_z;
+        };
+
+        if charges.len() >= PME_INTERP_PAR_THRESHOLD && rayon::current_num_threads() > 1 {
+            forces
+                .par_iter_mut()
+                .zip(charges.par_iter())
+                .zip(splines.par_iter())
+                .for_each(|((f_out, &q), spline)| eval_atom(q, spline, f_out));
+        } else {
+            for ((f_out, &q), spline) in forces.iter_mut().zip(charges.iter()).zip(splines.iter()) {
+                eval_atom(q, spline, f_out);
+            }
         }
     }
 
     /// Compute the self-energy correction term.
-    ///
-    /// This is the correction for the artificial self-interaction introduced
-    /// by the Ewald sum:
-    ///
-    /// ```text
-    /// E_self = -COULOMB_KCAL_ANGSTROM * alpha / sqrt(pi) * sum_i(q_i^2)
-    /// ```
-    ///
-    /// # Arguments
-    ///
-    /// * `charges` - Atomic charges in elementary charge units (`e`).
     pub fn self_energy_correction(&self, charges: &[f64]) -> f64 {
         let sum_q2: f64 = charges.iter().map(|&q| q * q).sum();
         -COULOMB_KCAL_ANGSTROM * self.alpha / PI.sqrt() * sum_q2
@@ -830,9 +808,6 @@ impl PmeCalculator {
     /// ```text
     /// E_corr = -COULOMB_KCAL_ANGSTROM * sum_{(i,j) excluded} q_i * q_j * erf(alpha * r_ij) / r_ij
     /// ```
-    ///
-    /// Uses the minimum image for `r_ij` and accumulates `-grad E_corr` into
-    /// `forces`. Charges are in elementary charge units (`e`).
     pub fn compute_excluded_correction(
         &self,
         positions: &[[f64; 3]],
@@ -859,20 +834,17 @@ impl PmeCalculator {
             let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
             let x2 = alpha_sq * r2;
             let f_over_r = if x2 < 1.0e-4 {
-                // Small x = alpha * r: use Taylor series to avoid 0/0 and
-                // catastrophic cancellation in erf(x)/r^3 - (2a/sqrt(pi))exp(-x^2)/r^2.
-                // erf(x)/r = (2*alpha/sqrt(pi)) * (1 - x^2/3 + x^4/10)
-                // -(1/r) dE_corr/dr = -qq * (4*alpha^3/(3*sqrt(pi))) * (1 - 3/5 * x^2)
                 e_corr -= qq * two_alpha_over_sqrt_pi * (1.0 - x2 / 3.0 + 0.1 * x2 * x2);
                 -qq * (2.0 / 3.0) * two_alpha_over_sqrt_pi * alpha_sq * (1.0 - 0.6 * x2)
             } else {
                 let r = r2.sqrt();
                 let x = alpha * r;
-                let erf_val = 1.0 - erfc_approx(x);
+                let (erfc_val, exp_val) = erfc_and_exp(x);
+                let erf_val = 1.0 - erfc_val;
                 let inv_r = 1.0 / r;
+                let inv_r2 = 1.0 / r2;
                 e_corr -= qq * erf_val * inv_r;
-                qq * (two_alpha_over_sqrt_pi * (-x2).exp() * inv_r * inv_r
-                    - erf_val * inv_r * inv_r * inv_r)
+                qq * (two_alpha_over_sqrt_pi * exp_val - erf_val * inv_r) * inv_r2
             };
             for k in 0..3 {
                 forces[i][k] += f_over_r * d[k];
@@ -1081,74 +1053,301 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // 3D FFT tests
+    // 3D R2C FFT vs C2C reference tests
     // ------------------------------------------------------------------
 
-    #[test]
-    fn test_fft3d_roundtrip() {
-        // Forward then inverse FFT should recover the original data (up to
-        // normalization by N).
-        let dims = [4, 6, 8];
-        let total = dims[0] * dims[1] * dims[2];
-        let plans = FftPlans::new(dims);
-        let mut scratch = Vec::new();
+    /// Standalone serial C2C 3D convolution reference for parity testing.
+    fn reference_c2c_convolve(
+        grid: &[f64],
+        dims: [usize; 3],
+        bc_full: &[f64],
+        force_prefactor: f64,
+    ) -> (f64, Vec<f64>) {
+        let [nx, ny, nz] = dims;
+        let total = nx * ny * nz;
+        let mut planner = FftPlanner::<f64>::new();
+        let fx = planner.plan_fft_forward(nx);
+        let fy = planner.plan_fft_forward(ny);
+        let fz = planner.plan_fft_forward(nz);
+        let ix_p = planner.plan_fft_inverse(nx);
+        let iy_p = planner.plan_fft_inverse(ny);
+        let iz_p = planner.plan_fft_inverse(nz);
 
-        // Create a known signal
-        let mut data: Vec<Complex64> = (0..total)
-            .map(|i| Complex64::new((i as f64) * 0.1, (i as f64) * -0.05))
-            .collect();
-        let original = data.clone();
+        let mut buf: Vec<Complex64> = grid.iter().map(|&v| Complex64::new(v, 0.0)).collect();
+        let mut scr = Vec::new();
 
-        fft3d_forward(&mut data, dims, &plans, &mut scratch);
-        fft3d_inverse(&mut data, dims, &plans, &mut scratch);
+        // Forward Z, Y, X
+        scr.resize(fz.get_inplace_scratch_len(), Complex64::new(0.0, 0.0));
+        for ix in 0..nx {
+            for iy in 0..ny {
+                let off = (ix * ny + iy) * nz;
+                fz.process_with_scratch(&mut buf[off..off + nz], &mut scr);
+            }
+        }
+        scr.resize(fy.get_inplace_scratch_len(), Complex64::new(0.0, 0.0));
+        let mut col = vec![Complex64::new(0.0, 0.0); ny];
+        for ix in 0..nx {
+            for iz in 0..nz {
+                for iy in 0..ny {
+                    col[iy] = buf[(ix * ny + iy) * nz + iz];
+                }
+                fy.process_with_scratch(&mut col, &mut scr);
+                for iy in 0..ny {
+                    buf[(ix * ny + iy) * nz + iz] = col[iy];
+                }
+            }
+        }
+        scr.resize(fx.get_inplace_scratch_len(), Complex64::new(0.0, 0.0));
+        let mut col_x = vec![Complex64::new(0.0, 0.0); nx];
+        for iy in 0..ny {
+            for iz in 0..nz {
+                for ix in 0..nx {
+                    col_x[ix] = buf[(ix * ny + iy) * nz + iz];
+                }
+                fx.process_with_scratch(&mut col_x, &mut scr);
+                for ix in 0..nx {
+                    buf[(ix * ny + iy) * nz + iz] = col_x[ix];
+                }
+            }
+        }
 
-        // After forward+inverse, result = original * N
-        let n = total as f64;
+        let mut recip_sum = 0.0;
         for i in 0..total {
-            let expected_re = original[i].re * n;
-            let expected_im = original[i].im * n;
-            assert!(
-                (data[i].re - expected_re).abs() < 1e-8,
-                "FFT roundtrip real mismatch at {}: {} vs {}",
-                i,
-                data[i].re,
-                expected_re,
+            let re = buf[i].re;
+            let im = buf[i].im;
+            recip_sum += (re * re + im * im) * bc_full[i];
+            buf[i] = Complex64::new(re * bc_full[i], im * bc_full[i]);
+        }
+
+        // Inverse X, Y, Z
+        scr.resize(ix_p.get_inplace_scratch_len(), Complex64::new(0.0, 0.0));
+        for iy in 0..ny {
+            for iz in 0..nz {
+                for ix in 0..nx {
+                    col_x[ix] = buf[(ix * ny + iy) * nz + iz];
+                }
+                ix_p.process_with_scratch(&mut col_x, &mut scr);
+                for ix in 0..nx {
+                    buf[(ix * ny + iy) * nz + iz] = col_x[ix];
+                }
+            }
+        }
+        scr.resize(iy_p.get_inplace_scratch_len(), Complex64::new(0.0, 0.0));
+        for ix in 0..nx {
+            for iz in 0..nz {
+                for iy in 0..ny {
+                    col[iy] = buf[(ix * ny + iy) * nz + iz];
+                }
+                iy_p.process_with_scratch(&mut col, &mut scr);
+                for iy in 0..ny {
+                    buf[(ix * ny + iy) * nz + iz] = col[iy];
+                }
+            }
+        }
+        scr.resize(iz_p.get_inplace_scratch_len(), Complex64::new(0.0, 0.0));
+        for ix in 0..nx {
+            for iy in 0..ny {
+                let off = (ix * ny + iy) * nz;
+                iz_p.process_with_scratch(&mut buf[off..off + nz], &mut scr);
+            }
+        }
+
+        let out: Vec<f64> = buf.iter().map(|c| c.re * force_prefactor).collect();
+        (recip_sum, out)
+    }
+
+    #[test]
+    fn test_r2c_fft3d_roundtrip() {
+        // With bc_half = 1 everywhere and force_prefactor = 1 / N, convolution is identity.
+        for dims in [[4, 6, 8], [6, 8, 9]] {
+            let [nx, ny, nz] = dims;
+            let total = nx * ny * nz;
+            let nz_half = nz / 2 + 1;
+            let plans = FftPlans::new(dims);
+            let bc_half = vec![1.0; nx * ny * nz_half];
+            let mut half_buf = vec![Complex64::new(0.0, 0.0); nx * ny * nz_half];
+            let mut trans_buf = vec![Complex64::new(0.0, 0.0); nx * ny * nz_half];
+
+            let original: Vec<f64> = (0..total).map(|i| ((i as f64) * 0.13).sin()).collect();
+            let mut grid = original.clone();
+            let energy_time: f64 = original.iter().map(|&v| v * v).sum();
+
+            let recip_sum = pme_r2c_convolve(
+                &mut grid,
+                dims,
+                &bc_half,
+                &plans,
+                &mut half_buf,
+                &mut trans_buf,
+                1.0 / total as f64,
             );
+
+            // Parseval's theorem: sum |x|^2 = (1/N) sum |X|^2
             assert!(
-                (data[i].im - expected_im).abs() < 1e-8,
-                "FFT roundtrip imag mismatch at {}: {} vs {}",
-                i,
-                data[i].im,
-                expected_im,
+                (energy_time - recip_sum / total as f64).abs() < 1e-11,
+                "Parseval failed for {dims:?}: time={energy_time} freq/N={}",
+                recip_sum / total as f64,
+            );
+
+            for (i, (&got, &exp)) in grid.iter().zip(original.iter()).enumerate() {
+                assert!(
+                    (got - exp).abs() < 1e-13,
+                    "R2C roundtrip mismatch for {dims:?} at {i}: got={got} exp={exp}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_r2c_convolution_matches_c2c_reference() {
+        // Verify R2C matches C2C within <= 1e-15 relative on both even and odd nz grids.
+        for dims in [[12, 16, 18], [12, 14, 15]] {
+            let [nx, ny, nz] = dims;
+            let nz_half = nz / 2 + 1;
+            let total = nx * ny * nz;
+            let box_dims = [nx as f64, ny as f64, nz as f64];
+            let alpha = 0.32;
+
+            let bc_half = compute_influence_function(dims, box_dims, alpha);
+            // Expand symmetric bc_half to full [nx, ny, nz] for C2C reference.
+            let mut bc_full = vec![0.0; total];
+            for ix in 0..nx {
+                for iy in 0..ny {
+                    for iz in 0..nz {
+                        let iz_sym = if iz <= nz / 2 { iz } else { nz - iz };
+                        bc_full[(ix * ny + iy) * nz + iz] =
+                            bc_half[(ix * ny + iy) * nz_half + iz_sym];
+                    }
+                }
+            }
+
+            let input: Vec<f64> = (0..total).map(|i| ((i as f64) * 0.037).sin()).collect();
+            let inv_n = 1.0 / total as f64;
+            let (e_c2c, out_c2c) = reference_c2c_convolve(&input, dims, &bc_full, inv_n);
+
+            let plans = FftPlans::new(dims);
+            let mut half_buf = vec![Complex64::new(0.0, 0.0); nx * ny * nz_half];
+            let mut trans_buf = vec![Complex64::new(0.0, 0.0); nx * ny * nz_half];
+            let mut out_r2c = input.clone();
+            let e_r2c = pme_r2c_convolve(
+                &mut out_r2c,
+                dims,
+                &bc_half,
+                &plans,
+                &mut half_buf,
+                &mut trans_buf,
+                inv_n,
+            );
+
+            let rel_e = (e_r2c - e_c2c).abs() / e_c2c.abs().max(1.0);
+            assert!(
+                rel_e < 1e-14,
+                "R2C vs C2C energy mismatch for {dims:?}: rel={rel_e:.3e}"
+            );
+            let max_diff = out_r2c
+                .iter()
+                .zip(out_c2c.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            let max_val = out_c2c.iter().map(|v| v.abs()).fold(1.0f64, f64::max);
+            assert!(
+                max_diff / max_val < 1e-14,
+                "R2C vs C2C grid mismatch for {dims:?}: max_rel={:.3e}",
+                max_diff / max_val
             );
         }
     }
 
     #[test]
-    fn test_fft3d_parseval() {
-        // Parseval's theorem: sum |x|^2 = (1/N) sum |X|^2
-        let dims = [4, 4, 4];
-        let total = dims[0] * dims[1] * dims[2];
-        let plans = FftPlans::new(dims);
-        let mut scratch = Vec::new();
+    fn test_pme_large_system_parallel_interpolation_matches_c2c_reference() {
+        // Exercise parallel interpolate_forces (N >= 1,024) and verify R2C PME
+        // energy and forces match C2C reference within <= 1e-12.
+        let n_atoms = 1_152;
+        let box_dims = [24.0, 24.0, 24.0];
+        let cutoff = 8.0;
+        let mut positions = Vec::with_capacity(n_atoms);
+        let mut charges = Vec::with_capacity(n_atoms);
+        for i in 0..n_atoms {
+            let x = ((i * 37) % 240) as f64 * 0.1 + 0.03;
+            let y = ((i * 73) % 240) as f64 * 0.1 + 0.07;
+            let z = ((i * 113) % 240) as f64 * 0.1 + 0.05;
+            positions.push([x, y, z]);
+            charges.push(if i % 2 == 0 { 0.42 } else { -0.42 });
+        }
 
-        let mut data: Vec<Complex64> = (0..total)
-            .map(|i| Complex64::new((i as f64).sin(), (i as f64).cos()))
-            .collect();
+        let mut pme = PmeCalculator::new(box_dims, cutoff, n_atoms, &charges);
+        let mut f_r2c = vec![[0.0; 3]; n_atoms];
+        let e_r2c = pme.compute_reciprocal_forces(&positions, &charges, &box_dims, &mut f_r2c);
 
-        let energy_time: f64 = data.iter().map(|c| c.norm_sqr()).sum();
-
-        fft3d_forward(&mut data, dims, &plans, &mut scratch);
-
-        let energy_freq: f64 = data.iter().map(|c| c.norm_sqr()).sum();
-
-        let n = total as f64;
-        assert!(
-            (energy_time - energy_freq / n).abs() < 1e-8,
-            "Parseval failed: time={} freq/N={}",
-            energy_time,
-            energy_freq / n,
+        // Compute C2C reference on the exact same spread charge grid.
+        let [nx, ny, nz] = pme.grid_dims;
+        let nz_half = nz / 2 + 1;
+        let mut bc_full = vec![0.0; nx * ny * nz];
+        for ix in 0..nx {
+            for iy in 0..ny {
+                for iz in 0..nz {
+                    let iz_sym = if iz <= nz / 2 { iz } else { nz - iz };
+                    bc_full[(ix * ny + iy) * nz + iz] =
+                        pme.bc_grid[(ix * ny + iy) * nz_half + iz_sym];
+                }
+            }
+        }
+        pme.charge_grid.fill(0.0);
+        pme.spread_charges(&positions, &charges, &box_dims);
+        let volume = box_dims[0] * box_dims[1] * box_dims[2];
+        let energy_prefactor = COULOMB_KCAL_ANGSTROM * 2.0 * PI / volume;
+        let (recip_c2c, phi_c2c) = reference_c2c_convolve(
+            &pme.charge_grid,
+            pme.grid_dims,
+            &bc_full,
+            2.0 * energy_prefactor,
         );
+        let e_c2c = recip_c2c * energy_prefactor + pme.self_energy_correction(&charges);
+
+        assert!(
+            (e_r2c - e_c2c).abs() < 1e-12 * e_c2c.abs().max(1.0),
+            "PME R2C vs C2C energy mismatch: r2c={e_r2c} vs c2c={e_c2c}"
+        );
+
+        // Verify cached parallel interpolation matches uncached serial B-spline interpolation.
+        let scale_x = nx as f64 / box_dims[0];
+        let scale_y = ny as f64 / box_dims[1];
+        let scale_z = nz as f64 / box_dims[2];
+        for (atom_idx, pos) in positions.iter().enumerate() {
+            let q = charges[atom_idx];
+            let mut sx = [0.0; PME_ORDER];
+            let mut sy = [0.0; PME_ORDER];
+            let mut sz = [0.0; PME_ORDER];
+            let mut dx = [0.0; PME_ORDER];
+            let mut dy = [0.0; PME_ORDER];
+            let mut dz = [0.0; PME_ORDER];
+            let ix0 = compute_bspline_1d(pos[0] * scale_x, nx, &mut sx, &mut dx);
+            let iy0 = compute_bspline_1d(pos[1] * scale_y, ny, &mut sy, &mut dy);
+            let iz0 = compute_bspline_1d(pos[2] * scale_z, nz, &mut sz, &mut dz);
+            let (mut fx, mut fy, mut fz) = (0.0, 0.0, 0.0);
+            for kx in 0..PME_ORDER {
+                let gx = (ix0 + kx) % nx;
+                for ky in 0..PME_ORDER {
+                    let gy = (iy0 + ky) % ny;
+                    for kz in 0..PME_ORDER {
+                        let gz = (iz0 + kz) % nz;
+                        let theta = phi_c2c[(gx * ny + gy) * nz + gz];
+                        fx += theta * dx[kx] * sy[ky] * sz[kz];
+                        fy += theta * sx[kx] * dy[ky] * sz[kz];
+                        fz += theta * sx[kx] * sy[ky] * dz[kz];
+                    }
+                }
+            }
+            let expected = [-q * fx * scale_x, -q * fy * scale_y, -q * fz * scale_z];
+            for d in 0..3 {
+                assert!(
+                    (f_r2c[atom_idx][d] - expected[d]).abs() < 1e-12 * expected[d].abs().max(1.0),
+                    "force mismatch at atom {atom_idx} dim {d}: r2c={} vs ref={}",
+                    f_r2c[atom_idx][d],
+                    expected[d]
+                );
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1168,15 +1367,16 @@ mod tests {
     fn test_influence_function_symmetry() {
         // For a cubic box and cubic grid, G should have cubic symmetry.
         let n = 8;
+        let nz_half = n / 2 + 1;
         let dims = [n, n, n];
         let box_dims = [10.0, 10.0, 10.0];
         let alpha = 0.3;
         let bc = compute_influence_function(dims, box_dims, alpha);
 
         // G(1,0,0) should equal G(0,1,0) and G(0,0,1)
-        let g100 = bc[1 * n * n + 0 * n + 0];
-        let g010 = bc[0 * n * n + 1 * n + 0];
-        let g001 = bc[0 * n * n + 0 * n + 1];
+        let g100 = bc[(1 * n + 0) * nz_half + 0];
+        let g010 = bc[(0 * n + 1) * nz_half + 0];
+        let g001 = bc[(0 * n + 0) * nz_half + 1];
         assert!(
             (g100 - g010).abs() < 1e-12,
             "Cubic symmetry violated: G(1,0,0)={} vs G(0,1,0)={}",
@@ -1196,14 +1396,15 @@ mod tests {
         // Higher-frequency components should have smaller influence
         // (Gaussian decay dominates at large k).
         let n = 16;
+        let nz_half = n / 2 + 1;
         let dims = [n, n, n];
         let box_dims = [20.0, 20.0, 20.0];
         let alpha = 0.3;
         let bc = compute_influence_function(dims, box_dims, alpha);
 
-        let g1 = bc[1 * n * n]; // k = (1,0,0)
-        let g2 = bc[2 * n * n]; // k = (2,0,0)
-        let g3 = bc[3 * n * n]; // k = (3,0,0)
+        let g1 = bc[1 * n * nz_half]; // k = (1,0,0)
+        let g2 = bc[2 * n * nz_half]; // k = (2,0,0)
+        let g3 = bc[3 * n * nz_half]; // k = (3,0,0)
 
         assert!(
             g1 > g2,

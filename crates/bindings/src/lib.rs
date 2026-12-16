@@ -35,7 +35,7 @@ use rst_ipsae::ScoringParams;
 
 use rst_tleap::IonCount;
 
-use rst_minimize::config::MinimizeConfig;
+use rst_minimize::config::{MinimizeConfig, MinimizeMethod};
 use rst_minimize::force::EnergyComponents;
 use rst_minimize::minimizer;
 use rst_minimize::{minimize_with_options, CoordinatesInput, MinimizeFileError, TopologyInput};
@@ -4279,7 +4279,10 @@ impl PyMinimizeConfig {
         initial_step_size=None,
         restraint_mask=None,
         gb_params=None,
+        method=None,
+        lbfgs_history=None,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         max_cycles: Option<usize>,
         sd_cycles: Option<usize>,
@@ -4290,6 +4293,8 @@ impl PyMinimizeConfig {
         initial_step_size: Option<f64>,
         restraint_mask: Option<String>,
         gb_params: Option<&PyGbParams>,
+        method: Option<&str>,
+        lbfgs_history: Option<usize>,
     ) -> PyResult<Self> {
         let restraints_sel = match (restraints, restraint_mask) {
             (Some(_), Some(_)) => {
@@ -4300,6 +4305,29 @@ impl PyMinimizeConfig {
             (Some(obj), None) => Some(extract_atom_target(obj, "restraints")?),
             (None, Some(legacy_expr)) => Some(SubsetSelection::Expr(legacy_expr)),
             (None, None) => None,
+        };
+
+        let method_enum = match method.map(|s| s.to_ascii_lowercase()).as_deref() {
+            None | Some("sd_cg") => {
+                if lbfgs_history.is_some() {
+                    return Err(PyValueError::new_err(
+                        "'lbfgs_history' is only valid when method='lbfgs'",
+                    ));
+                }
+                MinimizeMethod::SdCg
+            }
+            Some("lbfgs") => {
+                let history = lbfgs_history.unwrap_or(20);
+                if history == 0 {
+                    return Err(PyValueError::new_err("'lbfgs_history' must be >= 1"));
+                }
+                MinimizeMethod::Lbfgs { history }
+            }
+            Some(other) => {
+                return Err(PyValueError::new_err(format!(
+                    "Unknown minimization method '{other}' (expected 'sd_cg' or 'lbfgs')"
+                )));
+            }
         };
 
         let mut config = MinimizeConfig::default();
@@ -4323,6 +4351,7 @@ impl PyMinimizeConfig {
             config.initial_step_size = v;
         }
         config.gb_params = gb_params.map(|p| p.inner.clone());
+        config.method = method_enum;
         Ok(PyMinimizeConfig { inner: config })
     }
 
@@ -4381,6 +4410,20 @@ impl PyMinimizeConfig {
             .gb_params
             .clone()
             .map(|inner| PyGbParams { inner })
+    }
+    #[getter]
+    fn method(&self) -> &'static str {
+        match self.inner.method {
+            MinimizeMethod::SdCg => "sd_cg",
+            MinimizeMethod::Lbfgs { .. } => "lbfgs",
+        }
+    }
+    #[getter]
+    fn lbfgs_history(&self) -> Option<usize> {
+        match self.inner.method {
+            MinimizeMethod::SdCg => None,
+            MinimizeMethod::Lbfgs { history } => Some(history),
+        }
     }
 
     fn __repr__(&self) -> String {
