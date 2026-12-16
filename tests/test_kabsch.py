@@ -191,6 +191,75 @@ class TestKabschAlign:
         assert rmsd_after < 1e-6, \
             f"RMSD should be near zero for pure rotation+translation, got {rmsd_after}"
 
+    def test_non_contiguous_and_strided_views(self, simple_triangle):
+        """F-contiguous and strided trajectory/reference views match C-contiguous output."""
+        reference = simple_triangle
+        theta = np.pi / 3
+        rot = np.array([
+            [np.cos(theta), -np.sin(theta), 0.0],
+            [np.sin(theta), np.cos(theta), 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        traj_c = np.stack([reference @ rot.T + [1.0, 2.0, 3.0], reference + [4.0, -1.0, 0.5]])
+        align_indices = np.array([0, 1, 2], dtype=np.int64)
+
+        expected = kabsch_align(traj_c, reference, align_indices)
+
+        traj_f = np.asfortranarray(traj_c)
+        ref_f = np.asfortranarray(reference)
+        assert not traj_f.flags["C_CONTIGUOUS"]
+        np.testing.assert_allclose(kabsch_align(traj_f, ref_f, align_indices), expected, atol=1e-12)
+
+        padded = np.zeros((4, 6, 3), dtype=np.float64)
+        padded[::2, ::2, :] = traj_c
+        traj_strided = padded[::2, ::2, :]
+        assert not traj_strided.flags["C_CONTIGUOUS"]
+        np.testing.assert_allclose(kabsch_align(traj_strided, reference, align_indices), expected, atol=1e-12)
+
+    def test_inplace_mutation_and_validation(self, simple_triangle):
+        """inplace=True mutates C-contiguous float64 array in place and rejects non-contiguous/read-only."""
+        reference = simple_triangle
+        theta = np.pi / 2
+        rot = np.array([
+            [np.cos(theta), -np.sin(theta), 0.0],
+            [np.sin(theta), np.cos(theta), 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        traj = np.ascontiguousarray(
+            np.stack([reference @ rot.T + [3.0, -2.0, 1.0], reference + [0.5, 1.5, -0.5]])
+        )
+        align_indices = np.array([0, 1, 2], dtype=np.int64)
+        expected = kabsch_align(traj.copy(), reference, align_indices)
+
+        returned = kabsch_align(traj, reference, align_indices, inplace=True)
+        assert returned is traj
+        np.testing.assert_allclose(traj, expected, atol=1e-12)
+
+        # F-contiguous rejected for inplace=True
+        traj_f = np.asfortranarray(traj)
+        with pytest.raises(ValueError, match="C-contiguous"):
+            kabsch_align(traj_f, reference, align_indices, inplace=True)
+
+        # Read-only rejected for inplace=True
+        traj_ro = traj.copy()
+        traj_ro.setflags(write=False)
+        with pytest.raises(ValueError, match="C-contiguous writable float64"):
+            kabsch_align(traj_ro, reference, align_indices, inplace=True)
+
+    def test_invalid_last_dimension_raises(self, simple_triangle):
+        """Malformed coordinate shapes with shape[-1] != 3 raise ValueError."""
+        traj_bad = np.zeros((2, 3, 2), dtype=np.float64)
+        ref_bad = np.zeros((3, 4), dtype=np.float64)
+        traj_ok = np.zeros((2, 3, 3), dtype=np.float64)
+        align_indices = np.array([0, 1, 2], dtype=np.int64)
+
+        with pytest.raises(ValueError):
+            kabsch_align(traj_bad, simple_triangle, align_indices)
+        with pytest.raises(ValueError):
+            kabsch_align(traj_ok, ref_bad, align_indices)
+        with pytest.raises(ValueError):
+            kabsch_align(traj_bad, simple_triangle, align_indices, inplace=True)
+
 
 if __name__ == "__main__":
     # Run tests with verbose output

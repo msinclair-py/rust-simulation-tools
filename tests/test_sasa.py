@@ -613,6 +613,37 @@ ALA LIG WAT Na+
         with pytest.raises(ValueError, match="target selection"):
             calculate_total_sasa(coords, np.full(4, 1.7), in_context=True)
 
+    def test_non_contiguous_strided_and_invalid_shape(self):
+        """F-contiguous/strided inputs match C-contiguous; shape[-1] != 3 raises ValueError."""
+        coords = np.array([
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 2.5, 0.0],
+        ], dtype=np.float64)
+        radii = np.array([1.7, 1.5, 1.8], dtype=np.float64)
+        res = np.array([0, 0, 1], dtype=np.int64)
+
+        expected = calculate_sasa(coords, radii, res, n_sphere_points=200)
+        coords_f = np.asfortranarray(coords)
+        radii_s = np.repeat(radii, 2)[::2]
+        got = calculate_sasa(coords_f, radii_s, res, n_sphere_points=200)
+        np.testing.assert_allclose(got["per_atom"], expected["per_atom"], atol=1e-12)
+        assert got["total"] == pytest.approx(expected["total"], abs=1e-12)
+
+        traj = np.stack([coords, coords + 0.5])
+        expected_traj = calculate_sasa_trajectory(traj, radii, res, n_sphere_points=200)
+        got_traj = calculate_sasa_trajectory(np.asfortranarray(traj), radii_s, res, n_sphere_points=200)
+        np.testing.assert_allclose(got_traj["total"], expected_traj["total"], atol=1e-12)
+
+        bad_coords = np.zeros((3, 2), dtype=np.float64)
+        bad_traj = np.zeros((2, 3, 4), dtype=np.float64)
+        with pytest.raises(ValueError):
+            calculate_sasa(bad_coords, radii, res)
+        with pytest.raises(ValueError):
+            calculate_total_sasa(bad_coords, radii)
+        with pytest.raises(ValueError):
+            calculate_sasa_trajectory(bad_traj, radii, res)
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])
