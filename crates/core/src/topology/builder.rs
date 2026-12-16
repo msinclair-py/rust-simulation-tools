@@ -103,94 +103,74 @@ impl TopologyBuilder {
     }
 
     /// Check every index and length, derive exclusions and 1-4 pairs, and
-    /// produce the Topology.
+    /// produce the Topology by cloning the builder's buffers.
     pub fn build(&self) -> Result<Topology, String> {
-        let n = self.atoms.len();
         self.validate()?;
+        self.clone().into_topology()
+    }
+
+    /// Check every index and length, derive exclusions and 1-4 pairs, and
+    /// produce the Topology by consuming the builder without cloning its buffers.
+    pub fn into_topology(self) -> Result<Topology, String> {
+        self.validate()?;
+        let n = self.atoms.len();
+        let (exclusion_offsets, exclusion_partners) = derive_exclusions(n, &self.bonds);
+        let pairs_14 = derive_pairs_14(&self.dihedrals, &self.dihedral_types);
+        let atom_residue_indices = derive_atom_residue_indices(n, &self.residue_starts);
+
         let lj = self
             .lj
-            .clone()
             .unwrap_or_else(|| LjTable::new(0, Vec::new(), Vec::new(), Vec::new()));
+
+        let mut atom_names = Vec::with_capacity(n);
+        let mut amber_types = Vec::with_capacity(n);
+        let mut lj_types = Vec::with_capacity(n);
+        let mut charges = Vec::with_capacity(n);
+        let mut atomic_numbers = Vec::with_capacity(n);
+        let mut masses = Vec::with_capacity(n);
+        let mut radii = Vec::with_capacity(n);
+        let mut screen = Vec::with_capacity(n);
+        for a in self.atoms {
+            atom_names.push(a.name);
+            amber_types.push(a.amber_type);
+            lj_types.push(a.lj_type);
+            charges.push(a.charge);
+            atomic_numbers.push(a.atomic_number);
+            masses.push(a.mass);
+            radii.push(a.radius);
+            screen.push(a.screen);
+        }
+
         Ok(Topology {
-            title: self.title.clone(),
-            atom_names: self.atoms.iter().map(|a| a.name.clone()).collect(),
-            amber_types: self.atoms.iter().map(|a| a.amber_type.clone()).collect(),
-            lj_types: self.atoms.iter().map(|a| a.lj_type).collect(),
-            charges: self.atoms.iter().map(|a| a.charge).collect(),
-            atomic_numbers: self.atoms.iter().map(|a| a.atomic_number).collect(),
-            masses: self.atoms.iter().map(|a| a.mass).collect(),
-            radii: self.atoms.iter().map(|a| a.radius).collect(),
-            screen: self.atoms.iter().map(|a| a.screen).collect(),
+            title: self.title,
+            atom_names,
+            amber_types,
+            lj_types,
+            charges,
+            atomic_numbers,
+            masses,
+            radii,
+            screen,
             radius_set_label: self
                 .radius_set_label
-                .clone()
                 .unwrap_or_else(|| BornRadiiSet::Mbondi.prmtop_label().to_owned()),
-            residue_labels: self.residue_labels.clone(),
-            residue_starts: self.residue_starts.clone(),
+            residue_labels: self.residue_labels,
+            residue_starts: self.residue_starts,
             lj,
-            bond_types: self.bond_types.clone(),
-            bonds: self.bonds.clone(),
-            angle_types: self.angle_types.clone(),
-            angles: self.angles.clone(),
-            dihedral_types: self.dihedral_types.clone(),
-            dihedrals: self.dihedrals.clone(),
-            cmap_grids: self.cmap_grids.clone(),
-            cmaps: self.cmaps.clone(),
-            box_info: self.box_info.clone(),
-            exclusions: self.derive_exclusions(n),
-            pairs_14: self.derive_pairs_14(),
+            bond_types: self.bond_types,
+            bonds: self.bonds,
+            angle_types: self.angle_types,
+            angles: self.angles,
+            dihedral_types: self.dihedral_types,
+            dihedrals: self.dihedrals,
+            cmap_grids: self.cmap_grids,
+            cmaps: self.cmaps,
+            box_info: self.box_info,
+            atom_residue_indices,
+            exclusion_offsets,
+            exclusion_partners,
+            pairs_14,
         })
-    }
-
-    /// For each atom, the higher-indexed atoms within three bonds (AMBER's
-    /// exclusion rule: 1-2, 1-3 and 1-4 pairs).
-    fn derive_exclusions(&self, n: usize) -> Vec<Vec<usize>> {
-        let mut adj = vec![Vec::new(); n];
-        for b in &self.bonds {
-            adj[b.i].push(b.j);
-            adj[b.j].push(b.i);
-        }
-        (0..n)
-            .map(|i| {
-                let mut seen = vec![i];
-                let mut frontier = vec![i];
-                for _ in 0..3 {
-                    let mut next = Vec::new();
-                    for &f in &frontier {
-                        for &m in &adj[f] {
-                            if !seen.contains(&m) {
-                                seen.push(m);
-                                next.push(m);
-                            }
-                        }
-                    }
-                    frontier = next;
-                }
-                let mut higher: Vec<usize> = seen.into_iter().filter(|&j| j > i).collect();
-                higher.sort_unstable();
-                higher
-            })
-            .collect()
-    }
-
-    /// One pair per `(i, l)` of the dihedrals that set `calc_14`, in
-    /// dihedral order, scaled by the first such term.
-    fn derive_pairs_14(&self) -> Vec<Pair14> {
-        let mut seen = std::collections::HashSet::new();
-        self.dihedrals
-            .iter()
-            .filter(|d| d.calc_14)
-            .filter_map(|d| {
-                let (i, j) = (d.i.min(d.l), d.i.max(d.l));
-                let t = self.dihedral_types[d.ty];
-                seen.insert((i, j)).then_some(Pair14 {
-                    i,
-                    j,
-                    scee: t.scee,
-                    scnb: t.scnb,
-                })
-            })
-            .collect()
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -287,6 +267,100 @@ impl TopologyBuilder {
         }
         Ok(())
     }
+}
+
+/// For each atom, the higher-indexed atoms within three bonds (AMBER's
+/// exclusion rule: 1-2, 1-3 and 1-4 pairs), stored in flat CSR layout.
+fn derive_exclusions(n: usize, bonds: &[Bond]) -> (Vec<usize>, Vec<usize>) {
+    // Build flat CSR adjacency list for bonds.
+    let mut deg = vec![0usize; n];
+    for b in bonds {
+        deg[b.i] += 1;
+        deg[b.j] += 1;
+    }
+    let mut adj_offsets = Vec::with_capacity(n + 1);
+    let mut total = 0usize;
+    for &d in &deg {
+        adj_offsets.push(total);
+        total += d;
+    }
+    adj_offsets.push(total);
+    let mut adj_neighbors = vec![0usize; total];
+    let mut cursor = adj_offsets[..n].to_vec();
+    for b in bonds {
+        adj_neighbors[cursor[b.i]] = b.j;
+        cursor[b.i] += 1;
+        adj_neighbors[cursor[b.j]] = b.i;
+        cursor[b.j] += 1;
+    }
+
+    let mut offsets = Vec::with_capacity(n + 1);
+    let mut partners = Vec::with_capacity(n.saturating_mul(4));
+    let mut stamp = vec![0usize; n];
+    let mut frontier = Vec::new();
+    let mut next = Vec::new();
+
+    for i in 0..n {
+        let row_start = partners.len();
+        offsets.push(row_start);
+        let mark = i + 1;
+        stamp[i] = mark;
+        frontier.clear();
+        frontier.push(i);
+        for _ in 0..3 {
+            next.clear();
+            for &f in &frontier {
+                for &m in &adj_neighbors[adj_offsets[f]..adj_offsets[f + 1]] {
+                    if stamp[m] != mark {
+                        stamp[m] = mark;
+                        if m > i {
+                            partners.push(m);
+                        }
+                        next.push(m);
+                    }
+                }
+            }
+            std::mem::swap(&mut frontier, &mut next);
+            if frontier.is_empty() {
+                break;
+            }
+        }
+        partners[row_start..].sort_unstable();
+    }
+    offsets.push(partners.len());
+    (offsets, partners)
+}
+
+/// One pair per `(i, l)` of the dihedrals that set `calc_14`, in
+/// dihedral order, scaled by the first such term.
+fn derive_pairs_14(dihedrals: &[Dihedral], dihedral_types: &[DihedralType]) -> Vec<Pair14> {
+    let mut seen = std::collections::HashSet::new();
+    dihedrals
+        .iter()
+        .filter(|d| d.calc_14)
+        .filter_map(|d| {
+            let (i, j) = (d.i.min(d.l), d.i.max(d.l));
+            let t = dihedral_types[d.ty];
+            seen.insert((i, j)).then_some(Pair14 {
+                i,
+                j,
+                scee: t.scee,
+                scnb: t.scnb,
+            })
+        })
+        .collect()
+}
+
+/// Map every atom index `0..n` to its 0-based residue index.
+fn derive_atom_residue_indices(n: usize, residue_starts: &[usize]) -> Vec<usize> {
+    let mut result = vec![0usize; n];
+    let n_res = residue_starts.len();
+    for r in 0..n_res {
+        let start = residue_starts[r];
+        let end = residue_starts.get(r + 1).copied().unwrap_or(n);
+        result[start..end].fill(r);
+    }
+    result
 }
 
 #[cfg(test)]

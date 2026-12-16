@@ -41,7 +41,7 @@ impl Topology {
             }
         }
 
-        let res_of = self.atom_residue_indices();
+        let res_of = self.atom_residue_indices_slice();
         let mut masses = self.masses.clone();
         let mut touched_heavy = vec![false; n];
 
