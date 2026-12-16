@@ -23,6 +23,7 @@ pub struct PbGrid {
 
 impl PbGrid {
     /// Create a new grid initialized to zero.
+    #[cfg(test)]
     pub fn new(dims: [usize; 3], spacing: [f64; 3], origin: [f64; 3]) -> Self {
         let n = dims[0] * dims[1] * dims[2];
         Self {
@@ -162,7 +163,7 @@ pub fn auto_grid(coords: &[[f64; 3]], spacing: f64, buffer: f64) -> PbGrid {
         origin[d] = center - 0.5 * grid_extent;
     }
 
-    PbGrid::new(dims, [spacing; 3], origin)
+    PbGrid::descriptor(dims, [spacing; 3], origin)
 }
 
 /// Map atomic charges onto a grid using trilinear interpolation.
@@ -173,70 +174,47 @@ pub fn map_charges(grid: &PbGrid, coords: &[[f64; 3]], charges: &[f64]) -> Vec<f
     let nx = grid.dims[0];
     let ny = grid.dims[1];
     let nz = grid.dims[2];
-
-    // Use per-thread accumulation for parallelism
-    let n_atoms = coords.len();
-    if n_atoms == 0 {
-        return vec![0.0; n];
+    let mut result = vec![0.0f64; n];
+    if coords.is_empty() {
+        return result;
     }
 
-    // Parallel: split atoms into chunks, accumulate per-thread, then sum
-    let chunk_size = (n_atoms / rayon::current_num_threads()).max(64);
-    let thread_maps: Vec<Vec<f64>> = coords
-        .par_chunks(chunk_size)
-        .zip(charges.par_chunks(chunk_size))
-        .map(|(coord_chunk, charge_chunk)| {
-            let mut local = vec![0.0f64; n];
-            for (c, &q) in coord_chunk.iter().zip(charge_chunk.iter()) {
-                let fc = grid.frac_coords(c);
-                let ix = fc[0].floor() as isize;
-                let iy = fc[1].floor() as isize;
-                let iz = fc[2].floor() as isize;
+    let inv_vol = 1.0 / (grid.spacing[0] * grid.spacing[1] * grid.spacing[2]);
+    for (c, &q) in coords.iter().zip(charges.iter()) {
+        if q == 0.0 {
+            continue;
+        }
+        let fc = grid.frac_coords(c);
+        let ix = fc[0].floor() as isize;
+        let iy = fc[1].floor() as isize;
+        let iz = fc[2].floor() as isize;
 
-                if ix < 0
-                    || ix >= nx as isize - 1
-                    || iy < 0
-                    || iy >= ny as isize - 1
-                    || iz < 0
-                    || iz >= nz as isize - 1
-                {
-                    continue;
-                }
+        if ix < 0
+            || ix >= nx as isize - 1
+            || iy < 0
+            || iy >= ny as isize - 1
+            || iz < 0
+            || iz >= nz as isize - 1
+        {
+            continue;
+        }
 
-                let ix = ix as usize;
-                let iy = iy as usize;
-                let iz = iz as usize;
+        let ix = ix as usize;
+        let iy = iy as usize;
+        let iz = iz as usize;
 
-                let dx = fc[0] - ix as f64;
-                let dy = fc[1] - iy as f64;
-                let dz = fc[2] - iz as f64;
-
-                // Spread charge to 8 corners
-                let hx = grid.spacing[0];
-                let hy = grid.spacing[1];
-                let hz = grid.spacing[2];
-                let vol = hx * hy * hz;
-
-                // Charge density: q / volume, distributed by trilinear weights
-                let q_density = q / vol;
-                for (dix, wx) in [(0, 1.0 - dx), (1, dx)] {
-                    for (diy, wy) in [(0, 1.0 - dy), (1, dy)] {
-                        for (diz, wz) in [(0, 1.0 - dz), (1, dz)] {
-                            let idx = grid.index(ix + dix, iy + diy, iz + diz);
-                            local[idx] += q_density * wx * wy * wz;
-                        }
-                    }
+        let dx = fc[0] - ix as f64;
+        let dy = fc[1] - iy as f64;
+        let dz = fc[2] - iz as f64;
+        let q_density = q * inv_vol;
+        for (dix, wx) in [(0, 1.0 - dx), (1, dx)] {
+            for (diy, wy) in [(0, 1.0 - dy), (1, dy)] {
+                let wxy = q_density * wx * wy;
+                for (diz, wz) in [(0, 1.0 - dz), (1, dz)] {
+                    let idx = grid.index(ix + dix, iy + diy, iz + diz);
+                    result[idx] += wxy * wz;
                 }
             }
-            local
-        })
-        .collect();
-
-    // Sum thread-local maps
-    let mut result = vec![0.0f64; n];
-    for local in &thread_maps {
-        for i in 0..n {
-            result[i] += local[i];
         }
     }
     result
@@ -332,28 +310,17 @@ impl AtomSpatialHash {
         }
     }
 
-    /// Test whether a point is inside any atom's inflated sphere.
-    ///
-    /// Only checks atoms in the local 3x3x3 cell neighborhood.
+    /// Visit candidate atom indices in the 3x3x3 cell neighborhood of `point`,
+    /// stopping early if `pred` returns `true`.
     #[inline]
-    fn point_inside(
-        &self,
-        point: &[f64; 3],
-        coords: &[[f64; 3]],
-        radii: &[f64],
-        probe_radius: f64,
-    ) -> bool {
+    fn any_candidate(&self, point: &[f64; 3], mut pred: impl FnMut(usize) -> bool) -> bool {
         if self.cells.is_empty() {
             return false;
         }
 
-        let fx = (point[0] - self.origin[0]) * self.inv_cell_size;
-        let fy = (point[1] - self.origin[1]) * self.inv_cell_size;
-        let fz = (point[2] - self.origin[2]) * self.inv_cell_size;
-
-        let cx = fx as isize;
-        let cy = fy as isize;
-        let cz = fz as isize;
+        let cx = ((point[0] - self.origin[0]) * self.inv_cell_size).floor() as isize;
+        let cy = ((point[1] - self.origin[1]) * self.inv_cell_size).floor() as isize;
+        let cz = ((point[2] - self.origin[2]) * self.inv_cell_size).floor() as isize;
 
         let gnx = self.grid_dims[0] as isize;
         let gny = self.grid_dims[1] as isize;
@@ -378,13 +345,7 @@ impl AtomSpatialHash {
                     let cell_idx = jx as usize
                         + self.grid_dims[0] * (jy as usize + self.grid_dims[1] * jz as usize);
                     for &atom_i in &self.cells[cell_idx] {
-                        let c = &coords[atom_i];
-                        let ddx = point[0] - c[0];
-                        let ddy = point[1] - c[1];
-                        let ddz = point[2] - c[2];
-                        let dist_sq = ddx * ddx + ddy * ddy + ddz * ddz;
-                        let threshold = radii[atom_i] + probe_radius;
-                        if dist_sq < threshold * threshold {
+                        if pred(atom_i) {
                             return true;
                         }
                     }
@@ -392,6 +353,37 @@ impl AtomSpatialHash {
             }
         }
         false
+    }
+
+    /// Visit all candidate atom indices in the 3x3x3 cell neighborhood of `point`.
+    #[inline]
+    fn for_each_candidate(&self, point: &[f64; 3], mut f: impl FnMut(usize)) {
+        self.any_candidate(point, |atom_i| {
+            f(atom_i);
+            false
+        });
+    }
+
+    /// Test whether a point is inside any atom's inflated sphere.
+    ///
+    /// Only checks atoms in the local 3x3x3 cell neighborhood.
+    #[inline]
+    fn point_inside(
+        &self,
+        point: &[f64; 3],
+        coords: &[[f64; 3]],
+        radii: &[f64],
+        probe_radius: f64,
+    ) -> bool {
+        self.any_candidate(point, |atom_i| {
+            let c = &coords[atom_i];
+            let ddx = point[0] - c[0];
+            let ddy = point[1] - c[1];
+            let ddz = point[2] - c[2];
+            let dist_sq = ddx * ddx + ddy * ddy + ddz * ddz;
+            let threshold = radii[atom_i] + probe_radius;
+            dist_sq < threshold * threshold
+        })
     }
 }
 
@@ -449,6 +441,17 @@ fn edt_1d(f: &mut [f64], d: &mut [f64], v: &mut [usize], z: &mut [f64]) {
     f.copy_from_slice(&d[..n]);
 }
 
+/// Wrapper for safe parallel raw-pointer writes to disjoint columns in `edt_3d` pass 3.
+struct UnsafeDistPtr(*mut f64);
+unsafe impl Send for UnsafeDistPtr {}
+unsafe impl Sync for UnsafeDistPtr {}
+impl UnsafeDistPtr {
+    #[inline(always)]
+    fn as_ptr(&self) -> *mut f64 {
+        self.0
+    }
+}
+
 /// 3D squared Euclidean distance transform via separable 1D passes.
 ///
 /// On input, `dist[idx] = 0.0` for "seed" points (connected exterior) and
@@ -460,70 +463,70 @@ fn edt_3d(dist: &mut [f64], dims: [usize; 3]) {
     let nx = dims[0];
     let ny = dims[1];
     let nz = dims[2];
-    let max_dim = nx.max(ny).max(nz);
-
-    // Scratch buffers for edt_1d (reused across all 1D slices)
-    let mut d_buf = vec![0.0f64; max_dim];
-    let mut v_buf = vec![0usize; max_dim];
-    let mut z_buf = vec![0.0f64; max_dim + 1];
-
-    // Pass 1: along x (contiguous in memory)
-    for iz in 0..nz {
-        for iy in 0..ny {
-            let start = iy * nx + iz * nx * ny;
-            let slice = &mut dist[start..start + nx];
-            edt_1d(
-                slice,
-                &mut d_buf[..nx],
-                &mut v_buf[..nx],
-                &mut z_buf[..nx + 1],
-            );
-        }
+    if nx == 0 || ny == 0 || nz == 0 {
+        return;
     }
 
-    // Pass 2: along y (strided, need to gather/scatter)
-    let mut col = vec![0.0f64; ny];
-    for iz in 0..nz {
-        for ix in 0..nx {
-            // Gather y-column
-            for iy in 0..ny {
-                col[iy] = dist[ix + nx * (iy + ny * iz)];
-            }
-            edt_1d(
-                &mut col,
-                &mut d_buf[..ny],
-                &mut v_buf[..ny],
-                &mut z_buf[..ny + 1],
-            );
-            // Scatter back
-            for iy in 0..ny {
-                dist[ix + nx * (iy + ny * iz)] = col[iy];
-            }
-        }
-    }
+    // Pass 1: along x (contiguous rows of length nx)
+    dist.par_chunks_mut(nx).for_each_init(
+        || (vec![0.0f64; nx], vec![0usize; nx], vec![0.0f64; nx + 1]),
+        |(d_buf, v_buf, z_buf), row| {
+            edt_1d(row, d_buf, v_buf, z_buf);
+        },
+    );
 
-    // Pass 3: along z (strided)
-    let mut col_z = vec![0.0f64; nz];
-    for iy in 0..ny {
-        for ix in 0..nx {
-            let stride = nx * ny;
-            let base = ix + nx * iy;
-            // Gather z-column
-            for iz in 0..nz {
-                col_z[iz] = dist[base + stride * iz];
+    // Pass 2: along y (within each z-plane of length nx * ny)
+    let plane = nx * ny;
+    dist.par_chunks_mut(plane).for_each_init(
+        || {
+            (
+                vec![0.0f64; ny],
+                vec![0.0f64; ny],
+                vec![0usize; ny],
+                vec![0.0f64; ny + 1],
+            )
+        },
+        |(col, d_buf, v_buf, z_buf), z_plane| {
+            for ix in 0..nx {
+                for iy in 0..ny {
+                    col[iy] = z_plane[ix + nx * iy];
+                }
+                edt_1d(col, d_buf, v_buf, z_buf);
+                for iy in 0..ny {
+                    z_plane[ix + nx * iy] = col[iy];
+                }
             }
-            edt_1d(
-                &mut col_z,
-                &mut d_buf[..nz],
-                &mut v_buf[..nz],
-                &mut z_buf[..nz + 1],
-            );
-            // Scatter back
-            for iz in 0..nz {
-                dist[base + stride * iz] = col_z[iz];
+        },
+    );
+
+    // Pass 3: along z (strided by nx * ny; each iy owns disjoint columns across all z)
+    let dist_ptr = UnsafeDistPtr(dist.as_mut_ptr());
+    (0..ny).into_par_iter().for_each_init(
+        || {
+            (
+                vec![0.0f64; nz],
+                vec![0.0f64; nz],
+                vec![0usize; nz],
+                vec![0.0f64; nz + 1],
+            )
+        },
+        |(col_z, d_buf, v_buf, z_buf), iy| {
+            // Safety: each iy accesses only offsets `ix + nx * iy + iz * plane`,
+            // which are strictly disjoint across different iy values. Using raw
+            // pointer reads/writes avoids creating overlapping `&mut [f64]` slices.
+            let p = dist_ptr.as_ptr();
+            for ix in 0..nx {
+                let base = ix + nx * iy;
+                for iz in 0..nz {
+                    col_z[iz] = unsafe { *p.add(base + plane * iz) };
+                }
+                edt_1d(col_z, d_buf, v_buf, z_buf);
+                for iz in 0..nz {
+                    unsafe { *p.add(base + plane * iz) = col_z[iz] };
+                }
             }
-        }
-    }
+        },
+    );
 }
 
 /// Compute Solvent-Excluded Surface (SES) inside/outside classification.
@@ -535,11 +538,13 @@ fn edt_3d(dist: &mut [f64], dims: [usize; 3]) {
 /// outside the union of inflated spheres.
 ///
 /// Algorithm:
-/// 1. Identify valid probe-center positions: grid points outside the SAS
-///    (where a probe sphere wouldn't overlap any atom) connected to the
-///    bulk (grid boundary) via a path of such positions.
-/// 2. A grid point is outside the SES if any valid probe center within
-///    `probe_radius` can reach it; otherwise it is inside.
+/// 1. Restrict work to a tight solute bounding box expanded by `max_r + probe_radius`
+///    plus 1 grid cell of guaranteed-exterior padding on each side. Every point outside
+///    this sub-box is guaranteed to be outside SAS and connected to the bulk exterior.
+/// 2. Flood-fill from the sub-box boundary through outside-SAS points to find the
+///    connected exterior (probe centers reachable from bulk).
+/// 3. Run parallel 3D Euclidean distance transform (`edt_3d`) on the sub-box to dilate
+///    connected exterior points by `probe_radius`.
 fn compute_inside_ses(
     grid: &PbGrid,
     coords: &[[f64; 3]],
@@ -550,128 +555,191 @@ fn compute_inside_ses(
     let ny = grid.dims[1];
     let nz = grid.dims[2];
     let n = nx * ny * nz;
+    if coords.is_empty() || n == 0 {
+        return vec![false; n];
+    }
 
-    // Build spatial hash with max effective radius covering both VDW and SAS queries
+    // Compute tight solute bounding box
+    let mut min = [f64::MAX; 3];
+    let mut max = [f64::MIN; 3];
+    for c in coords {
+        for d in 0..3 {
+            if c[d] < min[d] {
+                min[d] = c[d];
+            }
+            if c[d] > max[d] {
+                max[d] = c[d];
+            }
+        }
+    }
+
     let max_r = radii.iter().cloned().fold(0.0f64, f64::max);
     let max_effective_r = max_r + probe_radius.max(0.0);
+
+    // Sub-box bounds with 1 cell of guaranteed-exterior padding on each side
+    let bx0 = (((min[0] - max_effective_r - grid.origin[0]) / grid.spacing[0]).floor() as isize - 1)
+        .max(0) as usize;
+    let bx1 = (((max[0] + max_effective_r - grid.origin[0]) / grid.spacing[0]).ceil() as isize + 1)
+        .min(nx as isize - 1);
+    let by0 = (((min[1] - max_effective_r - grid.origin[1]) / grid.spacing[1]).floor() as isize - 1)
+        .max(0) as usize;
+    let by1 = (((max[1] + max_effective_r - grid.origin[1]) / grid.spacing[1]).ceil() as isize + 1)
+        .min(ny as isize - 1);
+    let bz0 = (((min[2] - max_effective_r - grid.origin[2]) / grid.spacing[2]).floor() as isize - 1)
+        .max(0) as usize;
+    let bz1 = (((max[2] + max_effective_r - grid.origin[2]) / grid.spacing[2]).ceil() as isize + 1)
+        .min(nz as isize - 1);
+
+    if bx1 < bx0 as isize || by1 < by0 as isize || bz1 < bz0 as isize {
+        return vec![false; n];
+    }
+
+    let bnx = bx1 as usize - bx0 + 1;
+    let bny = by1 as usize - by0 + 1;
+    let bnz = bz1 as usize - bz0 + 1;
+    let bn = bnx * bny * bnz;
+    let bplane = bnx * bny;
+    let bindex = |lx: usize, ly: usize, lz: usize| lx + bnx * (ly + bny * lz);
+
     let spatial_hash = AtomSpatialHash::new(coords, max_effective_r);
 
     if probe_radius <= 0.0 {
-        // No probe: SES = VDW surface
-        return (0..n)
+        // No probe: SES = VDW surface (evaluated only within the solute sub-box)
+        let sub_inside: Vec<bool> = (0..bn)
             .into_par_iter()
-            .map(|idx| {
-                let iz = idx / (nx * ny);
-                let iy = (idx % (nx * ny)) / nx;
-                let ix = idx % nx;
-                let pt = grid.point(ix, iy, iz);
+            .map(|bidx| {
+                let lz = bidx / bplane;
+                let ly = (bidx % bplane) / bnx;
+                let lx = bidx % bnx;
+                let pt = grid.point(bx0 + lx, by0 + ly, bz0 + lz);
                 spatial_hash.point_inside(&pt, coords, radii, 0.0)
             })
             .collect();
+
+        let mut inside = vec![false; n];
+        for lz in 0..bnz {
+            let iz = bz0 + lz;
+            for ly in 0..bny {
+                let iy = by0 + ly;
+                let dst_start = grid.index(bx0, iy, iz);
+                let src_start = bindex(0, ly, lz);
+                inside[dst_start..dst_start + bnx]
+                    .copy_from_slice(&sub_inside[src_start..src_start + bnx]);
+            }
+        }
+        return inside;
     }
 
-    // Step 1: Compute inside_sas (SAS = union of spheres with r + probe).
+    // Step 1: Compute inside_sas within the solute sub-box.
     // Outside SAS = valid probe-center positions (probe fits without overlap).
-    let inside_sas: Vec<bool> = (0..n)
+    let inside_sas: Vec<bool> = (0..bn)
         .into_par_iter()
-        .map(|idx| {
-            let iz = idx / (nx * ny);
-            let iy = (idx % (nx * ny)) / nx;
-            let ix = idx % nx;
-            let pt = grid.point(ix, iy, iz);
+        .map(|bidx| {
+            let lz = bidx / bplane;
+            let ly = (bidx % bplane) / bnx;
+            let lx = bidx % bnx;
+            let pt = grid.point(bx0 + lx, by0 + ly, bz0 + lz);
             spatial_hash.point_inside(&pt, coords, radii, probe_radius)
         })
         .collect();
 
-    // Step 2: Flood-fill from boundary through outside_sas to find the
-    // connected exterior (probe centers reachable from the bulk).
-    let mut connected_exterior = vec![false; n];
+    // Step 2: Flood-fill from the 6 faces of the sub-box through outside_sas.
+    let mut connected_exterior = vec![false; bn];
     let mut queue = VecDeque::new();
 
-    // Seed: boundary points that are outside SAS
-    for iz in 0..nz {
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let is_boundary =
-                    ix == 0 || ix == nx - 1 || iy == 0 || iy == ny - 1 || iz == 0 || iz == nz - 1;
-                if is_boundary {
-                    let idx = grid.index(ix, iy, iz);
-                    if !inside_sas[idx] {
-                        connected_exterior[idx] = true;
-                        queue.push_back(idx);
-                    }
-                }
+    let mut seed_if_outside = |bidx: usize| {
+        if !connected_exterior[bidx] && !inside_sas[bidx] {
+            connected_exterior[bidx] = true;
+            queue.push_back(bidx);
+        }
+    };
+
+    // z = 0 and z = bnz - 1 faces
+    for &lz in &[0, bnz - 1] {
+        for ly in 0..bny {
+            for lx in 0..bnx {
+                seed_if_outside(bindex(lx, ly, lz));
+            }
+        }
+    }
+    // y = 0 and y = bny - 1 faces
+    for lz in 1..bnz.saturating_sub(1) {
+        for &ly in &[0, bny - 1] {
+            for lx in 0..bnx {
+                seed_if_outside(bindex(lx, ly, lz));
+            }
+        }
+    }
+    // x = 0 and x = bnx - 1 faces
+    for lz in 1..bnz.saturating_sub(1) {
+        for ly in 1..bny.saturating_sub(1) {
+            for &lx in &[0, bnx - 1] {
+                seed_if_outside(bindex(lx, ly, lz));
             }
         }
     }
 
-    // BFS through outside_sas
-    while let Some(idx) = queue.pop_front() {
-        let iz = idx / (nx * ny);
-        let iy = (idx % (nx * ny)) / nx;
-        let ix = idx % nx;
+    while let Some(bidx) = queue.pop_front() {
+        let lz = bidx / bplane;
+        let rem = bidx - lz * bplane;
+        let ly = rem / bnx;
+        let lx = rem - ly * bnx;
 
-        let neighbors: [Option<usize>; 6] = [
-            if ix > 0 {
-                Some(grid.index(ix - 1, iy, iz))
-            } else {
-                None
-            },
-            if ix + 1 < nx {
-                Some(grid.index(ix + 1, iy, iz))
-            } else {
-                None
-            },
-            if iy > 0 {
-                Some(grid.index(ix, iy - 1, iz))
-            } else {
-                None
-            },
-            if iy + 1 < ny {
-                Some(grid.index(ix, iy + 1, iz))
-            } else {
-                None
-            },
-            if iz > 0 {
-                Some(grid.index(ix, iy, iz - 1))
-            } else {
-                None
-            },
-            if iz + 1 < nz {
-                Some(grid.index(ix, iy, iz + 1))
-            } else {
-                None
-            },
-        ];
-
-        for ni in neighbors.into_iter().flatten() {
+        let mut visit = |ni: usize| {
             if !connected_exterior[ni] && !inside_sas[ni] {
                 connected_exterior[ni] = true;
                 queue.push_back(ni);
             }
+        };
+
+        if lx > 0 {
+            visit(bidx - 1);
+        }
+        if lx + 1 < bnx {
+            visit(bidx + 1);
+        }
+        if ly > 0 {
+            visit(bidx - bnx);
+        }
+        if ly + 1 < bny {
+            visit(bidx + bnx);
+        }
+        if lz > 0 {
+            visit(bidx - bplane);
+        }
+        if lz + 1 < bnz {
+            visit(bidx + bplane);
         }
     }
 
-    // Step 3: Compute squared distance from each grid point to the nearest
-    // connected exterior point using an O(N) Euclidean distance transform,
-    // replacing the O(N*R^3) brute-force dilation.
+    // Step 3: Parallel 3D Euclidean distance transform on the sub-box.
+    // Because any sub-box face strictly inside the global grid is guaranteed
+    // outside SAS (and therefore seeded as connected_exterior), the nearest
+    // connected_exterior point to any interior sub-box point lies within the sub-box.
     let h = grid.spacing[0]; // uniform spacing
-                             // Threshold in grid-index units: point is outside SES if distance <= probe_radius/h
     let threshold_sq = (probe_radius / h) * (probe_radius / h);
-    let big = (n as f64) * 2.0; // large sentinel (greater than any real squared distance)
+    let big = (bn as f64) * 2.0;
 
-    let mut dist = vec![0.0f64; n];
-    for i in 0..n {
-        dist[i] = if connected_exterior[i] { 0.0 } else { big };
+    let mut dist: Vec<f64> = connected_exterior
+        .par_iter()
+        .map(|&ext| if ext { 0.0 } else { big })
+        .collect();
+
+    edt_3d(&mut dist, [bnx, bny, bnz]);
+
+    let mut inside = vec![false; n];
+    for lz in 0..bnz {
+        let iz = bz0 + lz;
+        for ly in 0..bny {
+            let iy = by0 + ly;
+            let dst_base = grid.index(bx0, iy, iz);
+            let src_base = bindex(0, ly, lz);
+            for lx in 0..bnx {
+                inside[dst_base + lx] = dist[src_base + lx] > threshold_sq;
+            }
+        }
     }
-
-    edt_3d(&mut dist, [nx, ny, nz]);
-
-    // A point is inside SES if no connected exterior point is within probe_radius
-    (0..n)
-        .into_par_iter()
-        .map(|idx| dist[idx] > threshold_sq)
-        .collect()
+    inside
 }
 
 /// Compute the fraction of an axis-aligned edge segment that lies inside the
@@ -679,6 +747,8 @@ fn compute_inside_ses(
 ///
 /// The edge runs from `lo` to `hi` along `axis` (0=x, 1=y, 2=z), at fixed
 /// perpendicular coordinates `perp1` and `perp2`.
+/// Uses `spatial_hash` (built with `max_r + probe_radius + 0.5 * max_h`) to
+/// query only nearby atoms instead of scanning all atoms.
 ///
 /// Returns a value in [0, 1].
 fn fraction_inside_along_axis(
@@ -690,6 +760,7 @@ fn fraction_inside_along_axis(
     coords: &[[f64; 3]],
     radii: &[f64],
     probe_radius: f64,
+    spatial_hash: &AtomSpatialHash,
 ) -> f64 {
     let edge_len = hi - lo;
     if edge_len <= 0.0 {
@@ -703,7 +774,12 @@ fn fraction_inside_along_axis(
         _ => (0, 1),
     };
 
-    // Collect intervals along the edge that lie inside each atom's sphere.
+    let mut mid = [0.0f64; 3];
+    mid[axis] = 0.5 * (lo + hi);
+    mid[a1] = perp1;
+    mid[a2] = perp2;
+
+    // Collect intervals along the edge that lie inside each nearby atom's sphere.
     // Use a stack buffer for the common case (few overlapping atoms per edge)
     // to avoid heap allocation. Falls back to Vec if the buffer overflows.
     const STACK_CAP: usize = 16;
@@ -711,13 +787,14 @@ fn fraction_inside_along_axis(
     let mut stack_len = 0usize;
     let mut heap_buf: Vec<(f64, f64)> = Vec::new();
 
-    for (c, &r) in coords.iter().zip(radii.iter()) {
-        let big_r = r + probe_radius;
+    spatial_hash.for_each_candidate(&mid, |atom_i| {
+        let c = &coords[atom_i];
+        let big_r = radii[atom_i] + probe_radius;
         let d1 = perp1 - c[a1];
         let d2 = perp2 - c[a2];
         let rho_sq = big_r * big_r - d1 * d1 - d2 * d2;
         if rho_sq <= 0.0 {
-            continue;
+            return;
         }
         let rho = rho_sq.sqrt();
         let ilo = (c[axis] - rho).max(lo);
@@ -734,7 +811,7 @@ fn fraction_inside_along_axis(
                 heap_buf.push((ilo, ihi));
             }
         }
-    }
+    });
 
     let intervals: &mut [(f64, f64)] = if heap_buf.is_empty() {
         &mut stack_buf[..stack_len]
@@ -820,83 +897,100 @@ pub fn assign_dielectrics(
     // (union of inflated spheres) which over-estimates the cavity size.
     let inside = compute_inside_ses(grid, coords, radii, probe_radius);
 
+    // Spatial hash for O(1) amortized atom lookup on surface-crossing edges.
+    // Adding 0.5 * max_h ensures any VDW sphere intersecting an edge is in the
+    // 3x3x3 cell neighborhood of the edge midpoint.
+    let max_r = radii.iter().cloned().fold(0.0f64, f64::max);
+    let max_h = grid.spacing[0].max(grid.spacing[1]).max(grid.spacing[2]);
+    let vdw_hash = AtomSpatialHash::new(coords, max_r + 0.5 * max_h);
+
     let mut eps_x = vec![eps_out; n];
     let mut eps_y = vec![eps_out; n];
     let mut eps_z = vec![eps_out; n];
+    let plane = nx * ny;
 
-    for iz in 0..nz {
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let idx = grid.index(ix, iy, iz);
-                let a = inside[idx];
+    eps_x
+        .par_chunks_mut(plane)
+        .zip(eps_y.par_chunks_mut(plane))
+        .zip(eps_z.par_chunks_mut(plane))
+        .enumerate()
+        .for_each(|(iz, ((ex_p, ey_p), ez_p))| {
+            for iy in 0..ny {
+                let row = iy * nx;
+                for ix in 0..nx {
+                    let idx = iz * plane + row + ix;
+                    let a = inside[idx];
 
-                // X-edge: (ix,iy,iz) → (ix+1,iy,iz)
-                if ix + 1 < nx {
-                    let b = inside[grid.index(ix + 1, iy, iz)];
-                    if a == b {
-                        eps_x[idx] = if a { eps_in } else { eps_out };
-                    } else {
-                        // Use VDW sphere geometry (probe=0) for the fraction
-                        // since the SES contact surface is at the VDW boundary.
-                        let pt = grid.point(ix, iy, iz);
-                        let f = fraction_inside_along_axis(
-                            pt[0],
-                            pt[0] + grid.spacing[0],
-                            pt[1],
-                            pt[2],
-                            0,
-                            coords,
-                            radii,
-                            0.0, // VDW radii, no probe inflation
-                        );
-                        eps_x[idx] = weighted_harmonic_eps(f, eps_in, eps_out);
+                    // X-edge: (ix,iy,iz) → (ix+1,iy,iz)
+                    if ix + 1 < nx {
+                        let b = inside[idx + 1];
+                        if a == b {
+                            ex_p[row + ix] = if a { eps_in } else { eps_out };
+                        } else {
+                            // Use VDW sphere geometry (probe=0) for the fraction
+                            // since the SES contact surface is at the VDW boundary.
+                            let pt = grid.point(ix, iy, iz);
+                            let f = fraction_inside_along_axis(
+                                pt[0],
+                                pt[0] + grid.spacing[0],
+                                pt[1],
+                                pt[2],
+                                0,
+                                coords,
+                                radii,
+                                0.0,
+                                &vdw_hash,
+                            );
+                            ex_p[row + ix] = weighted_harmonic_eps(f, eps_in, eps_out);
+                        }
                     }
-                }
 
-                // Y-edge: (ix,iy,iz) → (ix,iy+1,iz)
-                if iy + 1 < ny {
-                    let b = inside[grid.index(ix, iy + 1, iz)];
-                    if a == b {
-                        eps_y[idx] = if a { eps_in } else { eps_out };
-                    } else {
-                        let pt = grid.point(ix, iy, iz);
-                        let f = fraction_inside_along_axis(
-                            pt[1],
-                            pt[1] + grid.spacing[1],
-                            pt[0],
-                            pt[2],
-                            1,
-                            coords,
-                            radii,
-                            0.0,
-                        );
-                        eps_y[idx] = weighted_harmonic_eps(f, eps_in, eps_out);
+                    // Y-edge: (ix,iy,iz) → (ix,iy+1,iz)
+                    if iy + 1 < ny {
+                        let b = inside[idx + nx];
+                        if a == b {
+                            ey_p[row + ix] = if a { eps_in } else { eps_out };
+                        } else {
+                            let pt = grid.point(ix, iy, iz);
+                            let f = fraction_inside_along_axis(
+                                pt[1],
+                                pt[1] + grid.spacing[1],
+                                pt[0],
+                                pt[2],
+                                1,
+                                coords,
+                                radii,
+                                0.0,
+                                &vdw_hash,
+                            );
+                            ey_p[row + ix] = weighted_harmonic_eps(f, eps_in, eps_out);
+                        }
                     }
-                }
 
-                // Z-edge: (ix,iy,iz) → (ix,iy,iz+1)
-                if iz + 1 < nz {
-                    let b = inside[grid.index(ix, iy, iz + 1)];
-                    if a == b {
-                        eps_z[idx] = if a { eps_in } else { eps_out };
-                    } else {
-                        let pt = grid.point(ix, iy, iz);
-                        let f = fraction_inside_along_axis(
-                            pt[2],
-                            pt[2] + grid.spacing[2],
-                            pt[0],
-                            pt[1],
-                            2,
-                            coords,
-                            radii,
-                            0.0,
-                        );
-                        eps_z[idx] = weighted_harmonic_eps(f, eps_in, eps_out);
+                    // Z-edge: (ix,iy,iz) → (ix,iy,iz+1)
+                    if iz + 1 < nz {
+                        let b = inside[idx + plane];
+                        if a == b {
+                            ez_p[row + ix] = if a { eps_in } else { eps_out };
+                        } else {
+                            let pt = grid.point(ix, iy, iz);
+                            let f = fraction_inside_along_axis(
+                                pt[2],
+                                pt[2] + grid.spacing[2],
+                                pt[0],
+                                pt[1],
+                                2,
+                                coords,
+                                radii,
+                                0.0,
+                                &vdw_hash,
+                            );
+                            ez_p[row + ix] = weighted_harmonic_eps(f, eps_in, eps_out);
+                        }
                     }
                 }
             }
-        }
-    }
+        });
 
     DielectricMaps {
         eps_x,
@@ -929,26 +1023,47 @@ pub fn assign_kappa(
     let n = nx * ny * nz;
     // κ̄² = ε_s · κ² is the coefficient in the linearized PBE
     let kappa_bar_sq = solvent_dielectric * kappa_bulk * kappa_bulk;
+    if kappa_bar_sq == 0.0 {
+        return vec![0.0; n];
+    }
 
-    // Spatial hash for O(1) amortized lookups instead of O(N_atoms)
-    let max_r = radii.iter().cloned().fold(0.0f64, f64::max) + ion_radius;
-    let spatial_hash = AtomSpatialHash::new(coords, max_r);
-
-    (0..n)
-        .into_par_iter()
-        .map(|idx| {
-            let iz = idx / (nx * ny);
-            let iy = (idx % (nx * ny)) / nx;
-            let ix = idx % nx;
-            let pt = grid.point(ix, iy, iz);
-            // Ion exclusion: atom radius + ion_radius
-            if spatial_hash.point_inside(&pt, coords, radii, ion_radius) {
-                0.0
-            } else {
-                kappa_bar_sq
+    // Sphere rasterization: initialize to kappa_bar_sq, zero interior of each atom sphere
+    let mut kappa = vec![kappa_bar_sq; n];
+    let inv_hx = 1.0 / grid.spacing[0];
+    let inv_hy = 1.0 / grid.spacing[1];
+    let inv_hz = 1.0 / grid.spacing[2];
+    for (c, &rad) in coords.iter().zip(radii.iter()) {
+        let r = rad + ion_radius;
+        let r2 = r * r;
+        let ix0 = (((c[0] - r - grid.origin[0]) * inv_hx).floor() as isize).max(0) as usize;
+        let ix1 = (((c[0] + r - grid.origin[0]) * inv_hx).ceil() as isize).min(nx as isize - 1);
+        let iy0 = (((c[1] - r - grid.origin[1]) * inv_hy).floor() as isize).max(0) as usize;
+        let iy1 = (((c[1] + r - grid.origin[1]) * inv_hy).ceil() as isize).min(ny as isize - 1);
+        let iz0 = (((c[2] - r - grid.origin[2]) * inv_hz).floor() as isize).max(0) as usize;
+        let iz1 = (((c[2] + r - grid.origin[2]) * inv_hz).ceil() as isize).min(nz as isize - 1);
+        if ix1 < ix0 as isize || iy1 < iy0 as isize || iz1 < iz0 as isize {
+            continue;
+        }
+        for iz in iz0..=(iz1 as usize) {
+            let dz = grid.origin[2] + iz as f64 * grid.spacing[2] - c[2];
+            let dz2 = dz * dz;
+            for iy in iy0..=(iy1 as usize) {
+                let dy = grid.origin[1] + iy as f64 * grid.spacing[1] - c[1];
+                let dyz2 = dy * dy + dz2;
+                if dyz2 >= r2 {
+                    continue;
+                }
+                let base = (iz * ny + iy) * nx;
+                for ix in ix0..=(ix1 as usize) {
+                    let dx = grid.origin[0] + ix as f64 * grid.spacing[0] - c[0];
+                    if dx * dx + dyz2 < r2 {
+                        kappa[base + ix] = 0.0;
+                    }
+                }
             }
-        })
-        .collect()
+        }
+    }
+    kappa
 }
 
 #[cfg(test)]
@@ -962,6 +1077,17 @@ mod tests {
         assert!(grid.dims[0] % 2 == 1);
         assert!(grid.dims[1] % 2 == 1);
         assert!(grid.dims[2] % 2 == 1);
+    }
+
+    #[test]
+    fn test_auto_grid_is_descriptor_without_data_allocation() {
+        let coords = vec![[0.0, 0.0, 0.0], [10.0, 10.0, 10.0]];
+        let grid = auto_grid(&coords, 0.5, 5.0);
+        assert!(
+            grid.data.is_empty(),
+            "auto_grid should return a lightweight descriptor without allocating grid.data"
+        );
+        assert_eq!(grid.len(), grid.dims[0] * grid.dims[1] * grid.dims[2]);
     }
 
     #[test]
@@ -981,17 +1107,106 @@ mod tests {
 
     #[test]
     fn test_interpolation_at_grid_point() {
-        let grid = PbGrid {
-            dims: [3, 3, 3],
-            spacing: [1.0, 1.0, 1.0],
-            origin: [0.0, 0.0, 0.0],
-            data: vec![0.0; 27],
-        };
-        // Set center point
-        let mut g = grid;
+        let mut g = PbGrid::new([3, 3, 3], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
         let idx = g.index(1, 1, 1);
         g.data[idx] = 1.0;
         let val = g.interpolate(&[1.0, 1.0, 1.0]);
         assert!((val - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_map_charges_multi_atom_conservation_and_zero_charge() {
+        let coords = vec![
+            [0.25, 0.5, 0.75],
+            [2.1, -1.3, 0.4],
+            [1.0, 1.0, 1.0],   // zero charge
+            [100.0, 0.0, 0.0], // out of bounds
+        ];
+        let charges = vec![0.75, -0.25, 0.0, 1.0];
+        let grid = auto_grid(&coords[..2], 0.5, 4.0);
+        let charge_map = map_charges(&grid, &coords, &charges);
+        let vol = grid.spacing[0] * grid.spacing[1] * grid.spacing[2];
+        let total: f64 = charge_map.iter().sum::<f64>() * vol;
+        assert!(
+            (total - 0.5).abs() < 1e-12,
+            "Expected net in-bounds charge 0.5, got {}",
+            total
+        );
+    }
+
+    #[test]
+    fn test_assign_dielectrics_crevice_and_boundary_fraction() {
+        // Two spheres of radius 1.8 A at x = -2.0 and x = +2.0.
+        // Gap at origin is 0.4 A wide, so a 1.4 A probe cannot enter:
+        // origin must be classified inside SES (eps_in).
+        let coords = vec![[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        let radii = vec![1.8, 1.8];
+        let grid = auto_grid(&coords, 0.5, 4.0);
+        let eps_in = 1.0;
+        let eps_out = 80.0;
+        let diel = assign_dielectrics(&grid, &coords, &radii, 1.4, eps_in, eps_out);
+
+        let cx = grid.dims[0] / 2;
+        let cy = grid.dims[1] / 2;
+        let cz = grid.dims[2] / 2;
+        // Center point (0, 0, 0) is inside the re-entrant SES crevice
+        let center_idx = grid.index(cx, cy, cz);
+        assert_eq!(diel.eps_x[center_idx], eps_in);
+        assert_eq!(diel.eps_y[center_idx], eps_in);
+        assert_eq!(diel.eps_z[center_idx], eps_in);
+
+        // Far corner is in bulk solvent
+        assert_eq!(diel.eps_x[0], eps_out);
+        assert_eq!(diel.eps_y[0], eps_out);
+        assert_eq!(diel.eps_z[0], eps_out);
+
+        // Verify at least some boundary edges have harmonic-mean values strictly between eps_in and eps_out
+        let has_boundary_edge = diel
+            .eps_x
+            .iter()
+            .any(|&e| e > eps_in + 1e-6 && e < eps_out - 1e-6);
+        assert!(has_boundary_edge, "Expected harmonic-mean boundary x-edges");
+    }
+
+    #[test]
+    fn test_assign_kappa_zero_and_nonzero_salt() {
+        let coords = vec![[-1.5, 0.0, 0.0], [1.5, 0.5, -0.5]];
+        let radii = vec![1.7, 1.4];
+        let ion_radius = 2.0;
+        let eps_s = 80.0;
+        let grid = auto_grid(&coords, 0.5, 5.0);
+
+        // Zero-salt fast path
+        let zero_map = assign_kappa(&grid, &coords, &radii, ion_radius, 0.0, eps_s);
+        assert_eq!(zero_map.len(), grid.len());
+        assert!(zero_map.iter().all(|&v| v == 0.0));
+
+        // Nonzero salt: compare every grid point against direct Euclidean check
+        let kappa_bulk = 0.125;
+        let expected_bulk = eps_s * kappa_bulk * kappa_bulk;
+        let kappa_map = assign_kappa(&grid, &coords, &radii, ion_radius, kappa_bulk, eps_s);
+        assert_eq!(kappa_map.len(), grid.len());
+
+        let [nx, ny, nz] = grid.dims;
+        for iz in 0..nz {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    let pt = grid.point(ix, iy, iz);
+                    let inside = coords.iter().zip(radii.iter()).any(|(c, &r)| {
+                        let dx = pt[0] - c[0];
+                        let dy = pt[1] - c[1];
+                        let dz = pt[2] - c[2];
+                        let thresh = r + ion_radius;
+                        dx * dx + dy * dy + dz * dz < thresh * thresh
+                    });
+                    let expected = if inside { 0.0 } else { expected_bulk };
+                    let got = kappa_map[grid.index(ix, iy, iz)];
+                    assert!(
+                        (got - expected).abs() < 1e-12,
+                        "Mismatch at ({ix},{iy},{iz}): got {got}, expected {expected}"
+                    );
+                }
+            }
+        }
     }
 }

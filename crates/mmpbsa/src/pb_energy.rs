@@ -8,7 +8,7 @@ use rayon;
 use crate::pb_grid::{assign_dielectrics, assign_kappa, auto_grid, map_charges, PbGrid};
 use crate::pb_solver::{
     compute_elec_energy, compute_elec_energy_per_atom, interpolated_boundary, solve_lpbe_multigrid,
-    BoundaryCondition, PbSolveResult,
+    solve_lpbe_multigrid_uniform, BoundaryCondition, PbSolveResult,
 };
 use crate::subsystem::extract_single_subsystem;
 use rst_core::selection::SubsetSelection;
@@ -131,8 +131,23 @@ fn pb_solve_with_focusing(
 ) -> (PbSolveResult, f64) {
     let bc_kappa = if use_ionic { kappa } else { 0.0 };
 
+    let is_uniform_zero_ionic = (eps_in - eps_out).abs() < f64::EPSILON && !use_ionic;
+
     let solve_on_grid =
         |grid: &PbGrid, charge_map: &[f64], bc: BoundaryCondition, tol: f64| -> PbSolveResult {
+            if is_uniform_zero_ionic {
+                return solve_lpbe_multigrid_uniform(
+                    grid,
+                    charge_map,
+                    eps_in,
+                    bc,
+                    coords,
+                    charges,
+                    tol,
+                    params.max_iterations,
+                );
+            }
+
             let diel =
                 assign_dielectrics(grid, coords, radii, params.probe_radius, eps_in, eps_out);
             let kappa_map = if use_ionic {
@@ -249,39 +264,48 @@ fn solve_pb_pair(
     // Compute fine-grid charge map once and share between both solves
     let fine_charge_map = map_charges(&fine_grid, coords, charges);
 
-    // Run solvated and reference solves in parallel
-    let ((result_solv, e_solv), (result_ref, e_ref)) = rayon::join(
-        || {
-            pb_solve_with_focusing(
-                &fine_grid,
-                &fine_charge_map,
-                coarse_grid.as_ref(),
-                coords,
-                charges,
-                radii,
-                params,
-                params.solute_dielectric,
-                params.solvent_dielectric,
-                kappa,
-                true, // use ionic strength
-            )
-        },
-        || {
-            pb_solve_with_focusing(
-                &fine_grid,
-                &fine_charge_map,
-                coarse_grid.as_ref(),
-                coords,
-                charges,
-                radii,
-                params,
-                params.solute_dielectric,
-                params.solute_dielectric, // uniform ε_in for reference
-                kappa,
-                false, // no ionic strength
-            )
-        },
-    );
+    // Grid-point threshold below which solvated and reference solves run
+    // concurrently via rayon::join. On larger grids (>= 500,000 points), running
+    // sequentially avoids nested-Rayon L3 cache thrashing and halves peak RAM.
+    const CONCURRENT_SOLVE_GRID_LIMIT: usize = 500_000;
+
+    let run_solv = || {
+        pb_solve_with_focusing(
+            &fine_grid,
+            &fine_charge_map,
+            coarse_grid.as_ref(),
+            coords,
+            charges,
+            radii,
+            params,
+            params.solute_dielectric,
+            params.solvent_dielectric,
+            kappa,
+            true, // use ionic strength
+        )
+    };
+    let run_ref = || {
+        pb_solve_with_focusing(
+            &fine_grid,
+            &fine_charge_map,
+            coarse_grid.as_ref(),
+            coords,
+            charges,
+            radii,
+            params,
+            params.solute_dielectric,
+            params.solute_dielectric, // uniform ε_in for reference
+            kappa,
+            false, // no ionic strength
+        )
+    };
+
+    let ((result_solv, e_solv), (result_ref, e_ref)) =
+        if fine_grid.len() < CONCURRENT_SOLVE_GRID_LIMIT {
+            rayon::join(run_solv, run_ref)
+        } else {
+            (run_solv(), run_ref())
+        };
 
     if !result_solv.converged {
         log::warn!(
@@ -431,5 +455,100 @@ mod tests {
             result.total,
             analytical,
         );
+    }
+
+    #[test]
+    fn test_pb_convergence_across_spacings_and_salt_regimes() {
+        let top = single_ion_topology(1.0, 2.0);
+        let coords = vec![[0.0, 0.0, 0.0]];
+
+        let cases = [
+            (1.00, 10.0, 0.0, false),
+            (1.00, 10.0, 0.15, false),
+            (0.50, 10.0, 0.0, false),
+            (0.50, 10.0, 0.15, false),
+            (0.25, 10.0, 0.0, true),
+            (0.25, 10.0, 0.15, true),
+        ];
+
+        let mut energies_zero = Vec::new();
+        let mut energies_salt = Vec::new();
+        for (spacing, buffer, salt, expect_large_grid) in cases {
+            let params = PbParams {
+                grid_spacing: spacing,
+                grid_buffer: buffer,
+                salt_concentration: salt,
+                ..Default::default()
+            };
+            let (grid, (res_solv, e_solv), (res_ref, e_ref)) =
+                solve_pb_pair(&top, &coords, &params);
+            if expect_large_grid {
+                assert!(
+                    grid.len() >= 500_000,
+                    "Expected large grid (>= 500k points) at spacing {spacing}, got {}",
+                    grid.len()
+                );
+            } else {
+                assert!(
+                    grid.len() < 500_000,
+                    "Expected small grid (< 500k points) at spacing {spacing}, got {}",
+                    grid.len()
+                );
+            }
+            assert!(
+            res_solv.converged && res_solv.iterations <= 30,
+            "Solvated solve failed or fell back to SOR at h={spacing}, salt={salt}: conv={}, iters={}, res={:.2e}",
+            res_solv.converged,
+            res_solv.iterations,
+            res_solv.final_residual
+        );
+            assert!(
+            res_ref.converged && res_ref.iterations <= 30,
+            "Reference solve failed or fell back to SOR at h={spacing}, salt={salt}: conv={}, iters={}, res={:.2e}",
+            res_ref.converged,
+            res_ref.iterations,
+            res_ref.final_residual
+        );
+            let dg = e_solv - e_ref;
+            assert!(
+                dg.is_finite() && dg < -50.0 && dg > -120.0,
+                "Unexpected Born ion PB energy at h={spacing}, salt={salt}: {dg:.4}"
+            );
+            if salt > 0.0 {
+                energies_salt.push((spacing, dg));
+            } else {
+                energies_zero.push((spacing, dg));
+            }
+        }
+
+        // Verify cross-spacing consistency (0.50 A within 10% of 0.25 A, 1.00 A within 20% of 0.25 A)
+        // and salt stabilization (dg_salt < dg_zero) at every spacing.
+        for (label, list) in [
+            ("zero-salt", &energies_zero),
+            ("0.15M-salt", &energies_salt),
+        ] {
+            let e_100 = list[0].1;
+            let e_050 = list[1].1;
+            let e_025 = list[2].1;
+            let rel_050 = ((e_050 - e_025) / e_025).abs();
+            let rel_100 = ((e_100 - e_025) / e_025).abs();
+            assert!(
+                rel_050 < 0.10,
+                "{label}: 0.50 A ({e_050:.4}) and 0.25 A ({e_025:.4}) differ by {:.1}%",
+                rel_050 * 100.0
+            );
+            assert!(
+                rel_100 < 0.20,
+                "{label}: 1.00 A ({e_100:.4}) and 0.25 A ({e_025:.4}) differ by {:.1}%",
+                rel_100 * 100.0
+            );
+        }
+
+        for (&(h, dg_zero), &(_, dg_salt)) in energies_zero.iter().zip(energies_salt.iter()) {
+            assert!(
+            dg_salt < dg_zero,
+            "At h={h}: expected nonzero salt ({dg_salt:.4}) to stabilize ion relative to zero salt ({dg_zero:.4})"
+        );
+        }
     }
 }
