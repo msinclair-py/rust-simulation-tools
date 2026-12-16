@@ -2980,7 +2980,7 @@ impl PyMmModel {
         trajectory: PyReadonlyArray3<'_, f64>,
     ) -> PyResult<Vec<PyMmEnergy>> {
         let shape = trajectory.shape().to_vec();
-        let (n_frames, n_atoms) = (shape[0], shape[1]);
+        let n_atoms = shape[1];
         if n_atoms != self.model.n_atoms() {
             return Err(PyValueError::new_err(format!(
                 "Trajectory atom count ({}) does not match model atom count ({})",
@@ -2992,14 +2992,7 @@ impl PyMmModel {
         let topo_ref = self.topology.bind(py).borrow();
         let topo = &topo_ref.inner;
         let traj_slice: &[[f64; 3]] = &traj_cow;
-        let energies = py.detach(|| {
-            let mut out = Vec::with_capacity(n_frames);
-            for f in 0..n_frames {
-                let frame = &traj_slice[f * n_atoms..(f + 1) * n_atoms];
-                out.push(self.model.energy(topo, frame));
-            }
-            out
-        });
+        let energies = py.detach(|| self.model.energy_trajectory(topo, traj_slice));
         Ok(energies
             .into_iter()
             .map(|inner| PyMmEnergy { inner })
@@ -3014,9 +3007,7 @@ impl PyMmModel {
 /// Reusable Generalized Born solvation evaluator bound to an `AmberTopology` and `GbParams`.
 #[pyclass(name = "GbEvaluator")]
 struct PyGbEvaluator {
-    topology: Py<PyTopology>,
-    params: GbParams,
-    n_atoms: usize,
+    inner: rst_mm::gb::GbEvaluator,
 }
 
 #[pymethods]
@@ -3024,43 +3015,41 @@ impl PyGbEvaluator {
     #[new]
     #[pyo3(signature = (topology, gb_params=None))]
     fn new(py: Python<'_>, topology: Py<PyTopology>, gb_params: Option<&PyGbParams>) -> Self {
-        let n_atoms = topology.bind(py).borrow().inner.n_atoms();
         let params = gb_params.map(|p| p.inner.clone()).unwrap_or_default();
-        Self {
-            topology,
-            params,
-            n_atoms,
-        }
+        let inner = {
+            let topo_ref = topology.bind(py).borrow();
+            let topo = &topo_ref.inner;
+            py.detach(|| rst_mm::gb::GbEvaluator::new(topo, params))
+        };
+        Self { inner }
     }
 
     /// Number of atoms in the bound topology.
     #[getter]
     fn n_atoms(&self) -> usize {
-        self.n_atoms
+        self.inner.n_atoms()
     }
 
     /// Active `GbParams` configuration.
     #[getter]
     fn params(&self) -> PyGbParams {
         PyGbParams {
-            inner: self.params.clone(),
+            inner: self.inner.params().clone(),
         }
     }
 
     /// Evaluate Generalized Born polar solvation energy (kcal/mol) for one frame `(n_atoms, 3)`.
     fn energy(&self, py: Python<'_>, coords: PyReadonlyArray2<'_, f64>) -> PyResult<PyGbEnergy> {
         let coords_cow = coords_cow(&coords, "coords")?;
-        if coords_cow.len() != self.n_atoms {
+        if coords_cow.len() != self.inner.n_atoms() {
             return Err(PyValueError::new_err(format!(
                 "Coordinate count ({}) does not match evaluator atom count ({})",
                 coords_cow.len(),
-                self.n_atoms
+                self.inner.n_atoms()
             )));
         }
-        let topo_ref = self.topology.bind(py).borrow();
-        let topo = &topo_ref.inner;
         let coords_slice: &[[f64; 3]] = &coords_cow;
-        let inner = py.detach(|| rst_mm::gb::compute_gb_energy(topo, coords_slice, &self.params));
+        let inner = py.detach(|| self.inner.energy(coords_slice));
         Ok(PyGbEnergy { inner })
     }
 
@@ -3071,7 +3060,7 @@ impl PyGbEvaluator {
         coords: PyReadonlyArray2<'py, f64>,
     ) -> PyResult<(PyGbEnergy, Bound<'py, PyArray2<f64>>)> {
         let coords_cow = coords_cow(&coords, "coords")?;
-        let n_atoms = self.n_atoms;
+        let n_atoms = self.inner.n_atoms();
         if coords_cow.len() != n_atoms {
             return Err(PyValueError::new_err(format!(
                 "Coordinate count ({}) does not match evaluator atom count ({})",
@@ -3079,12 +3068,10 @@ impl PyGbEvaluator {
                 n_atoms
             )));
         }
-        let topo_ref = self.topology.bind(py).borrow();
-        let topo = &topo_ref.inner;
         let coords_slice: &[[f64; 3]] = &coords_cow;
         let (inner, forces) = py.detach(|| {
             let mut f = vec![[0.0; 3]; n_atoms];
-            let e = rst_mm::gb::compute_gb_energy_forces(topo, coords_slice, &self.params, &mut f);
+            let e = self.inner.energy_forces(coords_slice, &mut f);
             (e, f)
         });
         Ok((PyGbEnergy { inner }, coords_to_pyarray2(py, forces)?))
@@ -3097,17 +3084,15 @@ impl PyGbEvaluator {
         coords: PyReadonlyArray2<'py, f64>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let coords_cow = coords_cow(&coords, "coords")?;
-        if coords_cow.len() != self.n_atoms {
+        if coords_cow.len() != self.inner.n_atoms() {
             return Err(PyValueError::new_err(format!(
                 "Coordinate count ({}) does not match evaluator atom count ({})",
                 coords_cow.len(),
-                self.n_atoms
+                self.inner.n_atoms()
             )));
         }
-        let topo_ref = self.topology.bind(py).borrow();
-        let topo = &topo_ref.inner;
         let coords_slice: &[[f64; 3]] = &coords_cow;
-        let radii = py.detach(|| rst_mm::gb::compute_born_radii(topo, coords_slice, &self.params));
+        let radii = py.detach(|| self.inner.born_radii(coords_slice));
         Ok(PyArray1::from_vec(py, radii))
     }
 
@@ -3118,25 +3103,17 @@ impl PyGbEvaluator {
         trajectory: PyReadonlyArray3<'_, f64>,
     ) -> PyResult<Vec<PyGbEnergy>> {
         let shape = trajectory.shape().to_vec();
-        let (n_frames, n_atoms) = (shape[0], shape[1]);
-        if n_atoms != self.n_atoms {
+        let n_atoms = shape[1];
+        if n_atoms != self.inner.n_atoms() {
             return Err(PyValueError::new_err(format!(
                 "Trajectory atom count ({}) does not match evaluator atom count ({})",
-                n_atoms, self.n_atoms
+                n_atoms,
+                self.inner.n_atoms()
             )));
         }
         let traj_cow = traj_flat_cow(&trajectory, "trajectory")?;
-        let topo_ref = self.topology.bind(py).borrow();
-        let topo = &topo_ref.inner;
         let traj_slice: &[[f64; 3]] = &traj_cow;
-        let energies = py.detach(|| {
-            let mut out = Vec::with_capacity(n_frames);
-            for f in 0..n_frames {
-                let frame = &traj_slice[f * n_atoms..(f + 1) * n_atoms];
-                out.push(rst_mm::gb::compute_gb_energy(topo, frame, &self.params));
-            }
-            out
-        });
+        let energies = py.detach(|| self.inner.energy_trajectory(traj_slice));
         Ok(energies
             .into_iter()
             .map(|inner| PyGbEnergy { inner })
@@ -3144,7 +3121,7 @@ impl PyGbEvaluator {
     }
 
     fn __repr__(&self) -> String {
-        format!("<GbEvaluator: {} atoms>", self.n_atoms)
+        format!("<GbEvaluator: {} atoms>", self.inner.n_atoms())
     }
 }
 

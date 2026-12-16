@@ -196,16 +196,45 @@ pub fn dihedrals(
     mut forces: Option<&mut [[f64; 3]]>,
 ) -> f64 {
     let types = topology.dihedral_types();
+    let dihedrals = topology.dihedrals();
+    if dihedrals.is_empty() {
+        return 0.0;
+    }
+
     let mut energy = 0.0;
-    for d in topology.dihedrals() {
+    let mut cached: Option<Torsion> = None;
+    let mut pending_de_dphi = 0.0;
+
+    for d in dihedrals {
+        let atoms = [d.i, d.j, d.k, d.l];
+        let same_quartet = cached.as_ref().is_some_and(|t| t.atoms == atoms);
+        if !same_quartet {
+            if let (Some(prev), Some(f)) = (cached.as_ref(), forces.as_deref_mut()) {
+                if pending_de_dphi != 0.0 {
+                    prev.add_forces(f, pending_de_dphi);
+                }
+            }
+            cached = Some(Torsion::new(coords, atoms));
+            pending_de_dphi = 0.0;
+        }
+        let tor = cached.as_ref().unwrap();
         let t = types[d.ty];
-        let tor = Torsion::new(coords, [d.i, d.j, d.k, d.l]);
         let arg = t.periodicity * tor.phi - t.phase;
-        energy += t.k * (1.0 + arg.cos());
-        if let Some(f) = forces.as_deref_mut() {
-            tor.add_forces(f, -t.k * t.periodicity * arg.sin());
+        if forces.is_some() {
+            let (sin_a, cos_a) = arg.sin_cos();
+            energy += t.k * (1.0 + cos_a);
+            pending_de_dphi += -t.k * t.periodicity * sin_a;
+        } else {
+            energy += t.k * (1.0 + arg.cos());
         }
     }
+
+    if let (Some(prev), Some(f)) = (cached.as_ref(), forces) {
+        if pending_de_dphi != 0.0 {
+            prev.add_forces(f, pending_de_dphi);
+        }
+    }
+
     energy
 }
 
@@ -213,86 +242,195 @@ pub fn dihedrals(
 #[derive(Debug, Clone)]
 pub(crate) struct CmapSpline {
     resolution: usize,
+    inv_step: f64,
     /// `resolution²` patches, each `C[a][b]` for `t1^a * t2^b` on `[0, 1]²`.
     patches: Vec<[[f64; 4]; 4]>,
 }
 
+/// Precomputed tridiagonal factorization and Sherman-Morrison auxiliary vector
+/// for unit-spaced periodic cubic spline slopes on `n` knots.
+struct PeriodicSplineSolver {
+    n: usize,
+    /// `1.0 / diag[i]` after forward elimination.
+    inv_diag: Vec<f64>,
+    /// Multipliers `w[i] = 1.0 / diag[i - 1]` for `i = 1..n`.
+    w: Vec<f64>,
+    /// Solution to `T * qq = u` for Sherman-Morrison cyclic update.
+    qq: Vec<f64>,
+    /// `1.0 / (1.0 + qq[0] + qq[n - 1])`.
+    inv_denom: f64,
+}
+
+impl PeriodicSplineSolver {
+    fn new(n: usize) -> Self {
+        if n <= 2 {
+            return Self {
+                n,
+                inv_diag: Vec::new(),
+                w: Vec::new(),
+                qq: Vec::new(),
+                inv_denom: 0.0,
+            };
+        }
+        let mut diag = vec![4.0; n];
+        diag[0] = 3.0;
+        diag[n - 1] = 3.0;
+        let mut w = vec![0.0; n];
+        for i in 1..n {
+            let wi = 1.0 / diag[i - 1];
+            w[i] = wi;
+            diag[i] -= wi;
+        }
+        let inv_diag: Vec<f64> = diag.iter().map(|&d| 1.0 / d).collect();
+
+        // Solve T * qq = u where u = [1, 0, ..., 0, 1].
+        let mut qq = vec![0.0; n];
+        qq[0] = 1.0;
+        qq[n - 1] = 1.0;
+        for i in 1..n {
+            qq[i] -= w[i] * qq[i - 1];
+        }
+        qq[n - 1] *= inv_diag[n - 1];
+        for i in (0..n - 1).rev() {
+            qq[i] = (qq[i] - qq[i + 1]) * inv_diag[i];
+        }
+        let inv_denom = 1.0 / (1.0 + qq[0] + qq[n - 1]);
+
+        Self {
+            n,
+            inv_diag,
+            w,
+            qq,
+            inv_denom,
+        }
+    }
+
+    /// Solve periodic cubic spline slopes for `y` into `out` (both of length `n`),
+    /// reusing `out` as scratch space with zero allocations.
+    #[inline]
+    fn solve_into(&self, y: &[f64], out: &mut [f64]) {
+        let n = self.n;
+        if n <= 2 {
+            out[..n].fill(0.0);
+            return;
+        }
+        out[0] = 3.0 * (y[1] - y[n - 1]);
+        for i in 1..n - 1 {
+            out[i] = 3.0 * (y[i + 1] - y[i - 1]);
+        }
+        out[n - 1] = 3.0 * (y[0] - y[n - 2]);
+
+        for i in 1..n {
+            out[i] -= self.w[i] * out[i - 1];
+        }
+        out[n - 1] *= self.inv_diag[n - 1];
+        for i in (0..n - 1).rev() {
+            out[i] = (out[i] - out[i + 1]) * self.inv_diag[i];
+        }
+        let factor = (out[0] + out[n - 1]) * self.inv_denom;
+        for i in 0..n {
+            out[i] -= factor * self.qq[i];
+        }
+    }
+}
+
 impl CmapSpline {
     pub(crate) fn from_grid(grid: &CmapGrid) -> Self {
-        const HERMITE: [[f64; 4]; 4] = [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [-3.0, 3.0, -2.0, -1.0],
-            [2.0, -2.0, 1.0, 1.0],
-        ];
         let n = grid.resolution;
+        if n == 0 {
+            return Self {
+                resolution: 0,
+                inv_step: 0.0,
+                patches: Vec::new(),
+            };
+        }
         let f = &grid.values;
+        let solver = PeriodicSplineSolver::new(n);
+
+        let mut col = vec![0.0; n];
+        let mut slope_buf = vec![0.0; n];
 
         let mut f1 = vec![0.0; n * n];
         for j in 0..n {
-            let col: Vec<f64> = (0..n).map(|i| f[i * n + j]).collect();
-            for (i, d) in periodic_spline_slopes(&col).into_iter().enumerate() {
-                f1[i * n + j] = d;
+            for i in 0..n {
+                col[i] = f[i * n + j];
+            }
+            solver.solve_into(&col, &mut slope_buf);
+            for i in 0..n {
+                f1[i * n + j] = slope_buf[i];
             }
         }
+
         let mut f2 = vec![0.0; n * n];
         for i in 0..n {
             let row = &f[i * n..(i + 1) * n];
-            f2[i * n..(i + 1) * n].copy_from_slice(&periodic_spline_slopes(row));
+            solver.solve_into(row, &mut f2[i * n..(i + 1) * n]);
         }
+
         let mut f12 = vec![0.0; n * n];
         for i in 0..n {
             let row = &f1[i * n..(i + 1) * n];
-            f12[i * n..(i + 1) * n].copy_from_slice(&periodic_spline_slopes(row));
+            solver.solve_into(row, &mut f12[i * n..(i + 1) * n]);
         }
 
         let mut patches = Vec::with_capacity(n * n);
         for i in 0..n {
-            let ip = (i + 1) % n;
+            let ip = if i + 1 < n { i + 1 } else { 0 };
+            let row_i = i * n;
+            let row_ip = ip * n;
             for j in 0..n {
-                let jp = (j + 1) % n;
+                let jp = if j + 1 < n { j + 1 } else { 0 };
                 let g = [
-                    [f[i * n + j], f[i * n + jp], f2[i * n + j], f2[i * n + jp]],
+                    [f[row_i + j], f[row_i + jp], f2[row_i + j], f2[row_i + jp]],
                     [
-                        f[ip * n + j],
-                        f[ip * n + jp],
-                        f2[ip * n + j],
-                        f2[ip * n + jp],
+                        f[row_ip + j],
+                        f[row_ip + jp],
+                        f2[row_ip + j],
+                        f2[row_ip + jp],
                     ],
                     [
-                        f1[i * n + j],
-                        f1[i * n + jp],
-                        f12[i * n + j],
-                        f12[i * n + jp],
+                        f1[row_i + j],
+                        f1[row_i + jp],
+                        f12[row_i + j],
+                        f12[row_i + jp],
                     ],
                     [
-                        f1[ip * n + j],
-                        f1[ip * n + jp],
-                        f12[ip * n + j],
-                        f12[ip * n + jp],
+                        f1[row_ip + j],
+                        f1[row_ip + jp],
+                        f12[row_ip + j],
+                        f12[row_ip + jp],
                     ],
                 ];
+                // Unrolled H * g for Hermite basis matrix H = [[1,0,0,0],[0,0,1,0],[-3,3,-2,-1],[2,-2,1,1]].
                 let mut hg = [[0.0; 4]; 4];
-                for a in 0..4 {
-                    for b in 0..4 {
-                        for k in 0..4 {
-                            hg[a][b] += HERMITE[a][k] * g[k][b];
-                        }
-                    }
+                for b in 0..4 {
+                    let g0 = g[0][b];
+                    let g1 = g[1][b];
+                    let g2 = g[2][b];
+                    let g3 = g[3][b];
+                    hg[0][b] = g0;
+                    hg[1][b] = g2;
+                    hg[2][b] = 3.0 * (g1 - g0) - 2.0 * g2 - g3;
+                    hg[3][b] = 2.0 * (g0 - g1) + g2 + g3;
                 }
+                // Unrolled (H * g) * H^T.
                 let mut c = [[0.0; 4]; 4];
                 for a in 0..4 {
-                    for b in 0..4 {
-                        for k in 0..4 {
-                            c[a][b] += hg[a][k] * HERMITE[b][k];
-                        }
-                    }
+                    let h0 = hg[a][0];
+                    let h1 = hg[a][1];
+                    let h2 = hg[a][2];
+                    let h3 = hg[a][3];
+                    c[a][0] = h0;
+                    c[a][1] = h2;
+                    c[a][2] = 3.0 * (h1 - h0) - 2.0 * h2 - h3;
+                    c[a][3] = 2.0 * (h0 - h1) + h2 + h3;
                 }
                 patches.push(c);
             }
         }
         Self {
             resolution: n,
+            inv_step: n as f64 / std::f64::consts::TAU,
             patches,
         }
     }
@@ -304,9 +442,8 @@ impl CmapSpline {
         if n == 0 {
             return (0.0, 0.0, 0.0);
         }
-        let step = std::f64::consts::TAU / n as f64;
-        let s1 = ((phi + std::f64::consts::PI) / step).rem_euclid(n as f64);
-        let s2 = ((psi + std::f64::consts::PI) / step).rem_euclid(n as f64);
+        let s1 = ((phi + std::f64::consts::PI) * self.inv_step).rem_euclid(n as f64);
+        let s2 = ((psi + std::f64::consts::PI) * self.inv_step).rem_euclid(n as f64);
         let f1 = s1.floor();
         let f2 = s2.floor();
         let i = (f1 as usize) % n;
@@ -314,58 +451,24 @@ impl CmapSpline {
         let t1 = s1 - f1;
         let t2 = s2 - f2;
         let c = &self.patches[i * n + j];
-        let p1 = [1.0, t1, t1 * t1, t1 * t1 * t1];
-        let p2 = [1.0, t2, t2 * t2, t2 * t2 * t2];
-        let dp1 = [0.0, 1.0, 2.0 * t1, 3.0 * t1 * t1];
-        let dp2 = [0.0, 1.0, 2.0 * t2, 3.0 * t2 * t2];
-        let (mut e, mut de_dt1, mut de_dt2) = (0.0, 0.0, 0.0);
-        for a in 0..4 {
-            for b in 0..4 {
-                e += c[a][b] * p1[a] * p2[b];
-                de_dt1 += c[a][b] * dp1[a] * p2[b];
-                de_dt2 += c[a][b] * p1[a] * dp2[b];
-            }
-        }
-        (e, de_dt1 / step, de_dt2 / step)
-    }
-}
 
-/// First derivatives `S'(i)` at unit-spaced periodic knots (`y_{i+n} = y_i`),
-/// solving `m_{i-1} + 4 m_i + m_{i+1} = 3 (y_{i+1} - y_{i-1})` via Sherman-Morrison.
-fn periodic_spline_slopes(y: &[f64]) -> Vec<f64> {
-    let n = y.len();
-    if n <= 2 {
-        return vec![0.0; n];
+        // Horner evaluation along t2 for each t1 power, then along t1.
+        let r0 = ((c[0][3] * t2 + c[0][2]) * t2 + c[0][1]) * t2 + c[0][0];
+        let r1 = ((c[1][3] * t2 + c[1][2]) * t2 + c[1][1]) * t2 + c[1][0];
+        let r2 = ((c[2][3] * t2 + c[2][2]) * t2 + c[2][1]) * t2 + c[2][0];
+        let r3 = ((c[3][3] * t2 + c[3][2]) * t2 + c[3][1]) * t2 + c[3][0];
+
+        let dr0 = (3.0 * c[0][3] * t2 + 2.0 * c[0][2]) * t2 + c[0][1];
+        let dr1 = (3.0 * c[1][3] * t2 + 2.0 * c[1][2]) * t2 + c[1][1];
+        let dr2 = (3.0 * c[2][3] * t2 + 2.0 * c[2][2]) * t2 + c[2][1];
+        let dr3 = (3.0 * c[3][3] * t2 + 2.0 * c[3][2]) * t2 + c[3][1];
+
+        let e = ((r3 * t1 + r2) * t1 + r1) * t1 + r0;
+        let de_dt1 = (3.0 * r3 * t1 + 2.0 * r2) * t1 + r1;
+        let de_dt2 = ((dr3 * t1 + dr2) * t1 + dr1) * t1 + dr0;
+
+        (e, de_dt1 * self.inv_step, de_dt2 * self.inv_step)
     }
-    let rhs: Vec<f64> = (0..n)
-        .map(|i| 3.0 * (y[(i + 1) % n] - y[(i + n - 1) % n]))
-        .collect();
-    let solve_tridiag = |b: &[f64]| -> Vec<f64> {
-        let mut diag = vec![4.0; n];
-        diag[0] = 3.0;
-        diag[n - 1] = 3.0;
-        let mut x = b.to_vec();
-        for i in 1..n {
-            let w = 1.0 / diag[i - 1];
-            diag[i] -= w;
-            x[i] -= w * x[i - 1];
-        }
-        x[n - 1] /= diag[n - 1];
-        for i in (0..n - 1).rev() {
-            x[i] = (x[i] - x[i + 1]) / diag[i];
-        }
-        x
-    };
-    let mut u = vec![0.0; n];
-    u[0] = 1.0;
-    u[n - 1] = 1.0;
-    let yy = solve_tridiag(&rhs);
-    let qq = solve_tridiag(&u);
-    let factor = (yy[0] + yy[n - 1]) / (1.0 + qq[0] + qq[n - 1]);
-    yy.into_iter()
-        .zip(qq)
-        .map(|(yi, qi)| yi - factor * qi)
-        .collect()
 }
 
 /// CMAP backbone correction energy and forces.
