@@ -31,28 +31,44 @@ pub(crate) fn erfc_and_exp(x: f64) -> (f64, f64) {
     (poly * exp_mx2, exp_mx2)
 }
 
+/// Precomputed periodic box and Ewald scalar parameters for direct-space evaluation.
+#[derive(Clone, Copy)]
+struct DirectParams {
+    box_dims: [f64; 3],
+    inv_box: [f64; 3],
+    cutoff_sq: f64,
+    ewald_alpha: f64,
+    two_alpha_over_sqrt_pi: f64,
+}
+
+impl DirectParams {
+    fn new(box_dims: [f64; 3], cutoff: f64, ewald_alpha: f64) -> Self {
+        Self {
+            box_dims,
+            inv_box: [1.0 / box_dims[0], 1.0 / box_dims[1], 1.0 / box_dims[2]],
+            cutoff_sq: cutoff * cutoff,
+            ewald_alpha,
+            two_alpha_over_sqrt_pi: ewald_alpha * std::f64::consts::FRAC_2_SQRT_PI,
+        }
+    }
+}
+
 /// Evaluate a slice of pre-filtered `(u32, u32)` nonbonded pairs, accumulating
 /// forces into `forces` and returning `(vdw, elec_direct)`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn eval_direct_pairs(
     pairs: &[(u32, u32)],
     topology: &Topology,
     q: &[f64],
     positions: &[[f64; 3]],
     forces: &mut [[f64; 3]],
-    box_dims: &[f64; 3],
-    inv_box: &[f64; 3],
-    cutoff_sq: f64,
-    ewald_alpha: f64,
-    two_alpha_over_sqrt_pi: f64,
+    params: DirectParams,
 ) -> (f64, f64) {
-    let lx = box_dims[0];
-    let ly = box_dims[1];
-    let lz = box_dims[2];
-    let inv_lx = inv_box[0];
-    let inv_ly = inv_box[1];
-    let inv_lz = inv_box[2];
+    let [lx, ly, lz] = params.box_dims;
+    let [inv_lx, inv_ly, inv_lz] = params.inv_box;
+    let cutoff_sq = params.cutoff_sq;
+    let ewald_alpha = params.ewald_alpha;
+    let two_alpha_over_sqrt_pi = params.two_alpha_over_sqrt_pi;
 
     let mut vdw_energy = 0.0f64;
     let mut elec_energy = 0.0f64;
@@ -131,26 +147,13 @@ pub fn compute_direct_space_forces(
     ewald_alpha: f64,
     thread_forces: &mut Vec<Vec<[f64; 3]>>,
 ) -> (f64, f64) {
-    let cutoff_sq = neighbor_list.cutoff * neighbor_list.cutoff;
-    let two_alpha_over_sqrt_pi = ewald_alpha * std::f64::consts::FRAC_2_SQRT_PI;
-    let inv_box = [1.0 / box_dims[0], 1.0 / box_dims[1], 1.0 / box_dims[2]];
+    let params = DirectParams::new(*box_dims, neighbor_list.cutoff, ewald_alpha);
     let q = mm.scaled_charges();
     let pairs = &neighbor_list.pairs;
 
     let n_threads = rayon::current_num_threads();
     if pairs.len() < DIRECT_PAR_THRESHOLD || n_threads <= 1 {
-        return eval_direct_pairs(
-            pairs,
-            topology,
-            q,
-            positions,
-            forces,
-            box_dims,
-            &inv_box,
-            cutoff_sq,
-            ewald_alpha,
-            two_alpha_over_sqrt_pi,
-        );
+        return eval_direct_pairs(pairs, topology, q, positions, forces, params);
     }
 
     let n_atoms = positions.len();
@@ -171,18 +174,7 @@ pub fn compute_direct_space_forces(
         .zip(thread_forces[..n_chunks].par_iter_mut())
         .map(|(chunk, local_forces)| {
             local_forces.fill([0.0; 3]);
-            eval_direct_pairs(
-                chunk,
-                topology,
-                q,
-                positions,
-                local_forces,
-                box_dims,
-                &inv_box,
-                cutoff_sq,
-                ewald_alpha,
-                two_alpha_over_sqrt_pi,
-            )
+            eval_direct_pairs(chunk, topology, q, positions, local_forces, params)
         })
         .reduce(|| (0.0, 0.0), |(v1, e1), (v2, e2)| (v1 + v2, e1 + e2));
 
@@ -374,7 +366,7 @@ mod tests {
         );
 
         let alpha = 0.3;
-        let inv_box = [1.0 / box_dims[0], 1.0 / box_dims[1], 1.0 / box_dims[2]];
+        let params = DirectParams::new(box_dims, nlist.cutoff, alpha);
         let mut f_serial = vec![[0.0; 3]; positions.len()];
         let (vdw_s, elec_s) = eval_direct_pairs(
             &nlist.pairs,
@@ -382,11 +374,7 @@ mod tests {
             mm.scaled_charges(),
             &positions,
             &mut f_serial,
-            &box_dims,
-            &inv_box,
-            nlist.cutoff * nlist.cutoff,
-            alpha,
-            alpha * std::f64::consts::FRAC_2_SQRT_PI,
+            params,
         );
 
         let mut f_par = vec![[0.0; 3]; positions.len()];

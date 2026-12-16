@@ -4307,28 +4307,8 @@ impl PyMinimizeConfig {
             (None, None) => None,
         };
 
-        let method_enum = match method.map(|s| s.to_ascii_lowercase()).as_deref() {
-            None | Some("sd_cg") => {
-                if lbfgs_history.is_some() {
-                    return Err(PyValueError::new_err(
-                        "'lbfgs_history' is only valid when method='lbfgs'",
-                    ));
-                }
-                MinimizeMethod::SdCg
-            }
-            Some("lbfgs") => {
-                let history = lbfgs_history.unwrap_or(20);
-                if history == 0 {
-                    return Err(PyValueError::new_err("'lbfgs_history' must be >= 1"));
-                }
-                MinimizeMethod::Lbfgs { history }
-            }
-            Some(other) => {
-                return Err(PyValueError::new_err(format!(
-                    "Unknown minimization method '{other}' (expected 'sd_cg' or 'lbfgs')"
-                )));
-            }
-        };
+        let method_enum =
+            MinimizeMethod::from_name(method, lbfgs_history).map_err(PyValueError::new_err)?;
 
         let mut config = MinimizeConfig::default();
         if let Some(v) = max_cycles {
@@ -4413,17 +4393,11 @@ impl PyMinimizeConfig {
     }
     #[getter]
     fn method(&self) -> &'static str {
-        match self.inner.method {
-            MinimizeMethod::SdCg => "sd_cg",
-            MinimizeMethod::Lbfgs { .. } => "lbfgs",
-        }
+        self.inner.method.as_str()
     }
     #[getter]
     fn lbfgs_history(&self) -> Option<usize> {
-        match self.inner.method {
-            MinimizeMethod::SdCg => None,
-            MinimizeMethod::Lbfgs { history } => Some(history),
-        }
+        self.inner.method.lbfgs_history()
     }
 
     fn __repr__(&self) -> String {

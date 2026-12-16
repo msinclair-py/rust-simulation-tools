@@ -245,6 +245,27 @@ impl FftPlans {
     }
 }
 
+/// Transform all Y-pencils in an X-slab `[ny, nz_half]` in-place.
+#[inline]
+fn transform_y_pencils(
+    slab: &mut [Complex64],
+    ny: usize,
+    nz_half: usize,
+    plan_y: &dyn Fft<f64>,
+    col_y: &mut [Complex64],
+    scr_y: &mut [Complex64],
+) {
+    for iz in 0..nz_half {
+        for iy in 0..ny {
+            col_y[iy] = slab[iy * nz_half + iz];
+        }
+        plan_y.process_with_scratch(col_y, scr_y);
+        for iy in 0..ny {
+            slab[iy * nz_half + iz] = col_y[iy];
+        }
+    }
+}
+
 /// Execute the fused 3D R2C PME reciprocal convolution:
 ///
 /// 1. Parallel R2C along Z + forward C2C along Y per X-slab into `half_buf` `[nx, ny, nz_half]`.
@@ -301,15 +322,7 @@ fn pme_r2c_convolve(
                         )
                         .expect("realfft R2C failed");
                 }
-                for iz in 0..nz_half {
-                    for iy in 0..ny {
-                        col_y[iy] = slab[iy * nz_half + iz];
-                    }
-                    fft_y.process_with_scratch(col_y, scr_y);
-                    for iy in 0..ny {
-                        slab[iy * nz_half + iz] = col_y[iy];
-                    }
-                }
+                transform_y_pencils(slab, ny, nz_half, fft_y, col_y, scr_y);
             },
         );
     }
@@ -376,15 +389,7 @@ fn pme_r2c_convolve(
                 for yz in 0..ny_nzh {
                     slab[yz] = trans_ref[yz * nx + ix];
                 }
-                for iz in 0..nz_half {
-                    for iy in 0..ny {
-                        col_y[iy] = slab[iy * nz_half + iz];
-                    }
-                    ifft_y.process_with_scratch(col_y, scr_y);
-                    for iy in 0..ny {
-                        slab[iy * nz_half + iz] = col_y[iy];
-                    }
-                }
+                transform_y_pencils(slab, ny, nz_half, ifft_y, col_y, scr_y);
                 for iy in 0..ny {
                     let z_in = &mut slab[iy * nz_half..(iy + 1) * nz_half];
                     // Enforce real DC & Nyquist (guards against ~1e-16 FP noise for realfft C2R).
@@ -1241,7 +1246,7 @@ mod tests {
 
             let rel_e = (e_r2c - e_c2c).abs() / e_c2c.abs().max(1.0);
             assert!(
-                rel_e < 1e-14,
+                rel_e <= 1e-14,
                 "R2C vs C2C energy mismatch for {dims:?}: rel={rel_e:.3e}"
             );
             let max_diff = out_r2c
@@ -1251,7 +1256,7 @@ mod tests {
                 .fold(0.0f64, f64::max);
             let max_val = out_c2c.iter().map(|v| v.abs()).fold(1.0f64, f64::max);
             assert!(
-                max_diff / max_val < 1e-14,
+                max_diff / max_val <= 1e-15,
                 "R2C vs C2C grid mismatch for {dims:?}: max_rel={:.3e}",
                 max_diff / max_val
             );

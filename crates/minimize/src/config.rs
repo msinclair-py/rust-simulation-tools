@@ -24,6 +24,50 @@ pub enum MinimizeMethod {
     },
 }
 
+impl MinimizeMethod {
+    /// Default number of `(s, y)` curvature pairs retained by L-BFGS.
+    pub const DEFAULT_LBFGS_HISTORY: usize = 20;
+
+    /// Parse a minimization method name (`"sd_cg"` or `"lbfgs"`, case-insensitive)
+    /// and optional `lbfgs_history` depth.
+    pub fn from_name(method: Option<&str>, lbfgs_history: Option<usize>) -> Result<Self, String> {
+        match method.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("sd_cg") => {
+                if lbfgs_history.is_some() {
+                    return Err("'lbfgs_history' is only valid when method='lbfgs'".to_string());
+                }
+                Ok(Self::SdCg)
+            }
+            Some("lbfgs") => {
+                let history = lbfgs_history.unwrap_or(Self::DEFAULT_LBFGS_HISTORY);
+                if history == 0 {
+                    return Err("'lbfgs_history' must be >= 1".to_string());
+                }
+                Ok(Self::Lbfgs { history })
+            }
+            Some(other) => Err(format!(
+                "Unknown minimization method '{other}' (expected 'sd_cg' or 'lbfgs')"
+            )),
+        }
+    }
+
+    /// Canonical string name of the minimization method (`"sd_cg"` or `"lbfgs"`).
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::SdCg => "sd_cg",
+            Self::Lbfgs { .. } => "lbfgs",
+        }
+    }
+
+    /// Configured L-BFGS history depth, or `None` for [`Self::SdCg`].
+    pub const fn lbfgs_history(&self) -> Option<usize> {
+        match self {
+            Self::SdCg => None,
+            Self::Lbfgs { history } => Some(*history),
+        }
+    }
+}
+
 /// Configuration for energy minimization.
 ///
 /// All length quantities are in Angstroms and energy quantities in kcal/mol
@@ -135,5 +179,30 @@ mod tests {
         assert_eq!(cfg2.max_cycles, cfg.max_cycles);
         // Debug should not panic.
         let _ = format!("{:?}", cfg);
+    }
+
+    #[test]
+    fn method_from_name_parses_and_validates() {
+        assert_eq!(
+            MinimizeMethod::from_name(None, None).unwrap(),
+            MinimizeMethod::SdCg
+        );
+        assert_eq!(
+            MinimizeMethod::from_name(Some("SD_CG"), None).unwrap(),
+            MinimizeMethod::SdCg
+        );
+        assert_eq!(
+            MinimizeMethod::from_name(Some("lbfgs"), None).unwrap(),
+            MinimizeMethod::Lbfgs {
+                history: MinimizeMethod::DEFAULT_LBFGS_HISTORY
+            }
+        );
+        assert_eq!(
+            MinimizeMethod::from_name(Some("LBFGS"), Some(10)).unwrap(),
+            MinimizeMethod::Lbfgs { history: 10 }
+        );
+        assert!(MinimizeMethod::from_name(Some("sd_cg"), Some(10)).is_err());
+        assert!(MinimizeMethod::from_name(Some("lbfgs"), Some(0)).is_err());
+        assert!(MinimizeMethod::from_name(Some("newton"), None).is_err());
     }
 }

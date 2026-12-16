@@ -491,6 +491,13 @@ fn wolfe_line_search(
     }
 }
 
+/// One `(s, y, rho)` curvature pair stored in the L-BFGS history ring buffer.
+struct CurvaturePair {
+    s: Vec<[f64; 3]>,
+    y: Vec<[f64; 3]>,
+    rho: f64,
+}
+
 /// Phase 2b: Two-loop L-BFGS with Armijo backtracking and a `0.25 Å` per-atom step cap.
 ///
 /// Evaluates forces through [`eval_projected_forces`] and zeroes virtual-site
@@ -515,9 +522,7 @@ fn run_lbfgs_phase(
     let n_atoms = coords.len();
     let m_max = history.max(1);
 
-    let mut s_hist: VecDeque<Vec<[f64; 3]>> = VecDeque::with_capacity(m_max);
-    let mut y_hist: VecDeque<Vec<[f64; 3]>> = VecDeque::with_capacity(m_max);
-    let mut rho_hist: VecDeque<f64> = VecDeque::with_capacity(m_max);
+    let mut pairs: VecDeque<CurvaturePair> = VecDeque::with_capacity(m_max);
     let mut dir = vec![[0.0f64; 3]; n_atoms];
     let mut q_vec = vec![[0.0f64; 3]; n_atoms];
     let mut alphas = vec![0.0f64; m_max];
@@ -535,21 +540,21 @@ fn run_lbfgs_phase(
 
         // Two-loop L-BFGS recursion: g = -forces, dir = -H * g = H * forces.
         q_vec.copy_from_slice(forces);
-        let m = s_hist.len();
+        let m = pairs.len();
         for i in (0..m).rev() {
-            let a = rho_hist[i] * forces_dot(&s_hist[i], &q_vec);
+            let p = &pairs[i];
+            let a = p.rho * forces_dot(&p.s, &q_vec);
             alphas[i] = a;
-            let yi = &y_hist[i];
             for j in 0..n_atoms {
-                q_vec[j][0] -= a * yi[j][0];
-                q_vec[j][1] -= a * yi[j][1];
-                q_vec[j][2] -= a * yi[j][2];
+                q_vec[j][0] -= a * p.y[j][0];
+                q_vec[j][1] -= a * p.y[j][1];
+                q_vec[j][2] -= a * p.y[j][2];
             }
         }
 
-        let gamma = if m > 0 {
-            let yy = forces_dot(&y_hist[m - 1], &y_hist[m - 1]);
-            let sy = forces_dot(&s_hist[m - 1], &y_hist[m - 1]);
+        let gamma = if let Some(last) = pairs.back() {
+            let yy = forces_dot(&last.y, &last.y);
+            let sy = forces_dot(&last.s, &last.y);
             if yy > 1e-30 && sy > 0.0 {
                 sy / yy
             } else {
@@ -566,23 +571,20 @@ fn run_lbfgs_phase(
             dir[j][2] = gamma * q_vec[j][2];
         }
 
-        for i in 0..m {
-            let beta = rho_hist[i] * forces_dot(&y_hist[i], &dir);
+        for (i, p) in pairs.iter().enumerate() {
+            let beta = p.rho * forces_dot(&p.y, &dir);
             let diff = alphas[i] - beta;
-            let si = &s_hist[i];
             for j in 0..n_atoms {
-                dir[j][0] += diff * si[j][0];
-                dir[j][1] += diff * si[j][1];
-                dir[j][2] += diff * si[j][2];
+                dir[j][0] += diff * p.s[j][0];
+                dir[j][1] += diff * p.s[j][1];
+                dir[j][2] += diff * p.s[j][2];
             }
         }
 
         // Ensure descent: g . dir = -forces . dir < 0  <=>  forces . dir > 0.
         let mut f_dot_d = forces_dot(forces, &dir);
         if !f_dot_d.is_finite() || f_dot_d <= 0.0 {
-            s_hist.clear();
-            y_hist.clear();
-            rho_hist.clear();
+            pairs.clear();
             let fnrm = forces_norm(forces);
             if !fnrm.is_finite() || fnrm < 1e-30 {
                 break;
@@ -626,41 +628,36 @@ fn run_lbfgs_phase(
             *cycle += 1;
 
             if e_new.is_finite() && e_new <= *energy - WOLFE_C1 * alpha * f_dot_d {
-                // Reuse evicted history buffers when full to avoid per-step allocations.
-                let mut s = if s_hist.len() == m_max {
-                    s_hist.pop_front().unwrap()
+                // Reuse evicted history pair buffers when full to avoid per-step allocations.
+                let mut pair = if pairs.len() == m_max {
+                    pairs.pop_front().unwrap()
                 } else {
-                    vec![[0.0f64; 3]; n_atoms]
+                    CurvaturePair {
+                        s: vec![[0.0f64; 3]; n_atoms],
+                        y: vec![[0.0f64; 3]; n_atoms],
+                        rho: 0.0,
+                    }
                 };
-                let mut y = if y_hist.len() == m_max {
-                    y_hist.pop_front().unwrap()
-                } else {
-                    vec![[0.0f64; 3]; n_atoms]
-                };
-                if rho_hist.len() == m_max {
-                    rho_hist.pop_front();
-                }
 
                 for i in 0..n_atoms {
-                    s[i][0] = trial_coords[i][0] - coords[i][0];
-                    s[i][1] = trial_coords[i][1] - coords[i][1];
-                    s[i][2] = trial_coords[i][2] - coords[i][2];
-                    y[i][0] = forces[i][0] - trial_forces[i][0];
-                    y[i][1] = forces[i][1] - trial_forces[i][1];
-                    y[i][2] = forces[i][2] - trial_forces[i][2];
+                    pair.s[i][0] = trial_coords[i][0] - coords[i][0];
+                    pair.s[i][1] = trial_coords[i][1] - coords[i][1];
+                    pair.s[i][2] = trial_coords[i][2] - coords[i][2];
+                    pair.y[i][0] = forces[i][0] - trial_forces[i][0];
+                    pair.y[i][1] = forces[i][1] - trial_forces[i][1];
+                    pair.y[i][2] = forces[i][2] - trial_forces[i][2];
                 }
                 // Zero virtual-site components in (s, y) so L-BFGS curvature stays
                 // strictly in the independent DOF subspace.
                 for w in extra_points {
-                    s[w.ep] = [0.0; 3];
-                    y[w.ep] = [0.0; 3];
+                    pair.s[w.ep] = [0.0; 3];
+                    pair.y[w.ep] = [0.0; 3];
                 }
 
-                let sy = forces_dot(&s, &y);
+                let sy = forces_dot(&pair.s, &pair.y);
                 if sy.is_finite() && sy > 1e-14 {
-                    s_hist.push_back(s);
-                    y_hist.push_back(y);
-                    rho_hist.push_back(1.0 / sy);
+                    pair.rho = 1.0 / sy;
+                    pairs.push_back(pair);
                 }
 
                 std::mem::swap(coords, trial_coords);
@@ -674,12 +671,10 @@ fn run_lbfgs_phase(
         }
 
         if !accepted {
-            if s_hist.is_empty() {
+            if pairs.is_empty() {
                 break;
             }
-            s_hist.clear();
-            y_hist.clear();
-            rho_hist.clear();
+            pairs.clear();
         }
 
         if *cycle / 100 > last_log_bucket {
