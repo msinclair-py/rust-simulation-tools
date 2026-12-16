@@ -83,10 +83,25 @@ impl RotatedTei {
         }
     }
 
+    /// Visit every unordered atom pair `(i, j)` with `i < j`, passing `(i, j, npa, npb, w_ij)`.
+    /// Encapsulates the triangular `pair_offsets` layout so callers never track `pair_idx`.
     #[inline]
-    pub(crate) fn pair_block(&self, pair_idx: usize, npa: usize, npb: usize) -> &[f64] {
-        let start = self.pair_offsets[pair_idx];
-        &self.data[start..start + npa * npb]
+    pub(crate) fn for_each_pair(
+        &self,
+        mol: &Am1Molecule,
+        mut visit: impl FnMut(usize, usize, usize, usize, &[f64]),
+    ) {
+        let mut pair_idx = 0usize;
+        for i in 0..self.n_atoms {
+            let npa = n_orbital_pairs(mol.atoms[i].params.n_orbitals as usize);
+            for j in (i + 1)..self.n_atoms {
+                let npb = n_orbital_pairs(mol.atoms[j].params.n_orbitals as usize);
+                let start = self.pair_offsets[pair_idx];
+                let w = &self.data[start..start + npa * npb];
+                pair_idx += 1;
+                visit(i, j, npa, npb, w);
+            }
+        }
     }
 }
 
@@ -199,62 +214,54 @@ pub(crate) fn build_fock_into(
     }
 
     // Two-center Coulomb & Exchange for unordered pairs i < j
-    let mut pair_idx = 0usize;
-    for i in 0..rtei.n_atoms {
+    rtei.for_each_pair(mol, |i, j, npa, npb, w| {
         let offi = mol.atoms[i].basis_offset;
         let ni = mol.atoms[i].params.n_orbitals as usize;
-        let npa = n_orbital_pairs(ni);
+        let offj = mol.atoms[j].basis_offset;
+        let nj = mol.atoms[j].params.n_orbitals as usize;
         let pi_vec = scratch.p_vecs[i];
+        let pj_vec = scratch.p_vecs[j];
 
-        for j in (i + 1)..rtei.n_atoms {
-            let offj = mol.atoms[j].basis_offset;
-            let nj = mol.atoms[j].params.n_orbitals as usize;
-            let npb = n_orbital_pairs(nj);
-            let pj_vec = scratch.p_vecs[j];
-            let w = rtei.pair_block(pair_idx, npa, npb);
-            pair_idx += 1;
-
-            // Two-center Coulomb (both i and j in one pass over w)
-            for pa in 0..npa {
-                let w_row = &w[pa * npb..(pa + 1) * npb];
-                let mut sum_i = 0.0;
-                let pi_pa = pi_vec[pa];
-                for pb in 0..npb {
-                    let w_ab = w_row[pb];
-                    sum_i += w_ab * pj_vec[pb];
-                    scratch.g_coul[j][pb] += w_ab * pi_pa;
-                }
-                scratch.g_coul[i][pa] += sum_i;
+        // Two-center Coulomb (both i and j in one pass over w)
+        for pa in 0..npa {
+            let w_row = &w[pa * npb..(pa + 1) * npb];
+            let mut sum_i = 0.0;
+            let pi_pa = pi_vec[pa];
+            for pb in 0..npb {
+                let w_ab = w_row[pb];
+                sum_i += w_ab * pj_vec[pb];
+                scratch.g_coul[j][pb] += w_ab * pi_pa;
             }
+            scratch.g_coul[i][pa] += sum_i;
+        }
 
-            // Two-center Exchange: F(gmu, glam) -= 0.5 * sum_{nu,sig} P(gnu, gsig) * W[pair(mu,nu), pair(lam,sig)]
-            if ni == 1 && nj == 1 {
-                let v = -0.5 * density[(offi, offj)] * w[0];
-                f[(offi, offj)] += v;
-                f[(offj, offi)] += v;
-            } else {
-                for mu in 0..ni {
-                    let gmu = offi + mu;
-                    for lam in 0..nj {
-                        let glam = offj + lam;
-                        let mut ex = 0.0;
-                        for nu in 0..ni {
-                            let pa = PAIR_IDX[mu][nu];
-                            let w_row = &w[pa * npb..(pa + 1) * npb];
-                            let gnu = offi + nu;
-                            for sig in 0..nj {
-                                let pb = PAIR_IDX[lam][sig];
-                                ex += density[(gnu, offj + sig)] * w_row[pb];
-                            }
+        // Two-center Exchange: F(gmu, glam) -= 0.5 * sum_{nu,sig} P(gnu, gsig) * W[pair(mu,nu), pair(lam,sig)]
+        if ni == 1 && nj == 1 {
+            let v = -0.5 * density[(offi, offj)] * w[0];
+            f[(offi, offj)] += v;
+            f[(offj, offi)] += v;
+        } else {
+            for mu in 0..ni {
+                let gmu = offi + mu;
+                for lam in 0..nj {
+                    let glam = offj + lam;
+                    let mut ex = 0.0;
+                    for nu in 0..ni {
+                        let pa = PAIR_IDX[mu][nu];
+                        let w_row = &w[pa * npb..(pa + 1) * npb];
+                        let gnu = offi + nu;
+                        for sig in 0..nj {
+                            let pb = PAIR_IDX[lam][sig];
+                            ex += density[(gnu, offj + sig)] * w_row[pb];
                         }
-                        let v = -0.5 * ex;
-                        f[(gmu, glam)] += v;
-                        f[(glam, gmu)] += v;
                     }
+                    let v = -0.5 * ex;
+                    f[(gmu, glam)] += v;
+                    f[(glam, gmu)] += v;
                 }
             }
         }
-    }
+    });
 
     // Scatter accumulated two-center Coulomb back into F
     for (a_idx, atom) in mol.atoms.iter().enumerate() {

@@ -131,6 +131,11 @@ impl DiisState {
         self.errors.push(error);
     }
 
+    /// Most recently pushed un-extrapolated Fock matrix `F(P_old)`, if any.
+    fn last_fock(&self) -> Option<&Mat<f64>> {
+        self.focks.last()
+    }
+
     /// Extrapolate the Fock matrix directly into `out` if at least 2 vectors are stored.
     fn extrapolate_into(&self, out: &mut Mat<f64>) -> bool {
         let m = self.focks.len();
@@ -320,13 +325,21 @@ pub(crate) fn run_scf_with_guess(
         }
     }
 
-    // Compute final electronic energy with 1 Fock build; reuse orbital energies from
-    // the converged iteration's eigendecomposition (skipping redundant diagonalization).
-    build_fock_into(mol, &h_core, &density, &rtei, &mut fock_scratch, &mut fock);
+    // Compute final electronic energy without a redundant post-convergence Fock build or
+    // diagonalization: on a converged iteration, `F(old_density)` is already available
+    // (either as `diis.last_fock()` or `fock` during damping), and by variationality
+    // E_elec(old_density) agrees with E_elec(density) to O(rms_change^2).
+    let (e_density, e_fock): (&Mat<f64>, &Mat<f64>) = if converged {
+        let f_of_old = diis.last_fock().unwrap_or(&fock);
+        (&old_density, f_of_old)
+    } else {
+        build_fock_into(mol, &h_core, &density, &rtei, &mut fock_scratch, &mut fock);
+        (&density, &fock)
+    };
     let mut electronic_energy = 0.0;
     for j in 0..n {
         for i in 0..n {
-            electronic_energy += density[(i, j)] * (h_core[(i, j)] + fock[(i, j)]);
+            electronic_energy += e_density[(i, j)] * (h_core[(i, j)] + e_fock[(i, j)]);
         }
     }
     electronic_energy *= 0.5;
