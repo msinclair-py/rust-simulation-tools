@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+faer = "0.24"
 nalgebra = "0.35"
 
 [dev-dependencies]

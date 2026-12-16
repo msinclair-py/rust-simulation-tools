@@ -2,15 +2,24 @@
 //!
 //! Iterative solution: build Fock matrix, diagonalize, fill orbitals,
 //! build new density matrix, check convergence. Uses simple damping
-//! for initial iterations, then switches to DIIS.
+//! for initial cold-start iterations, then switches to DIIS.
+//!
+//! Internally uses pure-Rust `faer` (`Par::Seq`) with preallocated
+//! `MemBuffer` scratch space for blocked symmetric eigendecomposition
+//! and GEMM density/commutator builds, converting back to
+//! `nalgebra::DMatrix<f64>` only at the public `Am1Result` boundary.
 
-use crate::fock::build_fock_matrix;
+use crate::fock::{build_fock_into, FockScratch, RotatedTei};
 use crate::hamiltonian::build_core_hamiltonian;
 use crate::molecule::Am1Molecule;
 use crate::nuclear::compute_nuclear_repulsion;
 use crate::overlap::compute_overlap_matrix;
-use crate::two_electron::compute_two_electron_integrals;
-use nalgebra::{DMatrix, DVector, SymmetricEigen};
+use faer::diag::Diag;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::evd::{self_adjoint_evd, self_adjoint_evd_scratch, ComputeEigenvectors};
+use faer::linalg::matmul::matmul;
+use faer::{Accum, Mat, Par};
+use nalgebra::{DMatrix, DVector};
 
 /// SCF configuration.
 #[derive(Debug, Clone)]
@@ -64,6 +73,109 @@ pub struct Am1Result {
     pub density: DMatrix<f64>,
 }
 
+/// Incremental DIIS history storing Fock/commutator matrices and the cached
+/// error inner-product matrix `B(i, j) = Tr(e_i^T e_j)`.
+struct DiisState {
+    max_size: usize,
+    focks: Vec<Mat<f64>>,
+    errors: Vec<Mat<f64>>,
+    b_cache: Vec<Vec<f64>>,
+}
+
+impl DiisState {
+    fn new(max_size: usize) -> Self {
+        Self {
+            max_size: max_size.max(1),
+            focks: Vec::with_capacity(max_size.max(1)),
+            errors: Vec::with_capacity(max_size.max(1)),
+            b_cache: Vec::with_capacity(max_size.max(1)),
+        }
+    }
+
+    /// Inner product of two skew-symmetric commutator matrices:
+    /// `sum_{r, c} a[r, c] * b[r, c] = 2 * sum_{c} sum_{r < c} a[r, c] * b[r, c]`.
+    #[inline]
+    fn skew_dot(a: &Mat<f64>, b: &Mat<f64>) -> f64 {
+        let n = a.nrows();
+        let mut sum = 0.0;
+        for c in 1..n {
+            for r in 0..c {
+                sum += a[(r, c)] * b[(r, c)];
+            }
+        }
+        2.0 * sum
+    }
+
+    /// Push a new `(fock, error)` pair and incrementally update `b_cache`.
+    fn push(&mut self, fock: Mat<f64>, error: Mat<f64>) {
+        if self.focks.len() >= self.max_size {
+            self.focks.remove(0);
+            self.errors.remove(0);
+            self.b_cache.remove(0);
+            for row in &mut self.b_cache {
+                row.remove(0);
+            }
+        }
+
+        let old_m = self.errors.len();
+        let mut new_row = Vec::with_capacity(old_m + 1);
+        for i in 0..old_m {
+            let d = Self::skew_dot(&self.errors[i], &error);
+            self.b_cache[i].push(d);
+            new_row.push(d);
+        }
+        new_row.push(Self::skew_dot(&error, &error));
+        self.b_cache.push(new_row);
+
+        self.focks.push(fock);
+        self.errors.push(error);
+    }
+
+    /// Most recently pushed un-extrapolated Fock matrix `F(P_old)`, if any.
+    fn last_fock(&self) -> Option<&Mat<f64>> {
+        self.focks.last()
+    }
+
+    /// Extrapolate the Fock matrix directly into `out` if at least 2 vectors are stored.
+    fn extrapolate_into(&self, out: &mut Mat<f64>) -> bool {
+        let m = self.focks.len();
+        if m < 2 {
+            return false;
+        }
+        let dim = m + 1;
+        let mut b = DMatrix::<f64>::zeros(dim, dim);
+        for i in 0..m {
+            for j in 0..m {
+                b[(i, j)] = self.b_cache[i][j];
+            }
+            b[(i, m)] = -1.0;
+            b[(m, i)] = -1.0;
+        }
+        let mut rhs = DVector::<f64>::zeros(dim);
+        rhs[m] = -1.0;
+        let Some(coeffs) = b.lu().solve(&rhs) else {
+            return false;
+        };
+
+        let n = out.nrows();
+        for c in 0..n {
+            for r in 0..n {
+                out[(r, c)] = 0.0;
+            }
+        }
+        for k in 0..m {
+            let ck = coeffs[k];
+            let fk = &self.focks[k];
+            for c in 0..n {
+                for r in 0..n {
+                    out[(r, c)] += ck * fk[(r, c)];
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Run the SCF procedure.
 pub fn run_scf(mol: &Am1Molecule, config: &ScfConfig) -> Result<Am1Result, String> {
     run_scf_with_guess(mol, config, None)
@@ -91,26 +203,48 @@ pub(crate) fn run_scf_with_guess(
         ));
     }
 
-    // Compute overlap matrix
+    // Compute overlap matrix, pre-rotated TEIs (i < j), and core Hamiltonian
     let overlap = compute_overlap_matrix(mol);
-
-    // Compute two-electron integrals
-    let tei = compute_two_electron_integrals(mol);
-
-    // Build core Hamiltonian
-    let h_core = build_core_hamiltonian(mol, &overlap, &tei);
+    let rtei = RotatedTei::build(mol);
+    let h_core = build_core_hamiltonian(mol, &overlap, &rtei);
 
     // Initial guess: warm-start density if provided and compatible, otherwise
     // diagonal neutral-atom density matrix (standard MOPAC/SQM guess).
-    let mut density = match initial_density {
-        Some(d) if d.nrows() == n && d.ncols() == n => d.clone(),
-        _ => build_initial_density(mol),
+    let is_warm_start = matches!(initial_density, Some(d) if d.nrows() == n && d.ncols() == n);
+    let mut density = if is_warm_start {
+        let d = initial_density.unwrap();
+        let mut mat = Mat::<f64>::zeros(n, n);
+        for j in 0..n {
+            for i in 0..n {
+                mat[(i, j)] = d[(i, j)];
+            }
+        }
+        mat
+    } else {
+        build_initial_density(mol)
     };
     let mut old_density = density.clone();
+    let mut fock = Mat::<f64>::zeros(n, n);
+    let mut fd_buf = Mat::<f64>::zeros(n, n);
 
-    // DIIS storage
-    let mut diis_focks: Vec<DMatrix<f64>> = Vec::new();
-    let mut diis_errors: Vec<DMatrix<f64>> = Vec::new();
+    // Preallocated scratch buffers for Fock construction and faer EVD
+    let mut fock_scratch = FockScratch::new(mol.atoms.len());
+
+    let mut evals = Diag::<f64>::zeros(n);
+    let mut evecs = Mat::<f64>::zeros(n, n);
+    let evd_params = Default::default();
+    let evd_scratch =
+        self_adjoint_evd_scratch::<f64>(n, ComputeEigenvectors::Yes, Par::Seq, evd_params);
+    let mut evd_mem = MemBuffer::new(evd_scratch);
+
+    // Disable damping on warm-started SCF (avoids retarding convergence & wasting Fock builds)
+    let eff_damping_iters = if is_warm_start {
+        0
+    } else {
+        config.damping_iters
+    };
+
+    let mut diis = DiisState::new(config.diis_size);
 
     let mut converged = false;
     let mut n_iter = 0;
@@ -119,52 +253,66 @@ pub(crate) fn run_scf_with_guess(
     for iter in 0..config.max_iter {
         n_iter = iter + 1;
 
-        // Build Fock matrix
-        let mut fock = build_fock_matrix(mol, &h_core, &density, &tei);
-
-        // Compute error vector for DIIS: e = F*D - D*F (commutator)
-        let error = &fock * &density - &density * &fock;
-
-        // Apply damping for initial iterations
-        if iter < config.damping_iters {
+        if iter < eff_damping_iters && iter > 0 {
             let alpha = config.damping_factor;
-            for i in 0..n {
-                for j in 0..n {
-                    density[(i, j)] = (1.0 - alpha) * density[(i, j)] + alpha * old_density[(i, j)];
-                }
-            }
-            // Rebuild Fock with damped density
-            fock = build_fock_matrix(mol, &h_core, &density, &tei);
-        } else {
-            // DIIS extrapolation
-            diis_focks.push(fock.clone());
-            diis_errors.push(error);
-
-            if diis_focks.len() > config.diis_size {
-                diis_focks.remove(0);
-                diis_errors.remove(0);
-            }
-
-            if diis_focks.len() >= 2 {
-                if let Some(extrapolated) = diis_extrapolate(&diis_focks, &diis_errors) {
-                    fock = extrapolated;
+            let om_alpha = 1.0 - alpha;
+            for j in 0..n {
+                for i in 0..n {
+                    density[(i, j)] = om_alpha * density[(i, j)] + alpha * old_density[(i, j)];
                 }
             }
         }
 
-        // Diagonalize Fock matrix
-        let f_sym = symmetrize(&fock);
-        let eigen = SymmetricEigen::new(f_sym);
-        let coeffs = sort_eigenvectors(&eigen.eigenvalues, &eigen.eigenvectors);
+        build_fock_into(mol, &h_core, &density, &rtei, &mut fock_scratch, &mut fock);
 
-        // Build new density matrix
-        old_density = density.clone();
-        density = build_density(&coeffs, n_occ, n);
+        if iter >= eff_damping_iters {
+            // Single-matmul commutator: F*D - D*F = M - M^T since F and D are symmetric
+            matmul(
+                fd_buf.as_mut(),
+                Accum::Replace,
+                fock.as_ref(),
+                density.as_ref(),
+                1.0,
+                Par::Seq,
+            );
+            let mut error = Mat::<f64>::zeros(n, n);
+            for j in 0..n {
+                for i in 0..n {
+                    error[(i, j)] = fd_buf[(i, j)] - fd_buf[(j, i)];
+                }
+            }
+
+            diis.push(fock.clone(), error);
+            diis.extrapolate_into(&mut fock);
+        }
+
+        // Diagonalize symmetric Fock matrix with faer (eigenvalues sorted ascending)
+        self_adjoint_evd(
+            fock.as_ref(),
+            evals.as_mut(),
+            Some(evecs.as_mut()),
+            Par::Seq,
+            MemStack::new(&mut evd_mem),
+            evd_params,
+        )
+        .map_err(|_| "faer self_adjoint_eigen failed".to_string())?;
+
+        // Build new density matrix: P = 2 * C_occ * C_occ^T via faer GEMM
+        let u_occ = evecs.as_ref().subcols(0, n_occ);
+        std::mem::swap(&mut old_density, &mut density);
+        matmul(
+            density.as_mut(),
+            Accum::Replace,
+            u_occ,
+            u_occ.transpose(),
+            2.0,
+            Par::Seq,
+        );
 
         // Check convergence
         let mut rms = 0.0;
-        for i in 0..n {
-            for j in 0..n {
+        for j in 0..n {
+            for i in 0..n {
                 let diff = density[(i, j)] - old_density[(i, j)];
                 rms += diff * diff;
             }
@@ -177,22 +325,37 @@ pub(crate) fn run_scf_with_guess(
         }
     }
 
-    // Compute final energies
-    let fock_final = build_fock_matrix(mol, &h_core, &density, &tei);
-    let electronic_energy = compute_electronic_energy(&density, &h_core, &fock_final);
+    // Compute final electronic energy without a redundant post-convergence Fock build or
+    // diagonalization: on a converged iteration, `F(old_density)` is already available
+    // (either as `diis.last_fock()` or `fock` during damping), and by variationality
+    // E_elec(old_density) agrees with E_elec(density) to O(rms_change^2).
+    let (e_density, e_fock): (&Mat<f64>, &Mat<f64>) = if converged {
+        let f_of_old = diis.last_fock().unwrap_or(&fock);
+        (&old_density, f_of_old)
+    } else {
+        build_fock_into(mol, &h_core, &density, &rtei, &mut fock_scratch, &mut fock);
+        (&density, &fock)
+    };
+    let mut electronic_energy = 0.0;
+    for j in 0..n {
+        for i in 0..n {
+            electronic_energy += e_density[(i, j)] * (h_core[(i, j)] + e_fock[(i, j)]);
+        }
+    }
+    electronic_energy *= 0.5;
     let nuclear_repulsion = compute_nuclear_repulsion(mol);
     let total_energy = electronic_energy + nuclear_repulsion;
-
-    // Heat of formation
     let heat_of_formation = compute_heat_of_formation(mol, total_energy);
 
-    // Mulliken charges (trivial in NDDO since S=I on-site)
-    let charges = crate::charges::compute_mulliken_charges(mol, &density);
-
-    // Orbital energies from final diagonalization
-    let f_sym = symmetrize(&fock_final);
-    let eigen = SymmetricEigen::new(f_sym);
-    let (sorted_evals, _) = sort_eigen(&eigen.eigenvalues, &eigen.eigenvectors);
+    // Convert final density to DMatrix<f64> to preserve public Am1Result API
+    let mut density_na = DMatrix::<f64>::zeros(n, n);
+    for j in 0..n {
+        for i in 0..n {
+            density_na[(i, j)] = density[(i, j)];
+        }
+    }
+    let charges = crate::charges::compute_mulliken_charges(mol, &density_na);
+    let orbital_energies = (0..n).map(|i| evals[i]).collect();
 
     Ok(Am1Result {
         total_energy,
@@ -200,11 +363,11 @@ pub(crate) fn run_scf_with_guess(
         nuclear_repulsion,
         heat_of_formation,
         charges,
-        orbital_energies: sorted_evals,
+        orbital_energies,
         converged,
         n_iterations: n_iter,
         rms_density_change: rms_change,
-        density,
+        density: density_na,
     })
 }
 
@@ -213,10 +376,10 @@ pub(crate) fn run_scf_with_guess(
 /// Each atom starts neutral (`Z_core / n_orb` on each of its basis diagonals),
 /// with any net molecular charge distributed uniformly across basis functions
 /// so that `Tr(P) = 2 * n_occ`.
-fn build_initial_density(mol: &Am1Molecule) -> DMatrix<f64> {
+fn build_initial_density(mol: &Am1Molecule) -> Mat<f64> {
     let n = mol.n_basis;
     let charge_per_orb = (mol.charge as f64) / (n as f64);
-    let mut p = DMatrix::zeros(n, n);
+    let mut p = Mat::<f64>::zeros(n, n);
     for atom in &mol.atoms {
         let n_orb = atom.params.n_orbitals as usize;
         let diag = (atom.params.core_charge as f64) / (n_orb as f64) - charge_per_orb;
@@ -226,33 +389,6 @@ fn build_initial_density(mol: &Am1Molecule) -> DMatrix<f64> {
         }
     }
     p
-}
-
-/// Build density matrix from MO coefficients.
-fn build_density(coeffs: &DMatrix<f64>, n_occ: usize, n: usize) -> DMatrix<f64> {
-    let mut p = DMatrix::zeros(n, n);
-    for i in 0..n {
-        for j in 0..n {
-            let mut sum = 0.0;
-            for k in 0..n_occ {
-                sum += coeffs[(i, k)] * coeffs[(j, k)];
-            }
-            p[(i, j)] = 2.0 * sum; // Factor of 2 for closed-shell
-        }
-    }
-    p
-}
-
-/// Compute electronic energy: E_elec = 0.5 * Tr[P * (H + F)]
-fn compute_electronic_energy(p: &DMatrix<f64>, h: &DMatrix<f64>, f: &DMatrix<f64>) -> f64 {
-    let n = p.nrows();
-    let mut energy = 0.0;
-    for i in 0..n {
-        for j in 0..n {
-            energy += p[(i, j)] * (h[(i, j)] + f[(i, j)]);
-        }
-    }
-    0.5 * energy
 }
 
 /// Compute heat of formation from total energy.
@@ -312,91 +448,4 @@ fn compute_isolated_atom_energy(p: &crate::params::Am1Element) -> f64 {
     let e_two = p.gss * gssc + p.gsp * gspc + p.gpp * gppc + p.gp2 * gp2c + p.hsp * hspc;
 
     e_one + e_two
-}
-
-/// Symmetrize a matrix: M = 0.5 * (M + M^T).
-fn symmetrize(m: &DMatrix<f64>) -> DMatrix<f64> {
-    0.5 * (m + m.transpose())
-}
-
-/// Sort eigenvectors by eigenvalue (ascending).
-fn sort_eigenvectors(eigenvalues: &DVector<f64>, eigenvectors: &DMatrix<f64>) -> DMatrix<f64> {
-    let (_, sorted_vecs) = sort_eigen(eigenvalues, eigenvectors);
-    sorted_vecs
-}
-
-/// Sort eigenvalues and eigenvectors together.
-fn sort_eigen(eigenvalues: &DVector<f64>, eigenvectors: &DMatrix<f64>) -> (Vec<f64>, DMatrix<f64>) {
-    let n = eigenvalues.len();
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&a, &b| eigenvalues[a].partial_cmp(&eigenvalues[b]).unwrap());
-
-    let mut sorted_vals = Vec::with_capacity(n);
-    let mut sorted_vecs = DMatrix::zeros(eigenvectors.nrows(), n);
-
-    for (new_col, &old_col) in indices.iter().enumerate() {
-        sorted_vals.push(eigenvalues[old_col]);
-        for row in 0..eigenvectors.nrows() {
-            sorted_vecs[(row, new_col)] = eigenvectors[(row, old_col)];
-        }
-    }
-
-    (sorted_vals, sorted_vecs)
-}
-
-/// DIIS extrapolation.
-///
-/// Minimizes the error by finding optimal linear combination of previous Fock matrices.
-fn diis_extrapolate(
-    fock_list: &[DMatrix<f64>],
-    error_list: &[DMatrix<f64>],
-) -> Option<DMatrix<f64>> {
-    let m = fock_list.len();
-    if m < 2 {
-        return None;
-    }
-
-    // Build B matrix: B(i,j) = Tr(e_i * e_j)
-    let dim = m + 1;
-    let mut b_mat = DMatrix::zeros(dim, dim);
-
-    for i in 0..m {
-        for j in 0..m {
-            let mut trace = 0.0;
-            let ei = &error_list[i];
-            let ej = &error_list[j];
-            for r in 0..ei.nrows() {
-                for c in 0..ei.ncols() {
-                    trace += ei[(r, c)] * ej[(r, c)];
-                }
-            }
-            b_mat[(i, j)] = trace;
-        }
-    }
-
-    // Lagrange multiplier row/column
-    for i in 0..m {
-        b_mat[(m, i)] = -1.0;
-        b_mat[(i, m)] = -1.0;
-    }
-    b_mat[(m, m)] = 0.0;
-
-    // RHS: [0, 0, ..., 0, -1]
-    let mut rhs = DVector::zeros(dim);
-    rhs[m] = -1.0;
-
-    // Solve B * c = rhs
-    // Use simple LU-like approach: we have a small system
-    let b_inv = b_mat.clone().try_inverse()?;
-
-    let coeffs = &b_inv * &rhs;
-
-    // Build extrapolated Fock matrix
-    let n = fock_list[0].nrows();
-    let mut f_new = DMatrix::zeros(n, n);
-    for i in 0..m {
-        f_new += coeffs[i] * &fock_list[i];
-    }
-
-    Some(f_new)
 }

@@ -23,8 +23,8 @@
 //!
 //! Reference: Dewar & Thiel, JACS 99, 4899 (1977); Thiel, TCA 81, 391 (1992).
 
-use crate::molecule::Am1Molecule;
-use crate::params::{Am1Element, AU_TO_EV, BOHR_TO_ANG};
+use crate::params::{get_params, Am1Element, AU_TO_EV, BOHR_TO_ANG};
+use std::sync::OnceLock;
 
 /// Charge separation and additive-term parameters for an atom.
 ///
@@ -34,7 +34,7 @@ use crate::params::{Am1Element, AU_TO_EV, BOHR_TO_ANG};
 /// - AM: monopole additive term = 0.5 * AU_TO_EV / GSS (Bohr)
 /// - AD: dipole additive term, found by iterative solver (Bohr)
 /// - AQ: quadrupole additive term, found by iterative solver (Bohr)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct ChargeParams {
     /// Dipole charge separation (Bohr). SQM name: DD(2) or multip_2c_elec_params(1).
     pub dd: f64,
@@ -48,6 +48,35 @@ pub struct ChargeParams {
     pub aq: f64,
 }
 
+/// Cached element-level `ChargeParams` indexed by atomic number (only 10 AM1 elements).
+static CHARGE_PARAMS_CACHE: OnceLock<[Option<ChargeParams>; 54]> = OnceLock::new();
+
+fn charge_params_table() -> &'static [Option<ChargeParams>; 54] {
+    CHARGE_PARAMS_CACHE.get_or_init(|| {
+        let mut table = [None; 54];
+        for z in 0..54u8 {
+            if let Some(elem) = get_params(z) {
+                table[z as usize] = Some(compute_charge_params_uncached(elem));
+            }
+        }
+        table
+    })
+}
+
+/// Return precomputed element-level charge separation and additive-term parameters.
+///
+/// For the 10 supported AM1 elements, `ChargeParams` are computed once per element
+/// via a static cache instead of repeating the secant solves per atom/pair.
+pub fn compute_charge_params(p: &Am1Element) -> ChargeParams {
+    let idx = p.atomic_number as usize;
+    if idx < 54 {
+        if let Some(cached) = charge_params_table()[idx] {
+            return cached;
+        }
+    }
+    compute_charge_params_uncached(p)
+}
+
 /// Compute charge separation and additive-term parameters for an atom.
 ///
 /// This matches the SQM code in `qm2_load_params_and_allocate.F90` for the
@@ -58,7 +87,7 @@ pub struct ChargeParams {
 /// AM = 0.5 * AU_TO_EV / GSS   (monopole additive term)
 /// AD = 0.5 / dd2_temp   (dipole additive term, iterative)
 /// AQ = 0.5 / dd2_temp   (quadrupole additive term, iterative)
-pub fn compute_charge_params(p: &Am1Element) -> ChargeParams {
+fn compute_charge_params_uncached(p: &Am1Element) -> ChargeParams {
     let ns = principal_quantum_number(p.atomic_number) as f64;
     let zs = p.zeta_s;
     let zp = p.zeta_p;
@@ -244,63 +273,6 @@ pub struct TwoElectronBlock {
     pub norb_a: usize,
     /// Number of orbitals on atom B.
     pub norb_b: usize,
-    // Keep old fields for backward compatibility with fock.rs
-    pub n_pairs_a: usize,
-    pub n_pairs_b: usize,
-    pub integrals: Vec<Vec<f64>>,
-}
-
-/// Compute all two-center two-electron integrals for a molecule.
-///
-/// Returns a matrix indexed by atom pairs: `tei[i][j]` gives the integral
-/// block between atoms i and j. Only the upper triangle (i < j) is computed;
-/// the lower triangle is set to the same block.
-///
-/// The block is always computed with atom i as "A" and atom j as "B" (i < j).
-/// Direction cosines from i to j define the local frame.
-pub fn compute_two_electron_integrals(mol: &Am1Molecule) -> Vec<Vec<Option<TwoElectronBlock>>> {
-    let na = mol.atoms.len();
-    let mut tei = vec![vec![None; na]; na];
-
-    // Precompute charge parameters for each atom
-    let charge_params: Vec<ChargeParams> = mol
-        .atoms
-        .iter()
-        .map(|a| compute_charge_params(a.params))
-        .collect();
-
-    for i in 0..na {
-        for j in (i + 1)..na {
-            let r_ang = mol.distance(i, j);
-            let r_bohr = r_ang / BOHR_TO_ANG;
-
-            // Block with A=i, B=j (for tei[i][j])
-            let block_ij = compute_tei_block(
-                mol.atoms[i].params,
-                mol.atoms[j].params,
-                &charge_params[i],
-                &charge_params[j],
-                r_bohr,
-            );
-
-            // Block with A=j, B=i (for tei[j][i])
-            // This ensures that when calling code accesses tei[j][i],
-            // the block's left side (A) corresponds to atom j and
-            // right side (B) corresponds to atom i.
-            let block_ji = compute_tei_block(
-                mol.atoms[j].params,
-                mol.atoms[i].params,
-                &charge_params[j],
-                &charge_params[i],
-                r_bohr,
-            );
-
-            tei[i][j] = Some(block_ij);
-            tei[j][i] = Some(block_ji);
-        }
-    }
-
-    tei
 }
 
 /// Compute the 22 local-frame two-electron integrals for atom pair (A, B).
@@ -310,7 +282,7 @@ pub fn compute_two_electron_integrals(mol: &Am1Molecule) -> Vec<Vec<Option<TwoEl
 /// points from A to B.
 ///
 /// Returns integrals in eV.
-fn compute_tei_block(
+pub(crate) fn compute_tei_block(
     pa: &Am1Element,
     pb: &Am1Element,
     cpa: &ChargeParams,
@@ -343,14 +315,7 @@ fn compute_tei_block(
     }
     // else: both s-only, only ri[0] is needed
 
-    TwoElectronBlock {
-        ri,
-        norb_a,
-        norb_b,
-        n_pairs_a: if norb_a == 1 { 1 } else { 5 },
-        n_pairs_b: if norb_b == 1 { 1 } else { 5 },
-        integrals: vec![vec![]],
-    }
+    TwoElectronBlock { ri, norb_a, norb_b }
 }
 
 /// Helper: 1/sqrt(x) for the point-charge model.
