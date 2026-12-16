@@ -18,7 +18,7 @@ use rst_core::topology::Topology;
 
 use rst_mm::{
     bonded::bonded_energy,
-    gb::{compute_gb_energy_forces, GbParams},
+    gb::{GbEvaluator, GbParams},
     nonbonded::pairs_14,
     MmEnergy, MmModel,
 };
@@ -142,8 +142,8 @@ pub struct ForceContext {
     periodic: Option<Periodic>,
     /// Optional positional restraints.
     restraints: Option<PositionalRestraints>,
-    /// Optional Generalized Born implicit-solvent parameters (vacuum only).
-    gb_params: Option<GbParams>,
+    /// Optional Generalized Born implicit-solvent evaluator (vacuum only).
+    gb: Option<GbEvaluator>,
 }
 
 /// The long-range machinery of a periodic system.
@@ -253,11 +253,14 @@ impl ForceContext {
                 pme,
             }
         });
+        let gb = options
+            .gb_params
+            .map(|params| GbEvaluator::new(topology, params));
         Self {
             mm,
             periodic,
             restraints: options.restraints,
-            gb_params: options.gb_params,
+            gb,
         }
     }
 
@@ -284,8 +287,8 @@ impl ForceContext {
             None => {
                 let mut c: EnergyComponents =
                     self.mm.energy_forces(topology, positions, forces).into();
-                if let Some(ref gb) = self.gb_params {
-                    c.gb = compute_gb_energy_forces(topology, positions, gb, forces).total;
+                if let Some(ref gb) = self.gb {
+                    c.gb = gb.energy_forces(positions, forces).total;
                 }
                 c
             }

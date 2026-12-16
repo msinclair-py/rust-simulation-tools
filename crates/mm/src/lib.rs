@@ -19,8 +19,9 @@ mod gb_neck_tables;
 pub mod nonbonded;
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
-use rst_core::topology::Topology;
+use rst_core::topology::{Pair14, Topology};
 use rst_core::units::COULOMB_KCAL_ANGSTROM;
 
 pub use exclusions::PairBitmap;
@@ -59,27 +60,66 @@ impl MmEnergy {
 /// topology; every method takes the same topology it was built from.
 #[derive(Debug, Clone)]
 pub struct MmModel {
-    excluded: PairBitmap,
-    scale_14: HashMap<(usize, usize), (f64, f64)>,
+    /// Compact CSR exclusions (`j > i`, sorted ascending per atom) retained so
+    /// [`Self::excluded`] and [`Self::pair_scaling`] can operate lazily without
+    /// allocating the dense `O(N²)` [`PairBitmap`] up front.
+    excl_offsets: Vec<usize>,
+    excl_partners: Vec<u32>,
+    /// Raw 1-4 pairs kept so `scale_14` is only hashed if [`Self::pair_scaling`] is called.
+    pairs_14: Vec<Pair14>,
+    excluded: OnceLock<PairBitmap>,
+    scale_14: OnceLock<HashMap<(usize, usize), (f64, f64)>>,
     charges: Vec<f64>,
+    /// Flat row-major Lennard-Jones A/B tables (`lj_n_types × lj_n_types`) and
+    /// compact per-atom LJ type indices for hoisted inner loops.
+    lj_n_types: usize,
+    lj_types: Vec<u32>,
+    lj_a: Vec<f64>,
+    lj_b: Vec<f64>,
     cmap_splines: Vec<bonded::CmapSpline>,
 }
 
 impl MmModel {
     pub fn new(topology: &Topology) -> Self {
-        let mut excluded = PairBitmap::new(topology.n_atoms());
-        for (i, j) in topology.excluded_pairs() {
-            excluded.set(i, j);
+        let n = topology.n_atoms();
+        let total_excl: usize = (0..n).map(|i| topology.excluded_partners(i).len()).sum();
+        let mut excl_offsets = Vec::with_capacity(n + 1);
+        let mut excl_partners = Vec::with_capacity(total_excl);
+        excl_offsets.push(0);
+        for i in 0..n {
+            for &j in topology.excluded_partners(i) {
+                excl_partners.push(j as u32);
+            }
+            excl_offsets.push(excl_partners.len());
         }
+
         let scale = COULOMB_KCAL_ANGSTROM.sqrt();
+        let charges = topology.charges().iter().map(|q| q * scale).collect();
+
+        let lj_table = topology.lj_table();
+        let lj_n_types = lj_table.n_types();
+        let mut lj_a = vec![0.0; lj_n_types * lj_n_types];
+        let mut lj_b = vec![0.0; lj_n_types * lj_n_types];
+        for ti in 0..lj_n_types {
+            for tj in 0..lj_n_types {
+                let (a, b) = lj_table.ab(ti, tj);
+                lj_a[ti * lj_n_types + tj] = a;
+                lj_b[ti * lj_n_types + tj] = b;
+            }
+        }
+        let lj_types = topology.lj_types().iter().map(|&t| t as u32).collect();
+
         Self {
-            excluded,
-            scale_14: topology
-                .pairs_14()
-                .iter()
-                .map(|p| ((p.i, p.j), (p.scee, p.scnb)))
-                .collect(),
-            charges: topology.charges().iter().map(|q| q * scale).collect(),
+            excl_offsets,
+            excl_partners,
+            pairs_14: topology.pairs_14().to_vec(),
+            excluded: OnceLock::new(),
+            scale_14: OnceLock::new(),
+            charges,
+            lj_n_types,
+            lj_types,
+            lj_a,
+            lj_b,
             cmap_splines: topology
                 .cmap_grids()
                 .iter()
@@ -94,8 +134,22 @@ impl MmModel {
     }
 
     /// Pairs within three bonds (1-2, 1-3, 1-4): no regular nonbonded term.
+    ///
+    /// Built lazily on first access so large systems that only evaluate
+    /// energies/forces never allocate the `O(N²)` bitmap.
     pub fn excluded(&self) -> &PairBitmap {
-        &self.excluded
+        self.excluded.get_or_init(|| {
+            let n = self.n_atoms();
+            let mut bm = PairBitmap::new(n);
+            for i in 0..n {
+                let start = self.excl_offsets[i];
+                let end = self.excl_offsets[i + 1];
+                for &j in &self.excl_partners[start..end] {
+                    bm.set(i, j as usize);
+                }
+            }
+            bm
+        })
     }
 
     /// Charges scaled by `sqrt(COULOMB_KCAL_ANGSTROM)`, so `q_i * q_j / r`
@@ -104,8 +158,32 @@ impl MmModel {
         &self.charges
     }
 
+    #[inline]
+    pub(crate) fn lj_types(&self) -> &[u32] {
+        &self.lj_types
+    }
+
+    #[inline]
+    pub(crate) fn lj_a_row(&self, ti: usize) -> &[f64] {
+        let off = ti * self.lj_n_types;
+        &self.lj_a[off..off + self.lj_n_types]
+    }
+
+    #[inline]
+    pub(crate) fn lj_b_row(&self, ti: usize) -> &[f64] {
+        let off = ti * self.lj_n_types;
+        &self.lj_b[off..off + self.lj_n_types]
+    }
+
     pub(crate) fn cmap_spline(&self, grid: usize) -> &bonded::CmapSpline {
         &self.cmap_splines[grid]
+    }
+
+    #[inline]
+    fn is_excluded(&self, i: usize, j: usize) -> bool {
+        debug_assert!(i < j);
+        let row = &self.excl_partners[self.excl_offsets[i]..self.excl_offsets[i + 1]];
+        row.binary_search(&(j as u32)).is_ok()
     }
 
     /// How the nonbonded interaction of `i` and `j` is scaled, as
@@ -113,9 +191,15 @@ impl MmModel {
     /// factors for a 1-4 pair, `None` for a 1-2 or 1-3 pair.
     pub fn pair_scaling(&self, i: usize, j: usize) -> Option<(f64, f64)> {
         let (i, j) = if i < j { (i, j) } else { (j, i) };
-        if let Some(&s) = self.scale_14.get(&(i, j)) {
+        let scale_14 = self.scale_14.get_or_init(|| {
+            self.pairs_14
+                .iter()
+                .map(|p| ((p.i, p.j), (p.scee, p.scnb)))
+                .collect()
+        });
+        if let Some(&s) = scale_14.get(&(i, j)) {
             Some(s)
-        } else if self.excluded.contains(i, j) {
+        } else if self.is_excluded(i, j) {
             None
         } else {
             Some((1.0, 1.0))
@@ -126,6 +210,25 @@ impl MmModel {
     /// cutoff. The nonbonded sum runs in parallel but is deterministic.
     pub fn energy(&self, topology: &Topology, coords: &[[f64; 3]]) -> MmEnergy {
         self.evaluate(topology, coords, None)
+    }
+
+    /// Evaluate vacuum MM energy across a flat trajectory (`n_frames * n_atoms` coordinates).
+    pub fn energy_trajectory(&self, topology: &Topology, frames: &[[f64; 3]]) -> Vec<MmEnergy> {
+        let n_atoms = self.n_atoms();
+        assert_eq!(topology.n_atoms(), n_atoms, "model/topology mismatch");
+        if frames.is_empty() {
+            return Vec::new();
+        }
+        assert!(
+            n_atoms > 0 && frames.len().is_multiple_of(n_atoms),
+            "trajectory length ({}) is not a multiple of atom count ({})",
+            frames.len(),
+            n_atoms
+        );
+        frames
+            .chunks_exact(n_atoms)
+            .map(|frame| self.energy(topology, frame))
+            .collect()
     }
 
     /// [`energy`](Self::energy), also adding `-dE/dx` into `forces`.
@@ -418,5 +521,41 @@ mod tests {
         assert_eq!(model.pair_scaling(1, 4), Some((1.0, 1.0))); // 1-4, GLYCAM-like
         assert_eq!(model.pair_scaling(0, 4), Some((1.0, 1.0))); // 1-5
         assert_eq!(model.pair_scaling(0, 6), Some((1.0, 1.0))); // other molecule
+    }
+
+    #[test]
+    fn lazy_excluded_bitmap_matches_topology_excluded_pairs() {
+        let (top, _) = two_chains();
+        let model = MmModel::new(&top);
+        let bm = model.excluded();
+        let expected: std::collections::HashSet<(usize, usize)> = top.excluded_pairs().collect();
+        for i in 0..top.n_atoms() {
+            for j in (i + 1)..top.n_atoms() {
+                assert_eq!(
+                    bm.contains(i, j),
+                    expected.contains(&(i, j)),
+                    "mismatch for pair ({i}, {j})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn energy_trajectory_matches_frame_by_frame_energy() {
+        let (top, coords0) = two_chains();
+        let coords1: Vec<[f64; 3]> = coords0
+            .iter()
+            .map(|c| [c[0] + 0.15, c[1] - 0.1, c[2] + 0.25])
+            .collect();
+        let model = MmModel::new(&top);
+        let mut flat = Vec::new();
+        flat.extend_from_slice(&coords0);
+        flat.extend_from_slice(&coords1);
+
+        let traj = model.energy_trajectory(&top, &flat);
+        assert_eq!(traj.len(), 2);
+        assert_eq!(traj[0], model.energy(&top, &coords0));
+        assert_eq!(traj[1], model.energy(&top, &coords1));
+        assert!(model.energy_trajectory(&top, &[]).is_empty());
     }
 }

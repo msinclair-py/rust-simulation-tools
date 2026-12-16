@@ -22,6 +22,7 @@ use rst_core::topology::Topology;
 pub use rst_core::trajectory::TrajectoryFormat;
 use rst_core::trajectory::{FrameRange, TrajectoryReader};
 use rst_core::wrapping::reimage_frame;
+use rst_mm::gb::GbEvaluator;
 use rst_mm::MmModel;
 use rst_sasa::{SasaConfig, SasaModel};
 use std::path::Path;
@@ -155,19 +156,29 @@ pub struct TrajectoryOptions {
     pub range: FrameRange,
 }
 
-/// Prebuilt topology, MM, and SASA evaluators for a single subsystem
+/// Prebuilt topology, MM, GB, and SASA evaluators for a single subsystem
 /// (complex, receptor, or ligand).
 struct PreparedSubsystem {
     topology: Topology,
     mm: MmModel,
+    gb: Option<GbEvaluator>,
     sasa: SasaModel,
 }
 
 impl PreparedSubsystem {
-    fn new(topology: Topology, sasa_cfg: SasaConfig) -> Self {
+    fn new(topology: Topology, solvation_method: &SolvationMethod, sasa_cfg: SasaConfig) -> Self {
         let mm = MmModel::new(&topology);
+        let gb = match solvation_method {
+            SolvationMethod::GB(gb_params) => Some(GbEvaluator::new(&topology, gb_params.clone())),
+            SolvationMethod::PB(_) => None,
+        };
         let sasa = SasaModel::from_radii(topology.radii(), sasa_cfg);
-        Self { topology, mm, sasa }
+        Self {
+            topology,
+            mm,
+            gb,
+            sasa,
+        }
     }
 
     fn evaluate(
@@ -177,7 +188,10 @@ impl PreparedSubsystem {
         sa_params: &SaParams,
     ) -> SubsystemEnergy {
         let mm = self.mm.energy(&self.topology, coords);
-        let polar = compute_polar_energy(&self.topology, coords, solvation_method);
+        let polar = match (&self.gb, solvation_method) {
+            (Some(gb), SolvationMethod::GB(_)) => gb.energy(coords).total,
+            _ => compute_polar_energy(&self.topology, coords, solvation_method),
+        };
         let sa = self.compute_sa(coords, sa_params);
         SubsystemEnergy {
             mm: mm.total(),
@@ -191,12 +205,16 @@ impl PreparedSubsystem {
         coords: &[[f64; 3]],
         solvation_method: &SolvationMethod,
     ) -> Vec<f64> {
-        match solvation_method {
-            SolvationMethod::GB(gb_params) => {
+        match (&self.gb, solvation_method) {
+            (Some(gb), SolvationMethod::GB(_)) => {
+                let born_radii = gb.born_radii(coords);
+                gb.per_atom_energy_from_radii(coords, &born_radii)
+            }
+            (_, SolvationMethod::GB(gb_params)) => {
                 let born_radii = compute_born_radii(&self.topology, coords, gb_params);
                 compute_gb_per_atom_from_radii(&self.topology, coords, gb_params, &born_radii)
             }
-            SolvationMethod::PB(pb_params) => {
+            (_, SolvationMethod::PB(pb_params)) => {
                 compute_pb_per_atom(&self.topology, coords, pb_params)
             }
         }
@@ -251,9 +269,9 @@ impl BindingModel {
         );
 
         let sasa_cfg = spec.sa_params.sasa_config();
-        let complex = PreparedSubsystem::new(complex_sub_top, sasa_cfg);
-        let receptor = PreparedSubsystem::new(receptor_top, sasa_cfg);
-        let ligand = PreparedSubsystem::new(ligand_top, sasa_cfg);
+        let complex = PreparedSubsystem::new(complex_sub_top, &spec.solvation_method, sasa_cfg);
+        let receptor = PreparedSubsystem::new(receptor_top, &spec.solvation_method, sasa_cfg);
+        let ligand = PreparedSubsystem::new(ligand_top, &spec.solvation_method, sasa_cfg);
 
         Ok(Self {
             layout,
@@ -726,7 +744,11 @@ fn evaluate_subsystem_trajectory(
             (input.topology.clone(), None, Vec::new())
         };
 
-    let prepared = PreparedSubsystem::new(sub_top, spec.sa_params.sasa_config());
+    let prepared = PreparedSubsystem::new(
+        sub_top,
+        &spec.solvation_method,
+        spec.sa_params.sasa_config(),
+    );
 
     const BATCH_SIZE: usize = 64;
     let mut frames: Vec<SubsystemEnergy> = Vec::new();
