@@ -13,6 +13,7 @@ fn make_capped_molecule() -> AcMolecule {
         atomic_number: z,
         position: pos,
         neighbors: vec![],
+        incident_bonds: vec![],
         ring_sizes: vec![],
         aromatic_type: AromaticType::None,
         gaff2_type: ty.into(),

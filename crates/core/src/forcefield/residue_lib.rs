@@ -98,6 +98,11 @@ impl ResidueLibrary {
 
     /// Merge another library into this one, overwriting existing entries on collision.
     pub fn merge(&mut self, other: &ResidueLibrary) {
+        if self.templates.is_empty() {
+            self.templates = other.templates.clone();
+            return;
+        }
+        self.templates.reserve(other.templates.len());
         for (name, template) in &other.templates {
             self.templates.insert(name.clone(), template.clone());
         }
@@ -304,35 +309,88 @@ pub fn write_lib_file(templates: &[&ResidueTemplate], path: &Path) -> Result<(),
 /// All other sections (e.g. `hierarchy`, `velocities`, `atomspertinfo`) are
 /// silently skipped.
 pub fn parse_lib(content: &str) -> Result<ResidueLibrary, String> {
+    parse_lib_filtered(content, None)
+}
+
+/// Parse only the specified residue template names from an AMBER `.lib` or `.off` file.
+///
+/// Templates not listed in `wanted` are skipped without parsing their sections,
+/// which avoids unnecessary work when loading a single solvent model from a
+/// multi-box library such as `solvents.lib`.
+pub fn parse_lib_templates(content: &str, wanted: &[&str]) -> Result<ResidueLibrary, String> {
+    parse_lib_filtered(content, Some(wanted))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SectionKind {
+    Atoms,
+    Connectivity,
+    Connect,
+    Positions,
+    Residues,
+    Boundbox,
+}
+
+#[derive(Default)]
+struct TemplateSections {
+    atoms: Option<(usize, usize)>,
+    connectivity: Option<(usize, usize)>,
+    connect: Option<(usize, usize)>,
+    positions: Option<(usize, usize)>,
+    residues: Option<(usize, usize)>,
+    boundbox: Option<(usize, usize)>,
+}
+
+impl TemplateSections {
+    fn set(&mut self, kind: SectionKind, range: (usize, usize)) {
+        match kind {
+            SectionKind::Atoms => self.atoms = Some(range),
+            SectionKind::Connectivity => self.connectivity = Some(range),
+            SectionKind::Connect => self.connect = Some(range),
+            SectionKind::Positions => self.positions = Some(range),
+            SectionKind::Residues => self.residues = Some(range),
+            SectionKind::Boundbox => self.boundbox = Some(range),
+        }
+    }
+}
+
+fn parse_lib_filtered(content: &str, filter: Option<&[&str]>) -> Result<ResidueLibrary, String> {
     let lines: Vec<&str> = content.lines().collect();
     if lines.is_empty() {
         return Ok(ResidueLibrary::new());
     }
 
-    // --- Step 1: Parse the !!index block to discover unit names. ---
-    let unit_names = parse_index(&lines)?;
+    // --- Step 1: Parse the !!index block to discover template names. ---
+    let template_names = parse_index(&lines)?;
 
-    // --- Step 2: Build a section map for fast lookup. ---
-    // Maps (unit_name, section_name) -> (start_line, end_line) where start_line
-    // is the first data line after the header, and end_line is exclusive.
-    let section_map = build_section_map(&lines);
+    // --- Step 2: Build a direct section map in a single pass with borrowed keys. ---
+    let section_map = build_section_map(&lines, filter);
 
-    // --- Step 3: Parse each unit. ---
+    // --- Step 3: Parse each selected template. ---
     let mut library = ResidueLibrary::new();
-    for unit_name in &unit_names {
-        let template = parse_unit(unit_name, &lines, &section_map)?;
-        library.templates.insert(unit_name.clone(), template);
+    let empty_sections = TemplateSections::default();
+    for template_name in template_names {
+        if let Some(wanted) = filter {
+            if !wanted.contains(&template_name) {
+                continue;
+            }
+        }
+        let sections = section_map.get(template_name).unwrap_or(&empty_sections);
+        let template = parse_template(template_name, &lines, sections)?;
+        library
+            .templates
+            .insert(template_name.to_string(), template);
     }
 
     Ok(library)
 }
 
 /// Extract unit names from the `!!index array str` block at the top of the file.
-fn parse_index(lines: &[&str]) -> Result<Vec<String>, String> {
+fn parse_index<'a>(lines: &[&'a str]) -> Result<Vec<&'a str>, String> {
     let mut names = Vec::new();
     let mut in_index = false;
 
-    for line in lines {
+    for &line in lines {
         let trimmed = line.trim();
         if trimmed.starts_with("!!index") {
             in_index = true;
@@ -344,7 +402,7 @@ fn parse_index(lines: &[&str]) -> Result<Vec<String>, String> {
             if trimmed.starts_with('!') || trimmed.is_empty() {
                 break;
             }
-            if let Some(name) = strip_quotes(trimmed) {
+            if let Some(name) = strip_quotes_slice(trimmed) {
                 names.push(name);
             }
         }
@@ -356,79 +414,77 @@ fn parse_index(lines: &[&str]) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// Scan all lines and record `(start, end)` line ranges for every section header
-/// matching `!entry.NAME.unit.SECTION`.
-///
-/// Returns a map from `(unit_name, section_name)` to `(data_start, data_end)`
-/// where `data_start` is the line immediately after the header and `data_end`
-/// is the line of the next section header (or end of file).
-fn build_section_map(lines: &[&str]) -> HashMap<(String, String), (usize, usize)> {
-    // Collect all section header positions first.
-    let mut headers: Vec<(usize, String, String)> = Vec::new();
+/// Scan all lines once and record `(start, end)` line ranges for the six
+/// sections of interest on each unit matching `!entry.NAME.unit.SECTION`.
+fn build_section_map<'a>(
+    lines: &[&'a str],
+    filter: Option<&[&str]>,
+) -> HashMap<&'a str, TemplateSections> {
+    let mut map: HashMap<&'a str, TemplateSections> = HashMap::new();
+    let mut active: Option<(&'a str, SectionKind, usize)> = None;
 
-    for (i, line) in lines.iter().enumerate() {
+    for (i, &line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("!entry.") {
+            if let Some((prev_unit, prev_kind, start)) = active.take() {
+                map.entry(prev_unit).or_default().set(prev_kind, (start, i));
+            }
             // Format: !entry.NAME.unit.SECTION <type info>
             // NAME may contain special chars like '+' (e.g. "H3O+", "K+").
-            // We split on ".unit." to reliably separate name from section.
             if let Some(dot_unit_pos) = rest.find(".unit.") {
                 let unit_name = &rest[..dot_unit_pos];
-                let after_unit = &rest[dot_unit_pos + 6..]; // skip ".unit."
-                                                            // Section name is everything up to the first space (the type declaration).
+                if let Some(wanted) = filter {
+                    if !wanted.contains(&unit_name) {
+                        continue;
+                    }
+                }
+                let after_unit = &rest[dot_unit_pos + 6..];
                 let section_name = after_unit.split_whitespace().next().unwrap_or(after_unit);
-                headers.push((i, unit_name.to_string(), section_name.to_string()));
+                let kind = match section_name {
+                    "atoms" => Some(SectionKind::Atoms),
+                    "connectivity" => Some(SectionKind::Connectivity),
+                    "connect" => Some(SectionKind::Connect),
+                    "positions" => Some(SectionKind::Positions),
+                    "residues" => Some(SectionKind::Residues),
+                    "boundbox" => Some(SectionKind::Boundbox),
+                    _ => None,
+                };
+                if let Some(k) = kind {
+                    active = Some((unit_name, k, i + 1));
+                }
             }
         }
     }
 
-    let mut map = HashMap::new();
-    for (idx, (line_num, unit_name, section_name)) in headers.iter().enumerate() {
-        let data_start = line_num + 1;
-        let data_end = if idx + 1 < headers.len() {
-            headers[idx + 1].0
-        } else {
-            lines.len()
-        };
-        map.insert(
-            (unit_name.clone(), section_name.clone()),
-            (data_start, data_end),
-        );
+    if let Some((prev_unit, prev_kind, start)) = active.take() {
+        map.entry(prev_unit)
+            .or_default()
+            .set(prev_kind, (start, lines.len()));
     }
 
     map
 }
 
-/// Retrieve the data lines for a given unit and section from the section map.
-fn section_lines<'a>(
-    unit_name: &str,
-    section: &str,
-    lines: &[&'a str],
-    section_map: &HashMap<(String, String), (usize, usize)>,
-) -> Vec<&'a str> {
-    let key = (unit_name.to_string(), section.to_string());
-    match section_map.get(&key) {
-        Some(&(start, end)) => lines[start..end]
-            .iter()
-            .copied()
-            .filter(|l| !l.trim().is_empty())
-            .collect(),
-        None => Vec::new(),
+fn slice_for<'a>(lines: &'a [&'a str], range: Option<(usize, usize)>) -> &'a [&'a str] {
+    match range {
+        Some((start, end)) => &lines[start..end],
+        None => &[],
     }
 }
 
-/// Parse a single unit into a [`ResidueTemplate`].
-fn parse_unit(
+/// Parse a single residue template into a [`ResidueTemplate`].
+fn parse_template(
     unit_name: &str,
     lines: &[&str],
-    section_map: &HashMap<(String, String), (usize, usize)>,
+    sections: &TemplateSections,
 ) -> Result<ResidueTemplate, String> {
-    let atoms = parse_atoms(unit_name, lines, section_map)?;
-    let bonds = parse_connectivity(unit_name, lines, section_map)?;
-    let (head_atom, tail_atom) = parse_connect(unit_name, lines, section_map)?;
-    let positions = parse_positions(unit_name, lines, section_map)?;
-    let residues = parse_residues(unit_name, lines, section_map, atoms.len())?;
-    let (box_dimensions, box_angle) = parse_boundbox(unit_name, lines, section_map)?;
+    let atoms = parse_atoms(unit_name, slice_for(lines, sections.atoms))?;
+    let bonds = parse_connectivity(unit_name, slice_for(lines, sections.connectivity))?;
+    let (head_atom, tail_atom) = parse_connect(unit_name, slice_for(lines, sections.connect))?;
+    let positions = parse_positions(unit_name, slice_for(lines, sections.positions))?;
+    let residues = parse_residues(unit_name, slice_for(lines, sections.residues), atoms.len())?;
+    let (box_dimensions, box_angle) =
+        parse_boundbox(unit_name, slice_for(lines, sections.boundbox))?;
 
     Ok(ResidueTemplate {
         name: unit_name.to_string(),
@@ -454,49 +510,55 @@ fn parse_unit(
 ///  "N" "N" 0 1 131072 1 7 -0.415700
 /// ```
 /// Fields: name(quoted) type(quoted) typex(int) resx(int) flags(int) seq(int) elmnt(int) chg(dbl)
-fn parse_atoms(
-    unit_name: &str,
-    lines: &[&str],
-    section_map: &HashMap<(String, String), (usize, usize)>,
-) -> Result<Vec<TemplateAtom>, String> {
-    let data = section_lines(unit_name, "atoms", lines, section_map);
+fn parse_atoms(unit_name: &str, data: &[&str]) -> Result<Vec<TemplateAtom>, String> {
     let mut atoms = Vec::with_capacity(data.len());
 
-    for line in data {
+    for &line in data {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
 
-        // Tokenize respecting quoted strings.
-        let tokens = tokenize_line(trimmed);
-        if tokens.len() < 8 {
+        let mut tokens = LibTokens(trimmed);
+        let (
+            Some(name_tok),
+            Some(type_tok),
+            Some(_typex),
+            Some(resx_tok),
+            Some(_flags),
+            Some(_seq),
+            Some(elmnt_tok),
+            Some(chg_tok),
+        ) = (
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+        )
+        else {
             return Err(format!(
-                "atoms section for '{}': expected 8 fields, got {} in line: {}",
-                unit_name,
-                tokens.len(),
-                trimmed
+                "atoms section for '{}': expected 8 fields in line: {}",
+                unit_name, trimmed
             ));
-        }
+        };
 
-        let name = strip_quotes_token(&tokens[0]);
-        let atom_type = strip_quotes_token(&tokens[1]);
-        // tokens[2] = typex (unused)
-        let residue_index: usize = tokens[3]
+        let residue_index: usize = resx_tok
             .parse()
-            .map_err(|e| format!("atoms: bad resx '{}': {}", tokens[3], e))?;
-        // tokens[4] = flags (unused)
-        // tokens[5] = seq (unused)
-        let element_number: i32 = tokens[6]
+            .map_err(|e| format!("atoms: bad resx '{}': {}", resx_tok, e))?;
+        let element_number: i32 = elmnt_tok
             .parse()
-            .map_err(|e| format!("atoms: bad elmnt '{}': {}", tokens[6], e))?;
-        let charge: f64 = tokens[7]
+            .map_err(|e| format!("atoms: bad elmnt '{}': {}", elmnt_tok, e))?;
+        let charge: f64 = chg_tok
             .parse()
-            .map_err(|e| format!("atoms: bad charge '{}': {}", tokens[7], e))?;
+            .map_err(|e| format!("atoms: bad charge '{}': {}", chg_tok, e))?;
 
         atoms.push(TemplateAtom {
-            name,
-            atom_type,
+            name: name_tok.to_string(),
+            atom_type: type_tok.to_string(),
             charge,
             element_number,
             residue_index,
@@ -513,33 +575,28 @@ fn parse_atoms(
 ///  1 2 1
 /// ```
 /// Fields: atom1x(1-based) atom2x(1-based) flags(int)
-fn parse_connectivity(
-    unit_name: &str,
-    lines: &[&str],
-    section_map: &HashMap<(String, String), (usize, usize)>,
-) -> Result<Vec<TemplateBond>, String> {
-    let data = section_lines(unit_name, "connectivity", lines, section_map);
+fn parse_connectivity(unit_name: &str, data: &[&str]) -> Result<Vec<TemplateBond>, String> {
     let mut bonds = Vec::with_capacity(data.len());
 
-    for line in data {
+    for &line in data {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        if tokens.len() < 2 {
+        let mut tokens = trimmed.split_whitespace();
+        let (Some(t0), Some(t1)) = (tokens.next(), tokens.next()) else {
             return Err(format!(
                 "connectivity section for '{}': expected at least 2 fields in line: {}",
                 unit_name, trimmed
             ));
-        }
+        };
 
-        let a1: usize = tokens[0]
+        let a1: usize = t0
             .parse()
-            .map_err(|e| format!("connectivity: bad atom1 '{}': {}", tokens[0], e))?;
-        let a2: usize = tokens[1]
+            .map_err(|e| format!("connectivity: bad atom1 '{}': {}", t0, e))?;
+        let a2: usize = t1
             .parse()
-            .map_err(|e| format!("connectivity: bad atom2 '{}': {}", tokens[1], e))?;
+            .map_err(|e| format!("connectivity: bad atom2 '{}': {}", t1, e))?;
 
         if a1 == 0 || a2 == 0 {
             return Err(format!(
@@ -561,19 +618,15 @@ fn parse_connectivity(
 ///
 /// Two values: head_atom_index(1-based) and tail_atom_index(1-based).
 /// A value of 0 means no connection, mapped to `None`.
-fn parse_connect(
-    unit_name: &str,
-    lines: &[&str],
-    section_map: &HashMap<(String, String), (usize, usize)>,
-) -> Result<(Option<usize>, Option<usize>), String> {
-    let data = section_lines(unit_name, "connect", lines, section_map);
+fn parse_connect(unit_name: &str, data: &[&str]) -> Result<(Option<usize>, Option<usize>), String> {
     if data.is_empty() {
         return Ok((None, None));
     }
 
-    // The connect section has exactly two values, each on its own line.
-    let mut values = Vec::new();
-    for line in &data {
+    let mut head: Option<usize> = None;
+    let mut tail: Option<usize> = None;
+    let mut count = 0usize;
+    for &line in data {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -584,17 +637,14 @@ fn parse_connect(
                 unit_name, trimmed, e
             )
         })?;
-        values.push(v);
+        let mapped = if v == 0 { None } else { Some(v - 1) };
+        if count == 0 {
+            head = mapped;
+        } else if count == 1 {
+            tail = mapped;
+        }
+        count += 1;
     }
-
-    let head = values
-        .first()
-        .copied()
-        .and_then(|v| if v == 0 { None } else { Some(v - 1) });
-    let tail = values
-        .get(1)
-        .copied()
-        .and_then(|v| if v == 0 { None } else { Some(v - 1) });
 
     Ok((head, tail))
 }
@@ -605,36 +655,31 @@ fn parse_connect(
 /// ```text
 ///  3.325770 1.547909 -1.607204E-06
 /// ```
-fn parse_positions(
-    unit_name: &str,
-    lines: &[&str],
-    section_map: &HashMap<(String, String), (usize, usize)>,
-) -> Result<Vec<[f64; 3]>, String> {
-    let data = section_lines(unit_name, "positions", lines, section_map);
+fn parse_positions(unit_name: &str, data: &[&str]) -> Result<Vec<[f64; 3]>, String> {
     let mut positions = Vec::with_capacity(data.len());
 
-    for line in data {
+    for &line in data {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        if tokens.len() < 3 {
+        let mut tokens = trimmed.split_whitespace();
+        let (Some(tx), Some(ty), Some(tz)) = (tokens.next(), tokens.next(), tokens.next()) else {
             return Err(format!(
                 "positions section for '{}': expected 3 values in line: {}",
                 unit_name, trimmed
             ));
-        }
+        };
 
-        let x: f64 = tokens[0]
+        let x: f64 = tx
             .parse()
-            .map_err(|e| format!("positions: bad x '{}': {}", tokens[0], e))?;
-        let y: f64 = tokens[1]
+            .map_err(|e| format!("positions: bad x '{}': {}", tx, e))?;
+        let y: f64 = ty
             .parse()
-            .map_err(|e| format!("positions: bad y '{}': {}", tokens[1], e))?;
-        let z: f64 = tokens[2]
+            .map_err(|e| format!("positions: bad y '{}': {}", ty, e))?;
+        let z: f64 = tz
             .parse()
-            .map_err(|e| format!("positions: bad z '{}': {}", tokens[2], e))?;
+            .map_err(|e| format!("positions: bad z '{}': {}", tz, e))?;
 
         positions.push([x, y, z]);
     }
@@ -651,43 +696,39 @@ fn parse_positions(
 /// Fields: name(quoted) seq(int) childseq(int) startatomx(1-based) restype(quoted) imagingx(int)
 fn parse_residues(
     unit_name: &str,
-    lines: &[&str],
-    section_map: &HashMap<(String, String), (usize, usize)>,
+    data: &[&str],
     total_atoms: usize,
 ) -> Result<Vec<TemplateResidue>, String> {
-    let data = section_lines(unit_name, "residues", lines, section_map);
     let mut residues = Vec::with_capacity(data.len());
 
-    for line in data {
+    for &line in data {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let tokens = tokenize_line(trimmed);
-        if tokens.len() < 5 {
+        let mut tokens = LibTokens(trimmed);
+        let (Some(name_tok), Some(_seq), Some(_childseq), Some(start_tok), Some(restype_tok)) = (
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+        ) else {
             return Err(format!(
                 "residues section for '{}': expected at least 5 fields in line: {}",
                 unit_name, trimmed
             ));
-        }
-
-        let name = strip_quotes_token(&tokens[0]);
-        // tokens[1] = seq (unused directly)
-        // tokens[2] = childseq (unused directly)
-        let start_atom_1based: usize = tokens[3]
-            .parse()
-            .map_err(|e| format!("residues: bad startatomx '{}': {}", tokens[3], e))?;
-        let res_type_str = strip_quotes_token(&tokens[4]);
-        let res_type = res_type_str.chars().next().unwrap_or('?');
-
-        let start_atom = if start_atom_1based == 0 {
-            0
-        } else {
-            start_atom_1based - 1
         };
 
+        let start_atom_1based: usize = start_tok
+            .parse()
+            .map_err(|e| format!("residues: bad startatomx '{}': {}", start_tok, e))?;
+        let res_type = restype_tok.chars().next().unwrap_or('?');
+
+        let start_atom = start_atom_1based.saturating_sub(1);
+
         residues.push(TemplateResidue {
-            name,
+            name: name_tok.to_string(),
             res_type,
             start_atom,
             atom_count: 0, // filled in below
@@ -721,16 +762,15 @@ fn parse_residues(
 /// ```
 fn parse_boundbox(
     unit_name: &str,
-    lines: &[&str],
-    section_map: &HashMap<(String, String), (usize, usize)>,
+    data: &[&str],
 ) -> Result<(Option<[f64; 3]>, Option<f64>), String> {
-    let data = section_lines(unit_name, "boundbox", lines, section_map);
     if data.is_empty() {
         return Ok((None, None));
     }
 
-    let mut values = Vec::new();
-    for line in &data {
+    let mut values = [0.0_f64; 5];
+    let mut count = 0usize;
+    for &line in data {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -741,10 +781,13 @@ fn parse_boundbox(
                 unit_name, trimmed, e
             )
         })?;
-        values.push(v);
+        if count < 5 {
+            values[count] = v;
+        }
+        count += 1;
     }
 
-    if values.len() < 5 {
+    if count < 5 {
         return Ok((None, None));
     }
 
@@ -764,67 +807,48 @@ fn parse_boundbox(
 // Utility helpers
 // ---------------------------------------------------------------------------
 
-/// Strip surrounding double quotes from a trimmed string.
-/// Returns `None` if the string does not start with `"`.
-fn strip_quotes(s: &str) -> Option<String> {
+/// Strip surrounding double quotes from a trimmed string slice.
+/// Returns `None` if the string does not start and end with `"`.
+fn strip_quotes_slice(s: &str) -> Option<&str> {
     let s = s.trim();
-    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-        Some(s[1..s.len() - 1].to_string())
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        Some(&s[1..s.len() - 1])
     } else {
         None
     }
 }
 
-/// Strip quotes from a token, returning the unquoted content.
-/// If the token is not quoted, returns it unchanged.
-fn strip_quotes_token(s: &str) -> String {
-    strip_quotes(s).unwrap_or_else(|| s.to_string())
-}
+/// Zero-allocation slice tokenizer for `.lib` data lines, unquoting double-quoted tokens.
+struct LibTokens<'a>(&'a str);
 
-/// Tokenize a line respecting double-quoted strings.
-///
-/// Quoted tokens are returned with their quotes intact so that callers can
-/// distinguish them from unquoted tokens.  Use [`strip_quotes_token`] to
-/// remove the quotes afterwards.
-fn tokenize_line(line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut chars = line.chars().peekable();
+impl<'a> Iterator for LibTokens<'a> {
+    type Item = &'a str;
 
-    while let Some(&c) = chars.peek() {
-        if c.is_whitespace() {
-            chars.next();
-            continue;
+    fn next(&mut self) -> Option<&'a str> {
+        let s = self.0.trim_start();
+        if s.is_empty() {
+            self.0 = "";
+            return None;
         }
-        if c == '"' {
-            // Consume the entire quoted string including quotes.
-            let mut tok = String::new();
-            tok.push(chars.next().unwrap()); // opening quote
-            loop {
-                match chars.next() {
-                    Some('"') => {
-                        tok.push('"');
-                        break;
-                    }
-                    Some(ch) => tok.push(ch),
-                    None => break, // unterminated quote -- best effort
-                }
+        if let Some(after_open) = s.strip_prefix('"') {
+            if let Some(end) = after_open.find('"') {
+                self.0 = &after_open[end + 1..];
+                return Some(&after_open[..end]);
             }
-            tokens.push(tok);
-        } else {
-            // Unquoted token: consume until whitespace.
-            let mut tok = String::new();
-            while let Some(&ch) = chars.peek() {
-                if ch.is_whitespace() {
-                    break;
-                }
-                tok.push(ch);
-                chars.next();
+            self.0 = "";
+            return Some(after_open);
+        }
+        match s.find(char::is_whitespace) {
+            Some(end) => {
+                self.0 = &s[end..];
+                Some(&s[..end])
             }
-            tokens.push(tok);
+            None => {
+                self.0 = "";
+                Some(s)
+            }
         }
     }
-
-    tokens
 }
 
 #[cfg(test)]
@@ -897,5 +921,24 @@ mod tests {
         assert_eq!(rt.residues.len(), 1);
         assert_eq!(rt.residues[0].name, "COV");
         assert_eq!(rt.residues[0].res_type, 'p');
+    }
+
+    #[test]
+    fn parse_lib_templates_loads_only_requested_templates() {
+        let full = parse_lib(crate::forcefield::data::SOLVENTS_LIB).expect("parse full solvents");
+        let subset = parse_lib_templates(crate::forcefield::data::SOLVENTS_LIB, &["OPC", "OPCBOX"])
+            .expect("parse subset");
+        assert_eq!(subset.templates.len(), 2);
+        assert!(subset.get("OPC").is_some());
+        assert!(subset.get("OPCBOX").is_some());
+        assert!(subset.get("TIP3PBOX").is_none());
+
+        let full_opc = full.get("OPCBOX").unwrap();
+        let sub_opc = subset.get("OPCBOX").unwrap();
+        assert_eq!(sub_opc.atoms.len(), full_opc.atoms.len());
+        assert_eq!(sub_opc.bonds.len(), full_opc.bonds.len());
+        assert_eq!(sub_opc.positions.len(), full_opc.positions.len());
+        assert_eq!(sub_opc.residues.len(), full_opc.residues.len());
+        assert_eq!(sub_opc.box_dimensions, full_opc.box_dimensions);
     }
 }

@@ -3,14 +3,15 @@
 //! Iterative charge equalization based on electronegativity parameters.
 #![allow(clippy::needless_range_loop)]
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use crate::data;
 use crate::molecule::AcMolecule;
 
 /// Gasteiger parameters for one atom type.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct GasParam {
-    /// Atom type pattern.
-    type_name: String,
     /// Electronegativity coefficient a.
     a: f64,
     /// Electronegativity coefficient b.
@@ -23,78 +24,92 @@ struct GasParam {
     formal_charge: f64,
 }
 
-/// Parse GASPARM.DAT into parameters.
-fn parse_gasteiger_params() -> Vec<GasParam> {
-    let mut params = Vec::new();
-
-    for line in data::GASPARM.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() < 7 || parts[0] != "GASPARM" {
-            continue;
-        }
-
-        let type_name = parts[1].to_string();
-        let a: f64 = parts[2].parse().unwrap_or(0.0);
-        let b: f64 = parts[3].parse().unwrap_or(0.0);
-        let c: f64 = parts[4].parse().unwrap_or(0.0);
-        let d: f64 = parts[5].parse().unwrap_or(0.0);
-        let formal_charge: f64 = parts[6].parse().unwrap_or(0.0);
-
-        params.push(GasParam {
-            type_name,
-            a,
-            b,
-            c,
-            d,
-            formal_charge,
-        });
-    }
-
-    params
+struct GasParamTable {
+    by_type: HashMap<String, GasParam>,
+    fallback: GasParam,
 }
 
-/// Map a GAFF2 type to Gasteiger parameter type.
-fn gaff2_to_gasteiger(_gaff2_type: &str, atomic_number: u8, degree: usize) -> String {
+/// Cached `GASPARM.DAT` parameters.
+fn gasteiger_params() -> &'static GasParamTable {
+    static TABLE: OnceLock<GasParamTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut by_type = HashMap::new();
+        let mut first: Option<GasParam> = None;
+
+        for line in data::GASPARM.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let (Some(tag), Some(name), Some(sa), Some(sb), Some(sc), Some(sd), Some(sf)) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) else {
+                continue;
+            };
+            if tag != "GASPARM" {
+                continue;
+            }
+            let param = GasParam {
+                a: sa.parse().unwrap_or(0.0),
+                b: sb.parse().unwrap_or(0.0),
+                c: sc.parse().unwrap_or(0.0),
+                d: sd.parse().unwrap_or(0.0),
+                formal_charge: sf.parse().unwrap_or(0.0),
+            };
+            if first.is_none() {
+                first = Some(param);
+            }
+            by_type.entry(name.to_string()).or_insert(param);
+        }
+
+        let fallback = by_type
+            .get("h")
+            .copied()
+            .or(first)
+            .expect("embedded GASPARM.DAT must contain at least one entry");
+        GasParamTable { by_type, fallback }
+    })
+}
+
+/// Map a GAFF2 type to a static Gasteiger parameter type key.
+fn gaff2_to_gasteiger(_gaff2_type: &str, atomic_number: u8, degree: usize) -> &'static str {
     match atomic_number {
-        1 => "h".to_string(),
+        1 => "h",
         6 => match degree {
-            4 => "c3".to_string(),
-            3 => "c2".to_string(),
-            2 => "c1".to_string(),
-            _ => "c3".to_string(),
+            4 => "c3",
+            3 => "c2",
+            2 => "c1",
+            _ => "c3",
         },
         7 => match degree {
-            4 => "n4".to_string(),
-            3 => "n3".to_string(),
-            2 => "n2".to_string(),
-            1 => "n1".to_string(),
-            _ => "n3".to_string(),
+            4 => "n4",
+            3 => "n3",
+            2 => "n2",
+            1 => "n1",
+            _ => "n3",
         },
         8 => match degree {
-            1 => "o2".to_string(),
-            _ => "o3".to_string(),
+            1 => "o2",
+            _ => "o3",
         },
-        9 => "f".to_string(),
-        15 => "p".to_string(),
+        9 => "f",
+        15 => "p",
         16 => match degree {
-            1 => "s2".to_string(),
-            _ => "s3".to_string(),
+            1 => "s2",
+            _ => "s3",
         },
-        17 => "cl".to_string(),
-        35 => "br".to_string(),
-        53 => "i".to_string(),
-        _ => "c3".to_string(),
+        17 => "cl",
+        35 => "br",
+        53 => "i",
+        _ => "c3",
     }
-}
-
-/// Find Gasteiger parameters for a given type name.
-fn find_gas_params<'a>(type_name: &str, params: &'a [GasParam]) -> Option<&'a GasParam> {
-    params.iter().find(|p| p.type_name == type_name)
 }
 
 /// Compute Gasteiger charges for all atoms.
@@ -104,32 +119,22 @@ fn find_gas_params<'a>(type_name: &str, params: &'a [GasParam]) -> Option<&'a Ga
 /// 2. Transfer charge along bonds based on electronegativity differences
 /// 3. Dampen by factor 0.5^iteration
 pub fn compute_gasteiger_charges(mol: &mut AcMolecule) -> Result<(), String> {
-    let params = parse_gasteiger_params();
+    let table = gasteiger_params();
     let n = mol.atoms.len();
 
-    // Map atoms to Gasteiger parameter types
-    let gas_types: Vec<String> = mol
+    // Resolve parameters for each atom without String allocations.
+    let atom_params: Vec<GasParam> = mol
         .atoms
         .iter()
-        .map(|a| gaff2_to_gasteiger(&a.gaff2_type, a.atomic_number, a.degree))
-        .collect();
-
-    // Get parameters for each atom
-    let atom_params: Vec<&GasParam> = gas_types
-        .iter()
-        .map(|t| {
-            find_gas_params(t, &params).unwrap_or_else(|| {
-                // Fallback: use default hydrogen params
-                find_gas_params("h", &params).unwrap_or(&params[0])
-            })
+        .map(|a| {
+            let key = gaff2_to_gasteiger(&a.gaff2_type, a.atomic_number, a.degree);
+            table.by_type.get(key).copied().unwrap_or(table.fallback)
         })
         .collect();
 
     // Initialize charges
-    let mut charges = vec![0.0f64; n];
-    for i in 0..n {
-        charges[i] = atom_params[i].formal_charge;
-    }
+    let mut charges: Vec<f64> = atom_params.iter().map(|p| p.formal_charge).collect();
+    let mut chi = vec![0.0_f64; n];
 
     // Iterate
     let max_iter = 6;
@@ -137,13 +142,11 @@ pub fn compute_gasteiger_charges(mol: &mut AcMolecule) -> Result<(), String> {
         let damping = 0.5_f64.powi(iter + 1);
 
         // Compute electronegativity for each atom
-        let chi: Vec<f64> = (0..n)
-            .map(|i| {
-                let p = atom_params[i];
-                let q = charges[i];
-                p.a + p.b * q + p.c * q * q
-            })
-            .collect();
+        for i in 0..n {
+            let p = atom_params[i];
+            let q = charges[i];
+            chi[i] = p.a + p.b * q + p.c * q * q;
+        }
 
         // Transfer charge along each bond
         for bond in &mol.bonds {

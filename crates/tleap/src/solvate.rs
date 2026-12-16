@@ -16,13 +16,11 @@
 //!    do not match up across the boundary).
 //! 8. Add surviving waters as WAT residues and set periodic box dimensions.
 
-use std::collections::HashMap;
-
 use rst_core::element;
 use rst_core::forcefield::atom_types::element_from_type;
 use rst_core::forcefield::residue_lib::ResidueTemplate;
 
-use crate::system::{Atom, System};
+use crate::system::{Atom, Bond, Residue, System};
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -50,101 +48,190 @@ impl Default for SolvateConfig {
 /// image of another (Å). Liquid water's first O-O peak is about 2.8 Å.
 const MIN_PERIODIC_OO: f64 = 2.5;
 
+/// Return up to 3 distinct periodic neighbor cell coordinates along one axis.
+#[inline]
+fn periodic_axis_neighbors(c: usize, n: usize) -> ([usize; 3], usize) {
+    if n == 1 {
+        ([0, 0, 0], 1)
+    } else if n == 2 {
+        ([0, 1, 0], 2)
+    } else {
+        let prev = if c == 0 { n - 1 } else { c - 1 };
+        let next = if c + 1 == n { 0 } else { c + 1 };
+        ([prev, c, next], 3)
+    }
+}
+
 /// Drop waters whose oxygen is within `min_oo` of the periodic image of an
 /// oxygen already kept. Only contacts across a box face count: waters inside
 /// the box come from a pre-equilibrated template and never clash.
 /// `box_dims` is centred at the origin.
+///
+/// Returns the indices of surviving waters into the flat `waters` buffer
+/// (where water `w` occupies `w * atoms_per_water .. (w + 1) * atoms_per_water`).
 fn drop_periodic_clashes(
-    waters: Vec<Vec<[f64; 3]>>,
+    waters: &[[f64; 3]],
+    atoms_per_water: usize,
     oxygen_idx: usize,
     box_dims: [f64; 3],
     min_oo: f64,
-) -> Vec<Vec<[f64; 3]>> {
-    let n_cells = box_dims.map(|b| ((b / min_oo).floor() as i64).max(1));
-    let cell_of = |o: &[f64; 3]| -> [i64; 3] {
-        let mut c = [0i64; 3];
+) -> Vec<usize> {
+    let n_waters = waters.len() / atoms_per_water;
+    let half_box = [box_dims[0] * 0.5, box_dims[1] * 0.5, box_dims[2] * 0.5];
+    let interior_limit = [
+        half_box[0] - min_oo - 1e-9,
+        half_box[1] - min_oo - 1e-9,
+        half_box[2] - min_oo - 1e-9,
+    ];
+    let min_oo_sq = min_oo * min_oo;
+    let inv_box = [1.0 / box_dims[0], 1.0 / box_dims[1], 1.0 / box_dims[2]];
+
+    let n_cells = box_dims.map(|b| ((b / min_oo).floor() as usize).max(1));
+    let ny = n_cells[1];
+    let nz = n_cells[2];
+    let total_cells = n_cells[0] * ny * nz;
+
+    let cell_of = |o: &[f64; 3]| -> [usize; 3] {
+        let mut c = [0usize; 3];
         for d in 0..3 {
-            let frac = (o[d] + box_dims[d] / 2.0) / box_dims[d];
-            c[d] = ((frac * n_cells[d] as f64).floor() as i64).rem_euclid(n_cells[d]);
+            let frac = (o[d] + half_box[d]) * inv_box[d];
+            c[d] = ((frac * n_cells[d] as f64).floor() as isize).rem_euclid(n_cells[d] as isize)
+                as usize;
         }
         c
     };
-    let mut cells: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
-    let mut kept: Vec<Vec<[f64; 3]>> = Vec::with_capacity(waters.len());
-    for water in waters {
-        let o = water[oxygen_idx];
+
+    // Intrusive linked list over the dense 3D periodic cell grid, storing only
+    // boundary waters (interior waters cannot clash across any periodic face).
+    let mut head: Vec<u32> = vec![u32::MAX; total_cells];
+    let mut next: Vec<u32> = Vec::new();
+    let mut boundary_oxygens: Vec<[f64; 3]> = Vec::new();
+    let mut kept: Vec<usize> = Vec::with_capacity(n_waters);
+
+    for w in 0..n_waters {
+        let o = waters[w * atoms_per_water + oxygen_idx];
+        if o[0].abs() < interior_limit[0]
+            && o[1].abs() < interior_limit[1]
+            && o[2].abs() < interior_limit[2]
+        {
+            kept.push(w);
+            continue;
+        }
+
         let c = cell_of(&o);
-        let mut neighbours = std::collections::HashSet::new();
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    let d = [dx, dy, dz];
-                    neighbours.insert([0, 1, 2].map(|k| (c[k] + d[k]).rem_euclid(n_cells[k])));
+        let (xs, nx_len) = periodic_axis_neighbors(c[0], n_cells[0]);
+        let (ys, ny_len) = periodic_axis_neighbors(c[1], n_cells[1]);
+        let (zs, nz_len) = periodic_axis_neighbors(c[2], n_cells[2]);
+
+        let mut clashes = false;
+        'search: for &cx in &xs[..nx_len] {
+            for &cy in &ys[..ny_len] {
+                let row = (cx * ny + cy) * nz;
+                for &cz in &zs[..nz_len] {
+                    let mut entry = head[row + cz];
+                    while entry != u32::MAX {
+                        let other = boundary_oxygens[entry as usize];
+                        let mut wrapped = false;
+                        let mut r2 = 0.0;
+                        for d in 0..3 {
+                            let delta = o[d] - other[d];
+                            let shift = (delta * inv_box[d]).round();
+                            wrapped |= shift != 0.0;
+                            let m = delta - shift * box_dims[d];
+                            r2 += m * m;
+                        }
+                        if wrapped && r2 < min_oo_sq {
+                            clashes = true;
+                            break 'search;
+                        }
+                        entry = next[entry as usize];
+                    }
                 }
             }
         }
-        let clashes = neighbours
-            .iter()
-            .filter_map(|k| cells.get(k))
-            .flatten()
-            .any(|&j| {
-                let other = kept[j][oxygen_idx];
-                let mut wrapped = false;
-                let mut r2 = 0.0;
-                for d in 0..3 {
-                    let delta = o[d] - other[d];
-                    let shift = (delta / box_dims[d]).round();
-                    wrapped |= shift != 0.0;
-                    let m = delta - shift * box_dims[d];
-                    r2 += m * m;
-                }
-                wrapped && r2 < min_oo * min_oo
-            });
+
         if !clashes {
-            cells.entry(c).or_default().push(kept.len());
-            kept.push(water);
+            let cell_idx = (c[0] * ny + c[1]) * nz + c[2];
+            let entry_idx = boundary_oxygens.len() as u32;
+            boundary_oxygens.push(o);
+            next.push(head[cell_idx]);
+            head[cell_idx] = entry_idx;
+            kept.push(w);
         }
     }
+
     kept
 }
 
 // ---------------------------------------------------------------------------
-// Cell list for spatial hashing
+// Dense 3D CSR cell list for solute proximity queries
 // ---------------------------------------------------------------------------
 
-/// A spatial hash grid for fast proximity queries.
-///
-/// Solute atom indices are inserted into grid cells of side length `cell_size`.
-/// Proximity checks against query positions visit only the 27 neighboring cells
-/// (the target cell plus 26 Moore neighbors), ensuring worst-case O(1) lookups
-/// for uniform distributions.
+/// A dense 3D spatial grid (CSR layout) for fast proximity queries against
+/// solute atoms.
 struct CellList {
-    cells: HashMap<(i32, i32, i32), Vec<usize>>,
-    cell_size: f64,
+    origin: [f64; 3],
+    inv_cell_size: f64,
+    dims: [usize; 3],
+    offsets: Vec<usize>,
+    atom_indices: Vec<usize>,
 }
 
 impl CellList {
-    /// Create an empty cell list with the given cell side length.
-    fn new(cell_size: f64) -> Self {
-        Self {
-            cells: HashMap::new(),
-            cell_size,
+    /// Build a dense 3D CSR cell list over `positions` bounded by `[bbox_min, bbox_max]`.
+    fn build(
+        positions: &[[f64; 3]],
+        bbox_min: [f64; 3],
+        bbox_max: [f64; 3],
+        cell_size: f64,
+    ) -> Self {
+        let inv_cell_size = 1.0 / cell_size;
+        let dims = [
+            (((bbox_max[0] - bbox_min[0]) * inv_cell_size).floor() as usize) + 1,
+            (((bbox_max[1] - bbox_min[1]) * inv_cell_size).floor() as usize) + 1,
+            (((bbox_max[2] - bbox_min[2]) * inv_cell_size).floor() as usize) + 1,
+        ];
+        let [nx, ny, nz] = dims;
+        let n_cells = nx * ny * nz;
+        let mut counts = vec![0usize; n_cells];
+
+        let cell_of = |pos: &[f64; 3]| -> usize {
+            let ix = (((pos[0] - bbox_min[0]) * inv_cell_size).floor() as isize)
+                .clamp(0, nx as isize - 1) as usize;
+            let iy = (((pos[1] - bbox_min[1]) * inv_cell_size).floor() as isize)
+                .clamp(0, ny as isize - 1) as usize;
+            let iz = (((pos[2] - bbox_min[2]) * inv_cell_size).floor() as isize)
+                .clamp(0, nz as isize - 1) as usize;
+            (ix * ny + iy) * nz + iz
+        };
+
+        for pos in positions {
+            counts[cell_of(pos)] += 1;
         }
-    }
 
-    /// Map a position to its cell key.
-    fn cell_key(&self, pos: &[f64; 3]) -> (i32, i32, i32) {
-        (
-            (pos[0] / self.cell_size).floor() as i32,
-            (pos[1] / self.cell_size).floor() as i32,
-            (pos[2] / self.cell_size).floor() as i32,
-        )
-    }
+        let mut offsets = Vec::with_capacity(n_cells + 1);
+        let mut sum = 0usize;
+        offsets.push(0);
+        for c in counts {
+            sum += c;
+            offsets.push(sum);
+        }
 
-    /// Insert an atom index at the given position.
-    fn insert(&mut self, idx: usize, pos: &[f64; 3]) {
-        let key = self.cell_key(pos);
-        self.cells.entry(key).or_default().push(idx);
+        let mut cursor = offsets[..n_cells].to_vec();
+        let mut atom_indices = vec![0usize; positions.len()];
+        for (i, pos) in positions.iter().enumerate() {
+            let cell = cell_of(pos);
+            atom_indices[cursor[cell]] = i;
+            cursor[cell] += 1;
+        }
+
+        Self {
+            origin: bbox_min,
+            inv_cell_size,
+            dims,
+            offsets,
+            atom_indices,
+        }
     }
 
     /// Whether any query atom is closer to an indexed atom than `closeness`
@@ -160,25 +247,43 @@ impl CellList {
         all_radii: &[f64],
         closeness: f64,
     ) -> bool {
-        for (qpos, &qr) in query_positions.iter().zip(query_radii) {
-            let (cx, cy, cz) = self.cell_key(qpos);
+        let [nx, ny, nz] = self.dims;
+        let nx_i = nx as isize;
+        let ny_i = ny as isize;
+        let nz_i = nz as isize;
 
-            // Check the 3x3x3 neighborhood (27 cells).
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        let neighbor_key = (cx + dx, cy + dy, cz + dz);
-                        if let Some(indices) = self.cells.get(&neighbor_key) {
-                            for &idx in indices {
-                                let sp = &all_positions[idx];
-                                let dx = qpos[0] - sp[0];
-                                let dy = qpos[1] - sp[1];
-                                let dz = qpos[2] - sp[2];
-                                let dist_sq = dx * dx + dy * dy + dz * dz;
-                                let cutoff = closeness * (qr + all_radii[idx]);
-                                if dist_sq < cutoff * cutoff {
-                                    return true;
-                                }
+        for (qpos, &qr) in query_positions.iter().zip(query_radii) {
+            let cx = ((qpos[0] - self.origin[0]) * self.inv_cell_size).floor() as isize;
+            let cy = ((qpos[1] - self.origin[1]) * self.inv_cell_size).floor() as isize;
+            let cz = ((qpos[2] - self.origin[2]) * self.inv_cell_size).floor() as isize;
+
+            if cx + 1 < 0 || cx > nx_i || cy + 1 < 0 || cy > ny_i || cz + 1 < 0 || cz > nz_i {
+                continue;
+            }
+
+            let x0 = (cx - 1).max(0) as usize;
+            let x1 = (cx + 1).min(nx_i - 1) as usize;
+            let y0 = (cy - 1).max(0) as usize;
+            let y1 = (cy + 1).min(ny_i - 1) as usize;
+            let z0 = (cz - 1).max(0) as usize;
+            let z1 = (cz + 1).min(nz_i - 1) as usize;
+
+            for ix in x0..=x1 {
+                for iy in y0..=y1 {
+                    let row = (ix * ny + iy) * nz;
+                    for iz in z0..=z1 {
+                        let cell = row + iz;
+                        let start = self.offsets[cell];
+                        let end = self.offsets[cell + 1];
+                        for &idx in &self.atom_indices[start..end] {
+                            let sp = &all_positions[idx];
+                            let dx = qpos[0] - sp[0];
+                            let dy = qpos[1] - sp[1];
+                            let dz = qpos[2] - sp[2];
+                            let dist_sq = dx * dx + dy * dy + dz * dz;
+                            let cutoff = closeness * (qr + all_radii[idx]);
+                            if dist_sq < cutoff * cutoff {
+                                return true;
                             }
                         }
                     }
@@ -213,16 +318,12 @@ struct WaterPrototype {
     oxygen_idx: usize,
 }
 
-/// Positions for one water molecule.
-struct WaterMol {
-    positions: Vec<[f64; 3]>,
-}
-
 /// Extract the water prototype (atom names, types, charges, masses, atomic
-/// numbers, bonds) and all water molecule positions from `template`.
+/// numbers, bonds) and all water molecule positions (in a flat buffer of
+/// `n_waters * atoms_per_water` entries) from `template`.
 fn extract_water_template(
     template: &ResidueTemplate,
-) -> Result<(WaterPrototype, Vec<WaterMol>), String> {
+) -> Result<(WaterPrototype, Vec<[f64; 3]>, f64), String> {
     let first_res = template
         .residues
         .first()
@@ -300,7 +401,8 @@ fn extract_water_template(
         oxygen_idx,
     };
 
-    let mut waters = Vec::with_capacity(template.residues.len());
+    let mut waters = Vec::with_capacity(template.residues.len() * atoms_per_water);
+    let mut max_offset_sq = 0.0_f64;
     for sub_res in &template.residues {
         if sub_res.atom_count != atoms_per_water {
             return Err(format!(
@@ -320,12 +422,21 @@ fn extract_water_template(
                 template.positions.len()
             ));
         }
-        waters.push(WaterMol {
-            positions: template.positions[start..end].to_vec(),
-        });
+        let slice = &template.positions[start..end];
+        let o_pos = slice[oxygen_idx];
+        for p in slice {
+            let dx = p[0] - o_pos[0];
+            let dy = p[1] - o_pos[1];
+            let dz = p[2] - o_pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 > max_offset_sq {
+                max_offset_sq = d2;
+            }
+        }
+        waters.extend_from_slice(slice);
     }
 
-    Ok((prototype, waters))
+    Ok((prototype, waters, max_offset_sq.sqrt()))
 }
 
 // ---------------------------------------------------------------------------
@@ -424,12 +535,13 @@ pub fn solvate_box(
     // -----------------------------------------------------------------------
     // Step 5: Extract template water prototype and molecules
     // -----------------------------------------------------------------------
-    let (water_proto, template_waters) = extract_water_template(water_template)?;
+    let (water_proto, template_waters, water_max_offset) = extract_water_template(water_template)?;
     let atoms_per_water = water_proto.atoms.len();
+    let n_template_waters = template_waters.len() / atoms_per_water;
     let oxygen_idx = water_proto.oxygen_idx;
 
     // -----------------------------------------------------------------------
-    // Step 6: Build cell list for the solute
+    // Step 6: Build dense 3D CSR cell list for the solute
     // -----------------------------------------------------------------------
     let radius_of = |atom_type: &str| {
         vdw_radius(atom_type).ok_or_else(|| {
@@ -459,42 +571,49 @@ pub fn solvate_box(
 
     // Collect solute positions into a contiguous array for cache efficiency.
     let solute_positions: Vec<[f64; 3]> = system.atoms.iter().map(|a| a.position).collect();
+    let cell_list = CellList::build(&solute_positions, bbox_min, bbox_max, cell_size);
 
-    let mut cell_list = CellList::new(cell_size);
-    for (i, pos) in solute_positions.iter().enumerate() {
-        cell_list.insert(i, pos);
-    }
+    // Solute AABB padded by max_cutoff + water_max_offset for O(1) fast-reject
+    // of waters whose oxygen is too far from the solute to possibly clash.
+    let aabb_pad = max_cutoff + water_max_offset;
+    let solute_aabb_min = [
+        bbox_min[0] - aabb_pad,
+        bbox_min[1] - aabb_pad,
+        bbox_min[2] - aabb_pad,
+    ];
+    let solute_aabb_max = [
+        bbox_max[0] + aabb_pad,
+        bbox_max[1] + aabb_pad,
+        bbox_max[2] + aabb_pad,
+    ];
 
     // -----------------------------------------------------------------------
-    // Step 7: Tile water molecules, reject clashing / out-of-box ones
+    // Step 7: Tile water molecules into a flat Vec<[f64; 3]>, rejecting
+    //         out-of-box and solute-clashing waters
     // -----------------------------------------------------------------------
-
-    // Collect surviving water molecule positions.
-    let mut surviving_waters: Vec<Vec<[f64; 3]>> = Vec::new();
-
-    // Pre-estimate capacity: total waters = n_x * n_y * n_z * template_waters.len()
-    // A large fraction will be removed, but reserving avoids many reallocations.
-    let estimated_total = (n_x as usize) * (n_y as usize) * (n_z as usize) * template_waters.len();
-    surviving_waters.reserve(estimated_total / 4); // rough guess
+    let estimated_total = (n_x as usize) * (n_y as usize) * (n_z as usize) * n_template_waters;
+    let mut candidate_waters: Vec<[f64; 3]> =
+        Vec::with_capacity((estimated_total / 4) * atoms_per_water);
+    let mut scratch = vec![[0.0_f64; 3]; atoms_per_water];
 
     for ix in 0..n_x {
         for iy in 0..n_y {
             for iz in 0..n_z {
-                // Offset for this replica, centered at origin.
                 let offset = [
                     ix as f64 * template_box[0] - half_total[0],
                     iy as f64 * template_box[1] - half_total[1],
                     iz as f64 * template_box[2] - half_total[2],
                 ];
 
-                for water in &template_waters {
-                    // --- Boundary check: oxygen center must be inside the target box ---
-                    let o_template = water.positions[oxygen_idx];
+                for tw in 0..n_template_waters {
+                    let base = tw * atoms_per_water;
+                    let o_template = template_waters[base + oxygen_idx];
                     let o_pos = [
                         o_template[0] + offset[0],
                         o_template[1] + offset[1],
                         o_template[2] + offset[2],
                     ];
+                    // --- Boundary check: oxygen center must be inside the target box ---
                     if o_pos[0] < -half_box[0]
                         || o_pos[0] > half_box[0]
                         || o_pos[1] < -half_box[1]
@@ -505,32 +624,48 @@ pub fn solvate_box(
                         continue;
                     }
 
-                    // Compute offset positions for all atoms in this water.
-                    let positions: Vec<[f64; 3]> = water
-                        .positions
-                        .iter()
-                        .map(|p| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]])
-                        .collect();
+                    // --- Solute AABB fast-reject: skip cell-list query if outside solute AABB ---
+                    let near_solute = o_pos[0] >= solute_aabb_min[0]
+                        && o_pos[0] <= solute_aabb_max[0]
+                        && o_pos[1] >= solute_aabb_min[1]
+                        && o_pos[1] <= solute_aabb_max[1]
+                        && o_pos[2] >= solute_aabb_min[2]
+                        && o_pos[2] <= solute_aabb_max[2];
 
-                    // --- Collision check: any water atom within closeness of solute ---
-                    if cell_list.any_overlap(
-                        &positions,
-                        &water_radii,
-                        &solute_positions,
-                        &solute_radii,
-                        config.closeness,
-                    ) {
-                        continue;
+                    if near_solute {
+                        for (dst, src) in scratch
+                            .iter_mut()
+                            .zip(&template_waters[base..base + atoms_per_water])
+                        {
+                            *dst = [src[0] + offset[0], src[1] + offset[1], src[2] + offset[2]];
+                        }
+                        if cell_list.any_overlap(
+                            &scratch,
+                            &water_radii,
+                            &solute_positions,
+                            &solute_radii,
+                            config.closeness,
+                        ) {
+                            continue;
+                        }
+                        candidate_waters.extend_from_slice(&scratch);
+                    } else {
+                        for src in &template_waters[base..base + atoms_per_water] {
+                            candidate_waters.push([
+                                src[0] + offset[0],
+                                src[1] + offset[1],
+                                src[2] + offset[2],
+                            ]);
+                        }
                     }
-
-                    surviving_waters.push(positions);
                 }
             }
         }
     }
 
-    let mut surviving_waters = drop_periodic_clashes(
-        surviving_waters,
+    let mut surviving_indices = drop_periodic_clashes(
+        &candidate_waters,
+        atoms_per_water,
         oxygen_idx,
         [box_x, box_y, box_z],
         MIN_PERIODIC_OO,
@@ -540,38 +675,46 @@ pub fn solvate_box(
     // Step 8: Sort surviving waters for cache-friendly insertion
     // -----------------------------------------------------------------------
     // Sort by oxygen Z, then Y, then X (space-filling order).
-    surviving_waters.sort_unstable_by(|a, b| {
-        let cmp_z = a[oxygen_idx][2]
-            .partial_cmp(&b[oxygen_idx][2])
+    surviving_indices.sort_unstable_by(|&a, &b| {
+        let oa = candidate_waters[a * atoms_per_water + oxygen_idx];
+        let ob = candidate_waters[b * atoms_per_water + oxygen_idx];
+        let cmp_z = oa[2]
+            .partial_cmp(&ob[2])
             .unwrap_or(std::cmp::Ordering::Equal);
         if cmp_z != std::cmp::Ordering::Equal {
             return cmp_z;
         }
-        let cmp_y = a[oxygen_idx][1]
-            .partial_cmp(&b[oxygen_idx][1])
+        let cmp_y = oa[1]
+            .partial_cmp(&ob[1])
             .unwrap_or(std::cmp::Ordering::Equal);
         if cmp_y != std::cmp::Ordering::Equal {
             return cmp_y;
         }
-        a[oxygen_idx][0]
-            .partial_cmp(&b[oxygen_idx][0])
+        oa[0]
+            .partial_cmp(&ob[0])
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
     // -----------------------------------------------------------------------
-    // Step 9: Add surviving water molecules to the system
+    // Step 9: Push surviving water molecules directly into System
     // -----------------------------------------------------------------------
-    let n_waters = surviving_waters.len();
+    let n_waters = surviving_indices.len();
 
-    // Pre-allocate capacity in the system vectors.
     system.atoms.reserve(n_waters * atoms_per_water);
     system.bonds.reserve(n_waters * water_proto.bonds.len());
     system.residues.reserve(n_waters);
 
-    for (wat_idx, positions) in surviving_waters.iter().enumerate() {
-        let mut atoms = Vec::with_capacity(atoms_per_water);
-        for (proto, &pos) in water_proto.atoms.iter().zip(positions.iter()) {
-            atoms.push(Atom {
+    for (wat_idx, &w) in surviving_indices.iter().enumerate() {
+        let residue_idx = system.residues.len();
+        let atom_base = system.atoms.len();
+        let pos_base = w * atoms_per_water;
+
+        for (proto, &pos) in water_proto
+            .atoms
+            .iter()
+            .zip(&candidate_waters[pos_base..pos_base + atoms_per_water])
+        {
+            system.atoms.push(Atom {
                 name: proto.name.clone(),
                 atom_type: proto.atom_type.clone(),
                 element: proto.element.clone(),
@@ -579,16 +722,25 @@ pub fn solvate_box(
                 mass: proto.mass,
                 atomic_number: proto.atomic_number,
                 position: pos,
-                residue_idx: 0, // will be overwritten by add_residue
+                residue_idx,
             });
         }
 
-        // Sequential sequence numbers starting after existing residues.
-        let seq_num = (system.n_residues() as i32) + 1;
-        let bonds: Vec<(usize, usize)> = water_proto.bonds.clone();
-        system.add_residue(&water_proto.residue_name, 'W', seq_num, atoms, bonds);
+        let seq_num = (residue_idx as i32) + 1;
+        system.residues.push(Residue {
+            name: water_proto.residue_name.clone(),
+            chain_id: 'W',
+            seq_num,
+            atom_range: atom_base..atom_base + atoms_per_water,
+        });
 
-        // Log progress periodically for large solvation runs.
+        for &(a, b) in &water_proto.bonds {
+            system.bonds.push(Bond {
+                atom1: atom_base + a,
+                atom2: atom_base + b,
+            });
+        }
+
         if (wat_idx + 1) % 5000 == 0 {
             log::debug!("Added {}/{} water molecules", wat_idx + 1, n_waters);
         }
