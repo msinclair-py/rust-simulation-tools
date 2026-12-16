@@ -357,6 +357,26 @@ fn bench_sa_energy(c: &mut Criterion) {
             );
         }
     }
+
+    // inp=2 cavity + WCA dispersion benchmark
+    {
+        let inp2_params = SaParams::cavity_dispersion();
+        for &(n_res, atoms_per_res) in SYSTEM_SIZES.iter().take(3) {
+            let top = build_synthetic_topology(n_res, atoms_per_res);
+            let coords = build_synthetic_coords(top.n_atoms());
+            let label = format!("{}atoms", top.n_atoms());
+
+            group.throughput(Throughput::Elements(top.n_atoms() as u64));
+
+            group.bench_with_input(
+                BenchmarkId::new("inp2_wca", &label),
+                &(&top, &coords, &inp2_params),
+                |b, &(top, coords, params)| {
+                    b.iter(|| compute_sa_energy(black_box(top), black_box(coords), params));
+                },
+            );
+        }
+    }
     group.finish();
 }
 

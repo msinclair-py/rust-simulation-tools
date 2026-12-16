@@ -354,6 +354,27 @@ pub fn compute_pb_energy(topology: &Topology, coords: &[[f64; 3]], params: &PbPa
     }
 }
 
+/// Compute total and per-atom PB reaction-field energies in a single solve pair.
+pub(crate) fn compute_pb_per_atom_and_total(
+    topology: &Topology,
+    coords: &[[f64; 3]],
+    params: &PbParams,
+) -> (f64, Vec<f64>) {
+    let (fine_grid, (result_solv, e_solv), (result_ref, e_ref)) =
+        solve_pb_pair(topology, coords, params);
+    let charges = topology.charges();
+    let e_solv_per_atom =
+        compute_elec_energy_per_atom(&fine_grid, &result_solv.potential, coords, charges);
+    let e_ref_per_atom =
+        compute_elec_energy_per_atom(&fine_grid, &result_ref.potential, coords, charges);
+    let per_atom = e_solv_per_atom
+        .into_iter()
+        .zip(e_ref_per_atom)
+        .map(|(s, r)| s - r)
+        .collect();
+    (e_solv - e_ref, per_atom)
+}
+
 /// Compute per-atom PB reaction-field energy `0.5 * q_i * (phi_solv(r_i) - phi_ref(r_i))`
 /// in kcal/mol. The sum over all atoms equals [`compute_pb_energy`]`(...).total`.
 pub fn compute_pb_per_atom(
@@ -361,17 +382,7 @@ pub fn compute_pb_per_atom(
     coords: &[[f64; 3]],
     params: &PbParams,
 ) -> Vec<f64> {
-    let (fine_grid, (result_solv, _), (result_ref, _)) = solve_pb_pair(topology, coords, params);
-    let charges = topology.charges();
-    let e_solv_per_atom =
-        compute_elec_energy_per_atom(&fine_grid, &result_solv.potential, coords, charges);
-    let e_ref_per_atom =
-        compute_elec_energy_per_atom(&fine_grid, &result_ref.potential, coords, charges);
-    e_solv_per_atom
-        .into_iter()
-        .zip(e_ref_per_atom)
-        .map(|(s, r)| s - r)
-        .collect()
+    compute_pb_per_atom_and_total(topology, coords, params).1
 }
 
 /// Compute PB polar solvation energy on `topology` or an optional subset `selection`,
