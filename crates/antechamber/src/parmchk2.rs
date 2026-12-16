@@ -206,15 +206,29 @@ pub fn generate_frcmod_with_base(
     config: &Parmchk2Config,
 ) -> Result<Parmchk2Result, String> {
     let n = mol.atoms.len();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for b in &mol.bonds {
-        adj[b.atom1].push(b.atom2);
-        adj[b.atom2].push(b.atom1);
-    }
-    for nbrs in &mut adj {
-        nbrs.sort_unstable();
-        nbrs.dedup();
-    }
+    // Reuse pre-built `mol.atoms[*].neighbors` when populated; only build a
+    // fallback adjacency list for manually constructed molecules without neighbors.
+    let fallback_adj: Option<Vec<Vec<usize>>> =
+        if !mol.bonds.is_empty() && mol.atoms.iter().all(|a| a.neighbors.is_empty()) {
+            let mut adj = vec![Vec::new(); n];
+            for b in &mol.bonds {
+                adj[b.atom1].push(b.atom2);
+                adj[b.atom2].push(b.atom1);
+            }
+            for nbrs in &mut adj {
+                nbrs.sort_unstable();
+                nbrs.dedup();
+            }
+            Some(adj)
+        } else {
+            None
+        };
+    let neighbors_of = |i: usize| -> &[usize] {
+        match &fallback_adj {
+            Some(adj) => &adj[i],
+            None => &mol.atoms[i].neighbors,
+        }
+    };
 
     let mut overlay = ParameterSet::new();
     let mut terms = Vec::new();
@@ -224,48 +238,40 @@ pub fn generate_frcmod_with_base(
     let mut impropers_out = Vec::new();
 
     // 1. Missing bonds
-    let mut seen_bonds: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen_bonds: BTreeSet<(&str, &str)> = BTreeSet::new();
     for b in &mol.bonds {
         let t1 = mol.atoms[b.atom1].gaff2_type.as_str();
         let t2 = mol.atoms[b.atom2].gaff2_type.as_str();
-        let key = if t1 <= t2 {
-            (t1.to_string(), t2.to_string())
-        } else {
-            (t2.to_string(), t1.to_string())
-        };
-        if !seen_bonds.insert(key.clone()) {
+        let key = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+        if !seen_bonds.insert(key) {
             continue;
         }
-        if base.bond(&key.0, &key.1).is_some() {
+        if base.bond(key.0, key.1).is_some() {
             continue;
         }
-        let (bp, term) = estimate_bond(&key.0, &key.1, base);
+        let (bp, term) = estimate_bond(key.0, key.1, base);
         overlay.insert_bond(bp.clone());
         terms.push(term.clone());
         bonds_out.push((bp, term));
     }
 
     // 2. Missing angles
-    let mut seen_angles: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut seen_angles: BTreeSet<(&str, &str, &str)> = BTreeSet::new();
     for j in 0..n {
         let t2 = mol.atoms[j].gaff2_type.as_str();
-        let nbrs = &adj[j];
+        let nbrs = neighbors_of(j);
         for a in 0..nbrs.len() {
             for b in (a + 1)..nbrs.len() {
                 let t1 = mol.atoms[nbrs[a]].gaff2_type.as_str();
                 let t3 = mol.atoms[nbrs[b]].gaff2_type.as_str();
-                let key = if t1 <= t3 {
-                    (t1.to_string(), t2.to_string(), t3.to_string())
-                } else {
-                    (t3.to_string(), t2.to_string(), t1.to_string())
-                };
-                if !seen_angles.insert(key.clone()) {
+                let key = if t1 <= t3 { (t1, t2, t3) } else { (t3, t2, t1) };
+                if !seen_angles.insert(key) {
                     continue;
                 }
-                if base.angle(&key.0, &key.1, &key.2).is_some() {
+                if base.angle(key.0, key.1, key.2).is_some() {
                     continue;
                 }
-                let (ap, term) = estimate_angle(&key.0, &key.1, &key.2, base);
+                let (ap, term) = estimate_angle(key.0, key.1, key.2, base);
                 overlay.insert_angle(ap.clone());
                 terms.push(term.clone());
                 angles_out.push((ap, term));
@@ -274,41 +280,31 @@ pub fn generate_frcmod_with_base(
     }
 
     // 3. Missing proper dihedrals
-    let mut seen_dihedrals: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+    let mut seen_dihedrals: BTreeSet<(&str, &str, &str, &str)> = BTreeSet::new();
     for b in &mol.bonds {
         let (j, k) = (b.atom1, b.atom2);
         let t2 = mol.atoms[j].gaff2_type.as_str();
         let t3 = mol.atoms[k].gaff2_type.as_str();
-        for &i in &adj[j] {
+        for &i in neighbors_of(j) {
             if i == k {
                 continue;
             }
             let t1 = mol.atoms[i].gaff2_type.as_str();
-            for &l in &adj[k] {
+            for &l in neighbors_of(k) {
                 if l == j || l == i {
                     continue;
                 }
                 let t4 = mol.atoms[l].gaff2_type.as_str();
-                let fwd = (
-                    t1.to_string(),
-                    t2.to_string(),
-                    t3.to_string(),
-                    t4.to_string(),
-                );
-                let rev = (
-                    t4.to_string(),
-                    t3.to_string(),
-                    t2.to_string(),
-                    t1.to_string(),
-                );
+                let fwd = (t1, t2, t3, t4);
+                let rev = (t4, t3, t2, t1);
                 let key = if fwd <= rev { fwd } else { rev };
-                if !seen_dihedrals.insert(key.clone()) {
+                if !seen_dihedrals.insert(key) {
                     continue;
                 }
-                if base.dihedral(&key.0, &key.1, &key.2, &key.3).is_some() {
+                if base.dihedral(key.0, key.1, key.2, key.3).is_some() {
                     continue;
                 }
-                let (dp, term) = estimate_dihedral(&key.0, &key.1, &key.2, &key.3, base);
+                let (dp, term) = estimate_dihedral(key.0, key.1, key.2, key.3, base);
                 overlay.insert_dihedral(dp.clone());
                 terms.push(term.clone());
                 dihedrals_out.push((dp, term));
@@ -317,9 +313,10 @@ pub fn generate_frcmod_with_base(
     }
 
     // 4. Missing planar improper dihedrals
-    let mut seen_impropers: BTreeSet<([String; 3], String)> = BTreeSet::new();
+    let mut seen_impropers: BTreeSet<([&str; 3], &str)> = BTreeSet::new();
     for c in 0..n {
-        if adj[c].len() != 3 {
+        let nbrs = neighbors_of(c);
+        if nbrs.len() != 3 {
             continue;
         }
         let tc = mol.atoms[c].gaff2_type.as_str();
@@ -327,19 +324,19 @@ pub fn generate_frcmod_with_base(
             continue;
         }
         let mut outer = [
-            mol.atoms[adj[c][0]].gaff2_type.clone(),
-            mol.atoms[adj[c][1]].gaff2_type.clone(),
-            mol.atoms[adj[c][2]].gaff2_type.clone(),
+            mol.atoms[nbrs[0]].gaff2_type.as_str(),
+            mol.atoms[nbrs[1]].gaff2_type.as_str(),
+            mol.atoms[nbrs[2]].gaff2_type.as_str(),
         ];
-        outer.sort();
-        let key = (outer.clone(), tc.to_string());
+        outer.sort_unstable();
+        let key = (outer, tc);
         if !seen_impropers.insert(key) {
             continue;
         }
-        if base.improper(&outer[0], &outer[1], tc, &outer[2]).is_some() {
+        if base.improper(outer[0], outer[1], tc, outer[2]).is_some() {
             continue;
         }
-        if let Some((ip, term)) = estimate_improper(&outer[0], &outer[1], tc, &outer[2], base) {
+        if let Some((ip, term)) = estimate_improper(outer[0], outer[1], tc, outer[2], base) {
             overlay.insert_improper(ip.clone());
             terms.push(term.clone());
             impropers_out.push((ip, term));

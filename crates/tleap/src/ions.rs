@@ -5,7 +5,7 @@
 //! them with monatomic ions. A minimum inter-ion distance constraint is
 //! enforced to prevent clustering.
 
-use crate::system::{Atom, System};
+use crate::system::{Atom, Residue, System};
 use rst_core::element;
 use rst_core::forcefield::atom_types::element_from_type;
 use rst_core::forcefield::residue_lib::ResidueLibrary;
@@ -604,30 +604,33 @@ fn apply_replacements(
     // Remove all water atoms in one pass.
     system.remove_atoms(&atoms_to_remove);
 
-    // Now add each ion as a new residue.
-    for pos in &ion_positions {
-        let ion_atom = Atom {
+    // Give each ion a residue number after every existing one, so PDB
+    // readers (tleap) don't merge consecutive same-named ions. (Ions
+    // replace waters, so the residue count alone can repeat a number.)
+    let base_seq_num = system.residues.iter().map(|r| r.seq_num).max().unwrap_or(0) + 1;
+    system.atoms.reserve(ion_positions.len());
+    system.residues.reserve(ion_positions.len());
+
+    // Now add each ion directly as a new monatomic residue.
+    for (offset, &pos) in ion_positions.iter().enumerate() {
+        let residue_idx = system.residues.len();
+        let atom_idx = system.atoms.len();
+        system.atoms.push(Atom {
             name: ion_atom_name.to_owned(),
             atom_type: ion_atom_type.to_owned(),
             element: ion_element.to_owned(),
             charge: ion_charge,
             mass: ion_mass,
             atomic_number: ion_atomic_number,
-            position: *pos,
-            residue_idx: 0, // overwritten by add_residue
-        };
-
-        // Give each ion a residue number after every existing one, so PDB
-        // readers (tleap) don't merge consecutive same-named ions. (Ions
-        // replace waters, so the residue count alone can repeat a number.)
-        let seq_num = system.residues.iter().map(|r| r.seq_num).max().unwrap_or(0) + 1;
-        system.add_residue(
-            ion_name,
-            ' ', // chain_id: ions typically have no chain
-            seq_num,
-            vec![ion_atom],
-            vec![], // monatomic ion has no internal bonds
-        );
+            position: pos,
+            residue_idx,
+        });
+        system.residues.push(Residue {
+            name: ion_name.to_owned(),
+            chain_id: ' ', // ions typically have no chain
+            seq_num: base_seq_num + offset as i32,
+            atom_range: atom_idx..atom_idx + 1,
+        });
     }
 }
 
