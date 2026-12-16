@@ -7,9 +7,7 @@
 //! solvation for the complex, receptor, and ligand subsystems.
 
 use crate::decomposition::{decompose_from_inputs, DecompositionResult, FrameDecompositionInputs};
-use crate::gb_energy::{
-    compute_born_radii, compute_gb_energy, compute_gb_per_atom_from_radii, GbParams,
-};
+use crate::gb_energy::GbParams;
 use crate::pb_energy::{compute_pb_energy, compute_pb_per_atom, PbParams};
 use crate::sa_energy::{compute_sa_energy_with_model, SaEnergy, SaParams};
 use crate::subsystem::{
@@ -156,27 +154,35 @@ pub struct TrajectoryOptions {
     pub range: FrameRange,
 }
 
-/// Prebuilt topology, MM, GB, and SASA evaluators for a single subsystem
+/// Precomputed polar-solvation evaluator for a [`PreparedSubsystem`].
+enum PreparedPolar {
+    Gb(Box<GbEvaluator>),
+    Pb(PbParams),
+}
+
+/// Prebuilt topology, MM, polar-solvation, and SASA evaluators for a single subsystem
 /// (complex, receptor, or ligand).
 struct PreparedSubsystem {
     topology: Topology,
     mm: MmModel,
-    gb: Option<GbEvaluator>,
+    polar: PreparedPolar,
     sasa: SasaModel,
 }
 
 impl PreparedSubsystem {
     fn new(topology: Topology, solvation_method: &SolvationMethod, sasa_cfg: SasaConfig) -> Self {
         let mm = MmModel::new(&topology);
-        let gb = match solvation_method {
-            SolvationMethod::GB(gb_params) => Some(GbEvaluator::new(&topology, gb_params.clone())),
-            SolvationMethod::PB(_) => None,
+        let polar = match solvation_method {
+            SolvationMethod::GB(gb_params) => {
+                PreparedPolar::Gb(Box::new(GbEvaluator::new(&topology, gb_params.clone())))
+            }
+            SolvationMethod::PB(pb_params) => PreparedPolar::Pb(pb_params.clone()),
         };
         let sasa = SasaModel::from_radii(topology.radii(), sasa_cfg);
         Self {
             topology,
             mm,
-            gb,
+            polar,
             sasa,
         }
     }
@@ -184,13 +190,15 @@ impl PreparedSubsystem {
     fn evaluate(
         &self,
         coords: &[[f64; 3]],
-        solvation_method: &SolvationMethod,
+        _solvation_method: &SolvationMethod,
         sa_params: &SaParams,
     ) -> SubsystemEnergy {
         let mm = self.mm.energy(&self.topology, coords);
-        let polar = match (&self.gb, solvation_method) {
-            (Some(gb), SolvationMethod::GB(_)) => gb.energy(coords).total,
-            _ => compute_polar_energy(&self.topology, coords, solvation_method),
+        let polar = match &self.polar {
+            PreparedPolar::Gb(gb) => gb.energy(coords).total,
+            PreparedPolar::Pb(pb_params) => {
+                compute_pb_energy(&self.topology, coords, pb_params).total
+            }
         };
         let sa = self.compute_sa(coords, sa_params);
         SubsystemEnergy {
@@ -203,20 +211,14 @@ impl PreparedSubsystem {
     fn compute_polar_per_atom(
         &self,
         coords: &[[f64; 3]],
-        solvation_method: &SolvationMethod,
+        _solvation_method: &SolvationMethod,
     ) -> Vec<f64> {
-        match (&self.gb, solvation_method) {
-            (Some(gb), SolvationMethod::GB(_)) => {
+        match &self.polar {
+            PreparedPolar::Gb(gb) => {
                 let born_radii = gb.born_radii(coords);
                 gb.per_atom_energy_from_radii(coords, &born_radii)
             }
-            (_, SolvationMethod::GB(gb_params)) => {
-                let born_radii = compute_born_radii(&self.topology, coords, gb_params);
-                compute_gb_per_atom_from_radii(&self.topology, coords, gb_params, &born_radii)
-            }
-            (_, SolvationMethod::PB(pb_params)) => {
-                compute_pb_per_atom(&self.topology, coords, pb_params)
-            }
+            PreparedPolar::Pb(pb_params) => compute_pb_per_atom(&self.topology, coords, pb_params),
         }
     }
 
@@ -541,14 +543,6 @@ impl BindingModel {
             last_frame_coords,
             warnings: self.layout.warnings.clone(),
         })
-    }
-}
-
-/// Compute polar solvation energy for a subsystem using the selected method.
-fn compute_polar_energy(top: &Topology, coords: &[[f64; 3]], method: &SolvationMethod) -> f64 {
-    match method {
-        SolvationMethod::GB(gb_params) => compute_gb_energy(top, coords, gb_params).total,
-        SolvationMethod::PB(pb_params) => compute_pb_energy(top, coords, pb_params).total,
     }
 }
 

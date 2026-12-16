@@ -110,6 +110,25 @@ pub fn pairs_14(
     (vdw, elec)
 }
 
+/// Invoke `f(start, end)` for each contiguous non-excluded range `[start, end)`
+/// with `i < start < end <= n`, advancing along `excl` (sorted ascending).
+#[inline]
+fn for_each_non_excluded_range(
+    i: usize,
+    n: usize,
+    excl: &[usize],
+    mut f: impl FnMut(usize, usize),
+) {
+    let mut start = i + 1;
+    for &ex in excl.iter().chain(std::iter::once(&n)) {
+        let end = ex.min(n);
+        if start < end {
+            f(start, end);
+        }
+        start = start.max(end + 1);
+    }
+}
+
 /// `(vdw, elec)` of atom `i` with every later non-excluded atom (scalar AoS path for small `N`).
 #[inline]
 fn row_scalar(
@@ -131,70 +150,66 @@ fn row_scalar(
     let row_b = model.lj_b_row(ti);
 
     let (mut vdw, mut elec) = (0.0, 0.0);
-    let excl = topology.excluded_partners(i);
-    let mut start = i + 1;
-
-    for &ex in excl.iter().chain(std::iter::once(&n)) {
-        let end = ex.min(n);
-        if start < end {
-            match forces.as_deref_mut() {
-                None => {
-                    for j in start..end {
-                        let dx = xi - coords[j][0];
-                        let dy = yi - coords[j][1];
-                        let dz = zi - coords[j][2];
-                        let r2 = dx * dx + dy * dy + dz * dz;
-                        if r2 < MIN_R2 {
-                            continue;
-                        }
-                        let inv_r = 1.0 / r2.sqrt();
-                        let inv_r2 = inv_r * inv_r;
-                        let inv_r6 = inv_r2 * inv_r2 * inv_r2;
-                        let inv_r12 = inv_r6 * inv_r6;
-                        let tj = lj_types[j] as usize;
-                        vdw += row_a[tj] * inv_r12 - row_b[tj] * inv_r6;
-                        elec += qi * q[j] * inv_r;
+    for_each_non_excluded_range(
+        i,
+        n,
+        topology.excluded_partners(i),
+        |start, end| match forces.as_deref_mut() {
+            None => {
+                for j in start..end {
+                    let dx = xi - coords[j][0];
+                    let dy = yi - coords[j][1];
+                    let dz = zi - coords[j][2];
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    if r2 < MIN_R2 {
+                        continue;
                     }
-                }
-                Some(f) => {
-                    let (mut fix, mut fiy, mut fiz) = (0.0, 0.0, 0.0);
-                    for j in start..end {
-                        let dx = xi - coords[j][0];
-                        let dy = yi - coords[j][1];
-                        let dz = zi - coords[j][2];
-                        let r2 = dx * dx + dy * dy + dz * dz;
-                        if r2 < MIN_R2 {
-                            continue;
-                        }
-                        let inv_r = 1.0 / r2.sqrt();
-                        let inv_r2 = inv_r * inv_r;
-                        let inv_r6 = inv_r2 * inv_r2 * inv_r2;
-                        let inv_r12 = inv_r6 * inv_r6;
-                        let tj = lj_types[j] as usize;
-                        let a_r12 = row_a[tj] * inv_r12;
-                        let b_r6 = row_b[tj] * inv_r6;
-                        let e_el = qi * q[j] * inv_r;
-                        vdw += a_r12 - b_r6;
-                        elec += e_el;
-                        let f_over_r = (12.0 * a_r12 - 6.0 * b_r6 + e_el) * inv_r2;
-                        let dfx = f_over_r * dx;
-                        let dfy = f_over_r * dy;
-                        let dfz = f_over_r * dz;
-                        fix += dfx;
-                        fiy += dfy;
-                        fiz += dfz;
-                        f[j][0] -= dfx;
-                        f[j][1] -= dfy;
-                        f[j][2] -= dfz;
-                    }
-                    f[i][0] += fix;
-                    f[i][1] += fiy;
-                    f[i][2] += fiz;
+                    let inv_r = 1.0 / r2.sqrt();
+                    let inv_r2 = inv_r * inv_r;
+                    let inv_r6 = inv_r2 * inv_r2 * inv_r2;
+                    let inv_r12 = inv_r6 * inv_r6;
+                    let tj = lj_types[j] as usize;
+                    vdw += row_a[tj] * inv_r12 - row_b[tj] * inv_r6;
+                    elec += qi * q[j] * inv_r;
                 }
             }
-        }
-        start = start.max(end + 1);
-    }
+            Some(f) => {
+                let (mut fix, mut fiy, mut fiz) = (0.0, 0.0, 0.0);
+                for j in start..end {
+                    let dx = xi - coords[j][0];
+                    let dy = yi - coords[j][1];
+                    let dz = zi - coords[j][2];
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    if r2 < MIN_R2 {
+                        continue;
+                    }
+                    let inv_r = 1.0 / r2.sqrt();
+                    let inv_r2 = inv_r * inv_r;
+                    let inv_r6 = inv_r2 * inv_r2 * inv_r2;
+                    let inv_r12 = inv_r6 * inv_r6;
+                    let tj = lj_types[j] as usize;
+                    let a_r12 = row_a[tj] * inv_r12;
+                    let b_r6 = row_b[tj] * inv_r6;
+                    let e_el = qi * q[j] * inv_r;
+                    vdw += a_r12 - b_r6;
+                    elec += e_el;
+                    let f_over_r = (12.0 * a_r12 - 6.0 * b_r6 + e_el) * inv_r2;
+                    let dfx = f_over_r * dx;
+                    let dfy = f_over_r * dy;
+                    let dfz = f_over_r * dz;
+                    fix += dfx;
+                    fiy += dfy;
+                    fiz += dfz;
+                    f[j][0] -= dfx;
+                    f[j][1] -= dfy;
+                    f[j][2] -= dfz;
+                }
+                f[i][0] += fix;
+                f[i][1] += fiy;
+                f[i][2] += fiz;
+            }
+        },
+    );
     (vdw, elec)
 }
 
@@ -217,6 +232,31 @@ impl SoaCoords {
             z.push(c[2]);
         }
         Self { x, y, z }
+    }
+}
+
+/// Structure-of-Arrays force accumulator for SIMD nonbonded inner loops.
+struct SoaForces {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    z: Vec<f64>,
+}
+
+impl SoaForces {
+    fn new(n: usize) -> Self {
+        Self {
+            x: vec![0.0; n],
+            y: vec![0.0; n],
+            z: vec![0.0; n],
+        }
+    }
+
+    fn add_into(&self, forces: &mut [[f64; 3]]) {
+        for i in 0..forces.len() {
+            forces[i][0] += self.x[i];
+            forces[i][1] += self.y[i];
+            forces[i][2] += self.z[i];
+        }
     }
 }
 
@@ -335,45 +375,35 @@ fn row_simd_energy(
     let row_b = model.lj_b_row(ti);
     let mut vdw = 0.0;
     let mut elec = 0.0;
-    let excl = topology.excluded_partners(i);
-    let mut start = i + 1;
-
-    for &ex in excl.iter().chain(std::iter::once(&n)) {
-        let end = ex.min(n);
-        if start < end {
-            let (v, e) = arch.dispatch(Kernel {
-                xi: soa.x[i],
-                yi: soa.y[i],
-                zi: soa.z[i],
-                qi: q[i],
-                row_a,
-                row_b,
-                xs: &soa.x[start..end],
-                ys: &soa.y[start..end],
-                zs: &soa.z[start..end],
-                qs: &q[start..end],
-                tjs: &lj_types[start..end],
-            });
-            vdw += v;
-            elec += e;
-        }
-        start = start.max(end + 1);
-    }
+    for_each_non_excluded_range(i, n, topology.excluded_partners(i), |start, end| {
+        let (v, e) = arch.dispatch(Kernel {
+            xi: soa.x[i],
+            yi: soa.y[i],
+            zi: soa.z[i],
+            qi: q[i],
+            row_a,
+            row_b,
+            xs: &soa.x[start..end],
+            ys: &soa.y[start..end],
+            zs: &soa.z[start..end],
+            qs: &q[start..end],
+            tjs: &lj_types[start..end],
+        });
+        vdw += v;
+        elec += e;
+    });
     (vdw, elec)
 }
 
-/// `pulp` SoA `f64` SIMD energy+forces row kernel for atom `i`, accumulating into SoA `fx, fy, fz`.
+/// `pulp` SoA `f64` SIMD energy+forces row kernel for atom `i`, accumulating into `fbuf`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn row_simd_forces(
     topology: &Topology,
     model: &MmModel,
     soa: &SoaCoords,
     arch: Arch,
     i: usize,
-    fx: &mut [f64],
-    fy: &mut [f64],
-    fz: &mut [f64],
+    fbuf: &mut SoaForces,
 ) -> (f64, f64) {
     struct Kernel<'a> {
         xi: f64,
@@ -536,39 +566,32 @@ fn row_simd_forces(
     let mut vdw = 0.0;
     let mut elec = 0.0;
     let (mut fix, mut fiy, mut fiz) = (0.0, 0.0, 0.0);
-    let excl = topology.excluded_partners(i);
-    let mut start = i + 1;
-
-    for &ex in excl.iter().chain(std::iter::once(&n)) {
-        let end = ex.min(n);
-        if start < end {
-            let (v, e, dfx, dfy, dfz) = arch.dispatch(Kernel {
-                xi: soa.x[i],
-                yi: soa.y[i],
-                zi: soa.z[i],
-                qi: q[i],
-                row_a,
-                row_b,
-                xs: &soa.x[start..end],
-                ys: &soa.y[start..end],
-                zs: &soa.z[start..end],
-                qs: &q[start..end],
-                tjs: &lj_types[start..end],
-                fxs: &mut fx[start..end],
-                fys: &mut fy[start..end],
-                fzs: &mut fz[start..end],
-            });
-            vdw += v;
-            elec += e;
-            fix += dfx;
-            fiy += dfy;
-            fiz += dfz;
-        }
-        start = start.max(end + 1);
-    }
-    fx[i] += fix;
-    fy[i] += fiy;
-    fz[i] += fiz;
+    for_each_non_excluded_range(i, n, topology.excluded_partners(i), |start, end| {
+        let (v, e, dfx, dfy, dfz) = arch.dispatch(Kernel {
+            xi: soa.x[i],
+            yi: soa.y[i],
+            zi: soa.z[i],
+            qi: q[i],
+            row_a,
+            row_b,
+            xs: &soa.x[start..end],
+            ys: &soa.y[start..end],
+            zs: &soa.z[start..end],
+            qs: &q[start..end],
+            tjs: &lj_types[start..end],
+            fxs: &mut fbuf.x[start..end],
+            fys: &mut fbuf.y[start..end],
+            fzs: &mut fbuf.z[start..end],
+        });
+        vdw += v;
+        elec += e;
+        fix += dfx;
+        fiy += dfy;
+        fiz += dfz;
+    });
+    fbuf.x[i] += fix;
+    fbuf.y[i] += fiy;
+    fbuf.z[i] += fiz;
     (vdw, elec)
 }
 
@@ -623,21 +646,14 @@ pub fn all_pairs(
         }
         Some(forces) => {
             if n < RAYON_THRESHOLD {
-                let mut fx = vec![0.0; n];
-                let mut fy = vec![0.0; n];
-                let mut fz = vec![0.0; n];
+                let mut fbuf = SoaForces::new(n);
                 let (mut vdw, mut elec) = (0.0, 0.0);
                 for i in 0..n {
-                    let (rv, re) =
-                        row_simd_forces(topology, model, &soa, arch, i, &mut fx, &mut fy, &mut fz);
+                    let (rv, re) = row_simd_forces(topology, model, &soa, arch, i, &mut fbuf);
                     vdw += rv;
                     elec += re;
                 }
-                for i in 0..n {
-                    forces[i][0] += fx[i];
-                    forces[i][1] += fy[i];
-                    forces[i][2] += fz[i];
-                }
+                fbuf.add_into(forces);
                 (vdw, elec)
             } else {
                 // Partition rows across `n_threads` workers with cyclic striding so
@@ -647,32 +663,25 @@ pub fn all_pairs(
                 let partials: Vec<_> = (0..n_threads)
                     .into_par_iter()
                     .map(|tid| {
-                        let mut fx = vec![0.0; n];
-                        let mut fy = vec![0.0; n];
-                        let mut fz = vec![0.0; n];
+                        let mut fbuf = SoaForces::new(n);
                         let (mut vdw, mut elec) = (0.0, 0.0);
                         let mut i = tid;
                         while i < n {
-                            let (rv, re) = row_simd_forces(
-                                topology, model, &soa, arch, i, &mut fx, &mut fy, &mut fz,
-                            );
+                            let (rv, re) =
+                                row_simd_forces(topology, model, &soa, arch, i, &mut fbuf);
                             vdw += rv;
                             elec += re;
                             i += n_threads;
                         }
-                        (vdw, elec, fx, fy, fz)
+                        (vdw, elec, fbuf)
                     })
                     .collect();
 
                 let (mut vdw, mut elec) = (0.0, 0.0);
-                for (pv, pe, fx, fy, fz) in partials {
+                for (pv, pe, fbuf) in partials {
                     vdw += pv;
                     elec += pe;
-                    for i in 0..n {
-                        forces[i][0] += fx[i];
-                        forces[i][1] += fy[i];
-                        forces[i][2] += fz[i];
-                    }
+                    fbuf.add_into(forces);
                 }
                 (vdw, elec)
             }

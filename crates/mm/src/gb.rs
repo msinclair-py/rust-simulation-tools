@@ -327,6 +327,61 @@ fn lookup_neck(ai: NeckAxisInterp, aj: NeckAxisInterp) -> (f64, f64) {
     (d0, m0)
 }
 
+/// Precomputed `K × K` neck lookup table over the `K` unique intrinsic atomic radii
+/// present in a `GbNeck2` (`igb=8`) topology.
+#[derive(Debug, Clone)]
+struct NeckTable {
+    n_unique: usize,
+    rad_idx: Vec<u16>,
+    d0: Vec<f64>,
+    m0: Vec<f64>,
+}
+
+impl NeckTable {
+    fn from_radii(radii: &[f64]) -> Self {
+        let mut unique_radii: Vec<f64> = Vec::new();
+        let mut rad_idx = Vec::with_capacity(radii.len());
+        for &rad in radii {
+            let rad_bits = rad.to_bits();
+            let idx = match unique_radii.iter().position(|r| r.to_bits() == rad_bits) {
+                Some(pos) => pos,
+                None => {
+                    let pos = unique_radii.len();
+                    unique_radii.push(rad);
+                    pos
+                }
+            };
+            rad_idx.push(idx as u16);
+        }
+        let k = unique_radii.len();
+        let interps: Vec<NeckAxisInterp> = unique_radii
+            .iter()
+            .map(|&r| NeckAxisInterp::from_radius(r))
+            .collect();
+        let mut d0 = vec![0.0; k * k];
+        let mut m0 = vec![0.0; k * k];
+        for ri in 0..k {
+            for rj in 0..k {
+                let (d, m) = lookup_neck(interps[ri], interps[rj]);
+                d0[ri * k + rj] = d;
+                m0[ri * k + rj] = m;
+            }
+        }
+        Self {
+            n_unique: k,
+            rad_idx,
+            d0,
+            m0,
+        }
+    }
+
+    #[inline]
+    fn d0_m0(&self, i: usize, j: usize) -> (f64, f64) {
+        let idx = self.rad_idx[i] as usize * self.n_unique + self.rad_idx[j] as usize;
+        (self.d0[idx], self.m0[idx])
+    }
+}
+
 /// Per-atom precomputed GB parameters for a topology and `GbParams`.
 #[derive(Debug, Clone)]
 struct PreparedGbAtoms {
@@ -344,14 +399,8 @@ struct PreparedGbAtoms {
     max_sj_pos: f64,
     /// Maximum intrinsic radius across all atoms (exact neck cutoff margin).
     max_radius: f64,
-    /// Number of unique intrinsic radii `K` (0 when `GbNeck2` is not active).
-    neck_n_unique: usize,
-    /// Per-atom index into the `K × K` neck lookup table (`GbNeck2` only).
-    neck_rad_idx: Vec<u16>,
-    /// Precomputed `K × K` table of `d0` values (`neck_d0[ri * K + rj]`).
-    neck_d0: Vec<f64>,
-    /// Precomputed `K × K` table of `m0` values (`neck_m0[ri * K + rj]`).
-    neck_m0: Vec<f64>,
+    /// Precomputed `K × K` neck lookup table (`Some` only for `GbNeck2`).
+    neck: Option<NeckTable>,
 }
 
 impl PreparedGbAtoms {
@@ -361,94 +410,56 @@ impl PreparedGbAtoms {
         let rho: Vec<f64> = radii.iter().map(|&r| r - params.offset).collect();
         let max_radius = radii.iter().copied().fold(0.0f64, f64::max);
 
-        let (use_obc, scaled_rho, obc, neck_n_unique, neck_rad_idx, neck_d0, neck_m0) =
-            match params.model {
-                GbModel::GbNeck2 => {
-                    let res_of = topology.atom_residue_indices();
-                    let res_labels = topology.residue_labels();
-                    let atomic_nums = topology.atomic_numbers();
-                    let mut scaled_rho = Vec::with_capacity(n);
-                    let mut obc = Vec::with_capacity(n);
-                    let mut unique_radii: Vec<f64> = Vec::new();
-                    let mut neck_rad_idx = Vec::with_capacity(n);
+        let (use_obc, scaled_rho, obc, neck) = match params.model {
+            GbModel::GbNeck2 => {
+                let res_of = topology.atom_residue_indices();
+                let res_labels = topology.residue_labels();
+                let atomic_nums = topology.atomic_numbers();
+                let mut scaled_rho = Vec::with_capacity(n);
+                let mut obc = Vec::with_capacity(n);
 
-                    for i in 0..n {
-                        let nucleic = is_nucleic_residue(&res_labels[res_of[i]]);
-                        let z = atomic_nums[i];
-                        scaled_rho.push(gbneck2_screen(z, nucleic) * rho[i]);
-                        obc.push(gbneck2_obc_params(z, nucleic));
-
-                        let rad = radii[i];
-                        let rad_bits = rad.to_bits();
-                        let idx = match unique_radii.iter().position(|r| r.to_bits() == rad_bits) {
-                            Some(pos) => pos,
-                            None => {
-                                let pos = unique_radii.len();
-                                unique_radii.push(rad);
-                                pos
-                            }
-                        };
-                        neck_rad_idx.push(idx as u16);
-                    }
-
-                    let k = unique_radii.len();
-                    let interps: Vec<NeckAxisInterp> = unique_radii
-                        .iter()
-                        .map(|&r| NeckAxisInterp::from_radius(r))
-                        .collect();
-                    let mut neck_d0 = vec![0.0; k * k];
-                    let mut neck_m0 = vec![0.0; k * k];
-                    for ri in 0..k {
-                        for rj in 0..k {
-                            let (d0, m0) = lookup_neck(interps[ri], interps[rj]);
-                            neck_d0[ri * k + rj] = d0;
-                            neck_m0[ri * k + rj] = m0;
-                        }
-                    }
-
-                    (true, scaled_rho, obc, k, neck_rad_idx, neck_d0, neck_m0)
+                for i in 0..n {
+                    let nucleic = is_nucleic_residue(&res_labels[res_of[i]]);
+                    let z = atomic_nums[i];
+                    scaled_rho.push(gbneck2_screen(z, nucleic) * rho[i]);
+                    obc.push(gbneck2_obc_params(z, nucleic));
                 }
-                GbModel::Hct | GbModel::ObcI | GbModel::ObcII => {
-                    let (use_obc, coeffs) = match params.model {
-                        GbModel::Hct => (
-                            false,
-                            ObcCoeffs {
-                                alpha: 1.0,
-                                beta: 0.0,
-                                gamma: 0.0,
-                            },
-                        ),
-                        GbModel::ObcI => (
-                            true,
-                            ObcCoeffs {
-                                alpha: 0.8,
-                                beta: 0.0,
-                                gamma: 2.909125,
-                            },
-                        ),
-                        GbModel::ObcII => (
-                            true,
-                            ObcCoeffs {
-                                alpha: 1.0,
-                                beta: 0.8,
-                                gamma: 4.85,
-                            },
-                        ),
-                        GbModel::GbNeck2 => unreachable!(),
-                    };
-                    let screen = topology.screen();
-                    let scaled_rho = (0..n).map(|i| screen[i] * rho[i]).collect();
-                    (
-                        use_obc,
-                        scaled_rho,
-                        vec![coeffs; n],
-                        0,
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                }
-            };
+
+                (true, scaled_rho, obc, Some(NeckTable::from_radii(&radii)))
+            }
+            GbModel::Hct | GbModel::ObcI | GbModel::ObcII => {
+                let (use_obc, coeffs) = match params.model {
+                    GbModel::Hct => (
+                        false,
+                        ObcCoeffs {
+                            alpha: 1.0,
+                            beta: 0.0,
+                            gamma: 0.0,
+                        },
+                    ),
+                    GbModel::ObcI => (
+                        true,
+                        ObcCoeffs {
+                            alpha: 0.8,
+                            beta: 0.0,
+                            gamma: 2.909125,
+                        },
+                    ),
+                    GbModel::ObcII => (
+                        true,
+                        ObcCoeffs {
+                            alpha: 1.0,
+                            beta: 0.8,
+                            gamma: 4.85,
+                        },
+                    ),
+                    GbModel::GbNeck2 => unreachable!(),
+                };
+                let screen = topology.screen();
+                let scaled_rho = (0..n).map(|i| screen[i] * rho[i]).collect();
+                (use_obc, scaled_rho, vec![coeffs; n], None)
+            }
+        };
 
         let max_sj_pos = scaled_rho.iter().copied().fold(0.0f64, f64::max);
 
@@ -460,16 +471,8 @@ impl PreparedGbAtoms {
             obc,
             max_sj_pos,
             max_radius,
-            neck_n_unique,
-            neck_rad_idx,
-            neck_d0,
-            neck_m0,
+            neck,
         }
-    }
-
-    #[inline]
-    fn has_neck(&self) -> bool {
-        self.neck_n_unique > 0
     }
 
     /// Exact interaction distance beyond which both HCT and GB-Neck2 descreening
@@ -477,19 +480,12 @@ impl PreparedGbAtoms {
     #[inline]
     fn born_cutoff(&self, params: &GbParams) -> f64 {
         let hct_max = params.rgbmax + self.max_sj_pos;
-        let max_cut = if self.has_neck() {
+        let max_cut = if self.neck.is_some() {
             hct_max.max(2.0 * self.max_radius + GBNECK2_NECK_CUT)
         } else {
             hct_max
         };
         max_cut.min(params.cutoff)
-    }
-
-    #[inline]
-    fn neck_d0_m0(&self, i: usize, j: usize) -> (f64, f64) {
-        let idx =
-            self.neck_rad_idx[i] as usize * self.neck_n_unique + self.neck_rad_idx[j] as usize;
-        (self.neck_d0[idx], self.neck_m0[idx])
     }
 }
 
@@ -730,77 +726,58 @@ impl GbScratch {
     }
 }
 
-/// Compute descreening sum `psi_i` for a single atom `i` using the direct O(N) scan.
+/// Pairwise descreening contribution of atom `j` onto atom `i`.
 #[inline]
-fn psi_atom_direct(
+fn psi_pair_contrib(
     prepared: &PreparedGbAtoms,
     coords: &[[f64; 3]],
     i: usize,
+    j: usize,
     r_cut_born_sq: f64,
     rgbmax: f64,
-    has_neck: bool,
 ) -> f64 {
-    let n = coords.len();
-    let rho_i = prepared.rho[i];
-    let rad_i = prepared.radii[i];
-    let pos_i = coords[i];
-    let mut psi_i = 0.0;
-
-    for j in 0..n {
-        if i == j {
-            continue;
-        }
-        let dx = pos_i[0] - coords[j][0];
-        let dy = pos_i[1] - coords[j][1];
-        let dz = pos_i[2] - coords[j][2];
-        let r2 = dx * dx + dy * dy + dz * dz;
-        if r2 > r_cut_born_sq || r2 == 0.0 {
-            continue;
-        }
-        let r = r2.sqrt();
-        psi_i += hct_descreening(rho_i, prepared.scaled_rho[j], r, rgbmax);
-        if has_neck {
-            let (d0, m0) = prepared.neck_d0_m0(i, j);
-            psi_i += neck_descreening_table(rad_i, prepared.radii[j], d0, m0, r);
-        }
+    if i == j {
+        return 0.0;
     }
-    psi_i
+    let dx = coords[i][0] - coords[j][0];
+    let dy = coords[i][1] - coords[j][1];
+    let dz = coords[i][2] - coords[j][2];
+    let r2 = dx * dx + dy * dy + dz * dz;
+    if r2 > r_cut_born_sq || r2 == 0.0 {
+        return 0.0;
+    }
+    let r = r2.sqrt();
+    let mut contrib = hct_descreening(prepared.rho[i], prepared.scaled_rho[j], r, rgbmax);
+    if let Some(ref neck) = prepared.neck {
+        let (d0, m0) = neck.d0_m0(i, j);
+        contrib += neck_descreening_table(prepared.radii[i], prepared.radii[j], d0, m0, r);
+    }
+    contrib
 }
 
-/// Compute descreening sum `psi_i` for a single atom `i` using the exact 3D cell list.
+/// Compute descreening sum `psi_i` for atom `i`, using `cell_list` when active.
 #[inline]
-fn psi_atom_cell_list(
+fn psi_atom(
     prepared: &PreparedGbAtoms,
     coords: &[[f64; 3]],
-    cell_list: &CellList3D,
+    cell_list: Option<&CellList3D>,
     i: usize,
     r_cut_born_sq: f64,
     rgbmax: f64,
-    has_neck: bool,
 ) -> f64 {
-    let rho_i = prepared.rho[i];
-    let rad_i = prepared.radii[i];
-    let pos_i = coords[i];
     let mut psi_i = 0.0;
-
-    cell_list.for_each_neighbor_atom(i, |j| {
-        if i == j {
-            return;
+    match cell_list {
+        Some(cl) => {
+            cl.for_each_neighbor_atom(i, |j| {
+                psi_i += psi_pair_contrib(prepared, coords, i, j, r_cut_born_sq, rgbmax);
+            });
         }
-        let dx = pos_i[0] - coords[j][0];
-        let dy = pos_i[1] - coords[j][1];
-        let dz = pos_i[2] - coords[j][2];
-        let r2 = dx * dx + dy * dy + dz * dz;
-        if r2 > r_cut_born_sq || r2 == 0.0 {
-            return;
+        None => {
+            for j in 0..coords.len() {
+                psi_i += psi_pair_contrib(prepared, coords, i, j, r_cut_born_sq, rgbmax);
+            }
         }
-        let r = r2.sqrt();
-        psi_i += hct_descreening(rho_i, prepared.scaled_rho[j], r, rgbmax);
-        if has_neck {
-            let (d0, m0) = prepared.neck_d0_m0(i, j);
-            psi_i += neck_descreening_table(rad_i, prepared.radii[j], d0, m0, r);
-        }
-    });
+    }
     psi_i
 }
 
@@ -816,45 +793,18 @@ fn compute_born_radii_with_scratch(
     let n = prepared.rho.len();
     let r_cut_born = prepared.born_cutoff(params);
     let r_cut_born_sq = r_cut_born * r_cut_born;
-    let has_neck = prepared.has_neck();
 
     scratch.cell_list.build(coords, r_cut_born);
     scratch.psi.resize(n, 0.0);
 
-    if scratch.cell_list.active {
-        let cell_list = &scratch.cell_list;
-        if n >= GB_RAYON_THRESHOLD {
-            scratch.psi.par_iter_mut().enumerate().for_each(|(i, p)| {
-                *p = psi_atom_cell_list(
-                    prepared,
-                    coords,
-                    cell_list,
-                    i,
-                    r_cut_born_sq,
-                    params.rgbmax,
-                    has_neck,
-                );
-            });
-        } else {
-            for (i, p) in scratch.psi.iter_mut().enumerate() {
-                *p = psi_atom_cell_list(
-                    prepared,
-                    coords,
-                    cell_list,
-                    i,
-                    r_cut_born_sq,
-                    params.rgbmax,
-                    has_neck,
-                );
-            }
-        }
-    } else if n >= GB_RAYON_THRESHOLD {
+    let cell_list = scratch.cell_list.active.then_some(&scratch.cell_list);
+    if n >= GB_RAYON_THRESHOLD {
         scratch.psi.par_iter_mut().enumerate().for_each(|(i, p)| {
-            *p = psi_atom_direct(prepared, coords, i, r_cut_born_sq, params.rgbmax, has_neck);
+            *p = psi_atom(prepared, coords, cell_list, i, r_cut_born_sq, params.rgbmax);
         });
     } else {
         for (i, p) in scratch.psi.iter_mut().enumerate() {
-            *p = psi_atom_direct(prepared, coords, i, r_cut_born_sq, params.rgbmax, has_neck);
+            *p = psi_atom(prepared, coords, cell_list, i, r_cut_born_sq, params.rgbmax);
         }
     }
 
@@ -1065,13 +1015,63 @@ fn pass2_row_energy_salt_scalar(
     sum
 }
 
+/// Borrowed SoA coordinate slices for `pulp` SIMD kernels.
+#[derive(Clone, Copy)]
+struct SoaCoordsRef<'a> {
+    x: &'a [f64],
+    y: &'a [f64],
+    z: &'a [f64],
+}
+
+/// Owned SoA force accumulator for `pulp` SIMD force kernels.
+struct SoaForceBuf {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    z: Vec<f64>,
+}
+
+impl SoaForceBuf {
+    fn new(n: usize) -> Self {
+        Self {
+            x: vec![0.0; n],
+            y: vec![0.0; n],
+            z: vec![0.0; n],
+        }
+    }
+
+    fn add_into(&self, forces: &mut [[f64; 3]]) {
+        for i in 0..forces.len() {
+            forces[i][0] += self.x[i];
+            forces[i][1] += self.y[i];
+            forces[i][2] += self.z[i];
+        }
+    }
+}
+
+/// Evaluate `exp(-vals)` per lane, returning `0.0` where `vals > EXP_SKIP_CUTOFF`.
+#[inline(always)]
+fn eval_exp_neg_masked<S: Simd>(
+    _simd: S,
+    vals: S::f64s,
+    d_buf: &mut [f64; 8],
+    e_buf: &mut [f64; 8],
+) -> S::f64s {
+    let lanes = core::mem::size_of::<S::f64s>() / 8;
+    S::as_mut_simd_f64s(&mut d_buf[..lanes]).0[0] = vals;
+    for l in 0..lanes {
+        e_buf[l] = if d_buf[l] > EXP_SKIP_CUTOFF {
+            0.0
+        } else {
+            (-d_buf[l]).exp()
+        };
+    }
+    S::as_simd_f64s(&e_buf[..lanes]).0[0]
+}
+
 /// `pulp` SoA `f64` SIMD Pass 2 row energy (`i < j`), zero-salt fast path (`N >= 2,000`).
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn pass2_row_energy_nosalt_simd(
-    x: &[f64],
-    y: &[f64],
-    z: &[f64],
+    soa: SoaCoordsRef<'_>,
     q: &[f64],
     born_radii: &[f64],
     cutoff_sq: f64,
@@ -1142,15 +1142,7 @@ fn pass2_row_energy_nosalt_simd(
                 let f_gb_sq = if simd.first_true_m64s(need_exp) == lanes {
                     r2
                 } else {
-                    S::as_mut_simd_f64s(&mut d_buf[..lanes]).0[0] = d_ij;
-                    for l in 0..lanes {
-                        e_buf[l] = if d_buf[l] > EXP_SKIP_CUTOFF {
-                            0.0
-                        } else {
-                            (-d_buf[l]).exp()
-                        };
-                    }
-                    let ev = S::as_simd_f64s(&e_buf[..lanes]).0[0];
+                    let ev = eval_exp_neg_masked(simd, d_ij, &mut d_buf, &mut e_buf);
                     simd.mul_add_f64s(rirj, ev, r2)
                 };
                 let f_gb = simd.sqrt_f64s(f_gb_sq);
@@ -1187,16 +1179,16 @@ fn pass2_row_energy_nosalt_simd(
 
     let start = i + 1;
     arch.dispatch(Kernel {
-        xi: x[i],
-        yi: y[i],
-        zi: z[i],
+        xi: soa.x[i],
+        yi: soa.y[i],
+        zi: soa.z[i],
         qi: q[i] * factor,
         ri: born_radii[i],
         inv_4ri: 0.25 / born_radii[i],
         cutoff_sq,
-        xs: &x[start..],
-        ys: &y[start..],
-        zs: &z[start..],
+        xs: &soa.x[start..],
+        ys: &soa.y[start..],
+        zs: &soa.z[start..],
         qs: &q[start..],
         rbs: &born_radii[start..],
     })
@@ -1204,11 +1196,8 @@ fn pass2_row_energy_nosalt_simd(
 
 /// `pulp` SoA `f64` SIMD Pass 2 row energy (`i < j`), nonzero-salt path (`N >= 2,000`).
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn pass2_row_energy_salt_simd(
-    x: &[f64],
-    y: &[f64],
-    z: &[f64],
+    soa: SoaCoordsRef<'_>,
     q: &[f64],
     born_radii: &[f64],
     kernel: &GbKernel,
@@ -1284,15 +1273,7 @@ fn pass2_row_energy_salt_simd(
                 let f_gb_sq = if simd.first_true_m64s(need_exp) == lanes {
                     r2
                 } else {
-                    S::as_mut_simd_f64s(&mut d_buf[..lanes]).0[0] = d_ij;
-                    for l in 0..lanes {
-                        e_buf[l] = if d_buf[l] > EXP_SKIP_CUTOFF {
-                            0.0
-                        } else {
-                            (-d_buf[l]).exp()
-                        };
-                    }
-                    let ev = S::as_simd_f64s(&e_buf[..lanes]).0[0];
+                    let ev = eval_exp_neg_masked(simd, d_ij, &mut d_buf, &mut e_buf);
                     simd.mul_add_f64s(rirj, ev, r2)
                 };
                 let f_gb = simd.sqrt_f64s(f_gb_sq);
@@ -1301,15 +1282,7 @@ fn pass2_row_energy_salt_simd(
                 let eps_term = if simd.first_true_m64s(need_kf_exp) == lanes {
                     inv_ein
                 } else {
-                    S::as_mut_simd_f64s(&mut d_buf[..lanes]).0[0] = kf;
-                    for l in 0..lanes {
-                        e_buf[l] = if d_buf[l] > EXP_SKIP_CUTOFF {
-                            0.0
-                        } else {
-                            (-d_buf[l]).exp()
-                        };
-                    }
-                    let ev = S::as_simd_f64s(&e_buf[..lanes]).0[0];
+                    let ev = eval_exp_neg_masked(simd, kf, &mut d_buf, &mut e_buf);
                     simd.sub_f64s(inv_ein, simd.mul_f64s(ev, inv_eout))
                 };
                 let contrib = simd.div_f64s(simd.mul_f64s(simd.mul_f64s(qi, qj), eps_term), f_gb);
@@ -1351,9 +1324,9 @@ fn pass2_row_energy_salt_simd(
 
     let start = i + 1;
     arch.dispatch(Kernel {
-        xi: x[i],
-        yi: y[i],
-        zi: z[i],
+        xi: soa.x[i],
+        yi: soa.y[i],
+        zi: soa.z[i],
         qi: -q[i],
         ri: born_radii[i],
         inv_4ri: 0.25 / born_radii[i],
@@ -1361,9 +1334,9 @@ fn pass2_row_energy_salt_simd(
         inv_ein: kernel.inv_ein,
         inv_eout: kernel.inv_eout,
         kscale_kappa: kernel.kscale_kappa,
-        xs: &x[start..],
-        ys: &y[start..],
-        zs: &z[start..],
+        xs: &soa.x[start..],
+        ys: &soa.y[start..],
+        zs: &soa.z[start..],
         qs: &q[start..],
         rbs: &born_radii[start..],
     })
@@ -1388,15 +1361,17 @@ fn compute_gb_energy_from_radii_inner(
     let cross_energy: f64 = if n >= GB_SIMD_THRESHOLD {
         scratch.pack_soa(coords);
         let arch = Arch::new();
-        let (x, y, z) = (&scratch.x, &scratch.y, &scratch.z);
+        let soa = SoaCoordsRef {
+            x: &scratch.x,
+            y: &scratch.y,
+            z: &scratch.z,
+        };
         if no_salt {
             (0..n)
                 .into_par_iter()
                 .map(|i| {
                     pass2_row_energy_nosalt_simd(
-                        x,
-                        y,
-                        z,
+                        soa,
                         q,
                         born_radii,
                         kernel.cutoff_sq,
@@ -1409,7 +1384,7 @@ fn compute_gb_energy_from_radii_inner(
         } else {
             (0..n)
                 .into_par_iter()
-                .map(|i| pass2_row_energy_salt_simd(x, y, z, q, born_radii, kernel, arch, i))
+                .map(|i| pass2_row_energy_salt_simd(soa, q, born_radii, kernel, arch, i))
                 .sum()
         }
     } else if n >= GB_RAYON_THRESHOLD {
@@ -1704,18 +1679,14 @@ fn pass2_row_forces_scalar(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn pass2_row_forces_nosalt_simd(
-    x: &[f64],
-    y: &[f64],
-    z: &[f64],
+    soa: SoaCoordsRef<'_>,
     q: &[f64],
     born_radii: &[f64],
     kernel: &GbKernel,
     arch: Arch,
     i: usize,
     de_dr: &mut [f64],
-    fx: &mut [f64],
-    fy: &mut [f64],
-    fz: &mut [f64],
+    fbuf: &mut SoaForceBuf,
 ) -> f64 {
     struct Kernel<'a> {
         xi: f64,
@@ -1821,15 +1792,7 @@ fn pass2_row_forces_nosalt_simd(
                     *fyj = simd.sub_f64s(*fyj, dfy);
                     *fzj = simd.sub_f64s(*fzj, dfz);
                 } else {
-                    S::as_mut_simd_f64s(&mut d_buf[..lanes]).0[0] = d_ij;
-                    for l in 0..lanes {
-                        e_buf[l] = if d_buf[l] > EXP_SKIP_CUTOFF {
-                            0.0
-                        } else {
-                            (-d_buf[l]).exp()
-                        };
-                    }
-                    let exp_d = S::as_simd_f64s(&e_buf[..lanes]).0[0];
+                    let exp_d = eval_exp_neg_masked(simd, d_ij, &mut d_buf, &mut e_buf);
                     let f_gb_sq = simd.mul_add_f64s(rirj, exp_d, r2);
                     let inv_fgb = simd.div_f64s(ones, simd.sqrt_f64s(f_gb_sq));
                     let inv_fgb2 = simd.mul_f64s(inv_fgb, inv_fgb);
@@ -1934,83 +1897,367 @@ fn pass2_row_forces_nosalt_simd(
     let start = i + 1;
     let c_no_salt = kernel.dielectric_no_salt * q[i];
     let (e_acc, dedr_i, dfx, dfy, dfz) = arch.dispatch(Kernel {
-        xi: x[i],
-        yi: y[i],
-        zi: z[i],
+        xi: soa.x[i],
+        yi: soa.y[i],
+        zi: soa.z[i],
         ri: born_radii[i],
         inv_4ri: 0.25 / born_radii[i],
         cutoff_sq: kernel.cutoff_sq,
         c_no_salt,
         c_no_salt_coul: COULOMB_KCAL_ANGSTROM * c_no_salt,
-        xs: &x[start..],
-        ys: &y[start..],
-        zs: &z[start..],
+        xs: &soa.x[start..],
+        ys: &soa.y[start..],
+        zs: &soa.z[start..],
         qs: &q[start..],
         rbs: &born_radii[start..],
         dedrs: &mut de_dr[start..],
-        fxs: &mut fx[start..],
-        fys: &mut fy[start..],
-        fzs: &mut fz[start..],
+        fxs: &mut fbuf.x[start..],
+        fys: &mut fbuf.y[start..],
+        fzs: &mut fbuf.z[start..],
     });
     de_dr[i] += dedr_i;
-    fx[i] += dfx;
-    fy[i] += dfy;
-    fz[i] += dfz;
+    fbuf.x[i] += dfx;
+    fbuf.y[i] += dfy;
+    fbuf.z[i] += dfz;
     e_acc
 }
 
-/// Pass 4 chain-rule force pair contribution for `(i, j)` with `i < j`.
+/// `pulp` SoA `f64` SIMD fused Pass 2 energy + direct forces + `de_dr` row kernel (`kappa > 0`, `N >= 2,000`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn pass4_pair_force(
-    prepared: &PreparedGbAtoms,
-    coords: &[[f64; 3]],
-    de_dpsi: &[f64],
+fn pass2_row_forces_salt_simd(
+    soa: SoaCoordsRef<'_>,
+    q: &[f64],
+    born_radii: &[f64],
+    kernel: &GbKernel,
+    arch: Arch,
     i: usize,
-    j: usize,
+    de_dr: &mut [f64],
+    fbuf: &mut SoaForceBuf,
+) -> f64 {
+    struct Kernel<'a> {
+        xi: f64,
+        yi: f64,
+        zi: f64,
+        ri: f64,
+        inv_4ri: f64,
+        cutoff_sq: f64,
+        inv_ein: f64,
+        inv_eout: f64,
+        kscale_kappa: f64,
+        half_qi: f64,
+        half_qi_coul: f64,
+        xs: &'a [f64],
+        ys: &'a [f64],
+        zs: &'a [f64],
+        qs: &'a [f64],
+        rbs: &'a [f64],
+        dedrs: &'a mut [f64],
+        fxs: &'a mut [f64],
+        fys: &'a mut [f64],
+        fzs: &'a mut [f64],
+    }
+
+    impl<'a> WithSimd for Kernel<'a> {
+        type Output = (f64, f64, f64, f64, f64);
+
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) -> (f64, f64, f64, f64, f64) {
+            let lanes = core::mem::size_of::<S::f64s>() / 8;
+            let xi = simd.splat_f64s(self.xi);
+            let yi = simd.splat_f64s(self.yi);
+            let zi = simd.splat_f64s(self.zi);
+            let ri = simd.splat_f64s(self.ri);
+            let inv_4ri = simd.splat_f64s(self.inv_4ri);
+            let c40 = simd.splat_f64s(EXP_SKIP_CUTOFF);
+            let cut2 = simd.splat_f64s(self.cutoff_sq);
+            let inv_ein = simd.splat_f64s(self.inv_ein);
+            let inv_eout = simd.splat_f64s(self.inv_eout);
+            let ksk = simd.splat_f64s(self.kscale_kappa);
+            let neg_2_half_qi = simd.splat_f64s(-2.0 * self.half_qi);
+            let half_qi_coul = simd.splat_f64s(self.half_qi_coul);
+            let ones = simd.splat_f64s(1.0);
+            let c025 = simd.splat_f64s(0.25);
+            let cneg2 = simd.splat_f64s(-2.0);
+            let zeros = simd.splat_f64s(0.0);
+
+            let mut e_v = zeros;
+            let mut dedr_i_v = zeros;
+            let mut fix_v = zeros;
+            let mut fiy_v = zeros;
+            let mut fiz_v = zeros;
+
+            let (xv, xt) = S::as_simd_f64s(self.xs);
+            let (yv, yt) = S::as_simd_f64s(self.ys);
+            let (zv, zt) = S::as_simd_f64s(self.zs);
+            let (qv, qt) = S::as_simd_f64s(self.qs);
+            let (rv, rt) = S::as_simd_f64s(self.rbs);
+            let (drv, drt) = S::as_mut_simd_f64s(self.dedrs);
+            let (fxv, fxt) = S::as_mut_simd_f64s(self.fxs);
+            let (fyv, fyt) = S::as_mut_simd_f64s(self.fys);
+            let (fzv, fzt) = S::as_mut_simd_f64s(self.fzs);
+
+            let mut d_buf = [0.0f64; 8];
+            let mut e_buf = [0.0f64; 8];
+
+            for ((((((((&xj, &yj), &zj), &qj), &rj), drj), fxj), fyj), fzj) in xv
+                .iter()
+                .zip(yv.iter())
+                .zip(zv.iter())
+                .zip(qv.iter())
+                .zip(rv.iter())
+                .zip(drv.iter_mut())
+                .zip(fxv.iter_mut())
+                .zip(fyv.iter_mut())
+                .zip(fzv.iter_mut())
+            {
+                let dx = simd.sub_f64s(xi, xj);
+                let dy = simd.sub_f64s(yi, yj);
+                let dz = simd.sub_f64s(zi, zj);
+                let r2 =
+                    simd.mul_add_f64s(dx, dx, simd.mul_add_f64s(dy, dy, simd.mul_f64s(dz, dz)));
+                let in_cut = simd.less_than_or_equal_f64s(r2, cut2);
+                if simd.first_true_m64s(in_cut) == lanes {
+                    continue;
+                }
+                let rirj = simd.mul_f64s(ri, rj);
+                let d_ij = simd.div_f64s(simd.mul_f64s(r2, inv_4ri), rj);
+                let need_exp = simd.less_than_or_equal_f64s(d_ij, c40);
+                let all_skip_d = simd.first_true_m64s(need_exp) == lanes;
+
+                let (exp_d, f_gb) = if all_skip_d {
+                    (zeros, simd.sqrt_f64s(r2))
+                } else {
+                    let exp_d = eval_exp_neg_masked(simd, d_ij, &mut d_buf, &mut e_buf);
+                    (exp_d, simd.sqrt_f64s(simd.mul_add_f64s(rirj, exp_d, r2)))
+                };
+                let inv_fgb = simd.div_f64s(ones, f_gb);
+                let inv_fgb2 = simd.mul_f64s(inv_fgb, inv_fgb);
+
+                let kf = simd.mul_f64s(ksk, f_gb);
+                let need_kf = simd.less_than_or_equal_f64s(kf, c40);
+                let exp_kf_eout = if simd.first_true_m64s(need_kf) == lanes {
+                    zeros
+                } else {
+                    simd.mul_f64s(
+                        eval_exp_neg_masked(simd, kf, &mut d_buf, &mut e_buf),
+                        inv_eout,
+                    )
+                };
+
+                let eps_e = simd.sub_f64s(inv_ein, exp_kf_eout);
+                let e_pair = simd.mul_f64s(
+                    simd.mul_f64s(simd.mul_f64s(neg_2_half_qi, qj), eps_e),
+                    inv_fgb,
+                );
+                e_v = simd.add_f64s(e_v, simd.select_f64s(in_cut, e_pair, zeros));
+
+                let eps_df =
+                    simd.sub_f64s(inv_ein, simd.mul_f64s(exp_kf_eout, simd.add_f64s(ones, kf)));
+                let d_half_df = simd.select_f64s(
+                    in_cut,
+                    simd.mul_f64s(
+                        simd.mul_f64s(simd.mul_f64s(half_qi_coul, qj), inv_fgb2),
+                        eps_df,
+                    ),
+                    zeros,
+                );
+                let f_dir = if all_skip_d {
+                    simd.mul_f64s(simd.mul_f64s(cneg2, d_half_df), inv_fgb)
+                } else {
+                    simd.mul_f64s(
+                        simd.mul_f64s(cneg2, d_half_df),
+                        simd.mul_f64s(simd.sub_f64s(ones, simd.mul_f64s(c025, exp_d)), inv_fgb),
+                    )
+                };
+                let dfx = simd.mul_f64s(f_dir, dx);
+                let dfy = simd.mul_f64s(f_dir, dy);
+                let dfz = simd.mul_f64s(f_dir, dz);
+                fix_v = simd.add_f64s(fix_v, dfx);
+                fiy_v = simd.add_f64s(fiy_v, dfy);
+                fiz_v = simd.add_f64s(fiz_v, dfz);
+                *fxj = simd.sub_f64s(*fxj, dfx);
+                *fyj = simd.sub_f64s(*fyj, dfy);
+                *fzj = simd.sub_f64s(*fzj, dfz);
+
+                if !all_skip_d {
+                    let r_common = simd.mul_f64s(
+                        simd.mul_f64s(d_half_df, exp_d),
+                        simd.mul_f64s(simd.add_f64s(ones, d_ij), inv_fgb),
+                    );
+                    dedr_i_v = simd.mul_add_f64s(r_common, rj, dedr_i_v);
+                    *drj = simd.mul_add_f64s(r_common, ri, *drj);
+                }
+            }
+
+            let mut e_acc = simd.reduce_sum_f64s(e_v);
+            let mut dedr_i = simd.reduce_sum_f64s(dedr_i_v);
+            let mut fix = simd.reduce_sum_f64s(fix_v);
+            let mut fiy = simd.reduce_sum_f64s(fiy_v);
+            let mut fiz = simd.reduce_sum_f64s(fiz_v);
+
+            for ((((((((&xj, &yj), &zj), &qj), &rj), drj), fxj), fyj), fzj) in xt
+                .iter()
+                .zip(yt.iter())
+                .zip(zt.iter())
+                .zip(qt.iter())
+                .zip(rt.iter())
+                .zip(drt.iter_mut())
+                .zip(fxt.iter_mut())
+                .zip(fyt.iter_mut())
+                .zip(fzt.iter_mut())
+            {
+                let dx = self.xi - xj;
+                let dy = self.yi - yj;
+                let dz = self.zi - zj;
+                let r2 = dx * dx + dy * dy + dz * dz;
+                if r2 > self.cutoff_sq {
+                    continue;
+                }
+                let d_ij = r2 * self.inv_4ri / rj;
+                let (exp_d, f_gb) = if d_ij > EXP_SKIP_CUTOFF {
+                    (0.0, r2.sqrt())
+                } else {
+                    let exp_d = (-d_ij).exp();
+                    (exp_d, (r2 + self.ri * rj * exp_d).sqrt())
+                };
+                let inv_fgb = 1.0 / f_gb;
+                let inv_fgb2 = inv_fgb * inv_fgb;
+                let kf = self.kscale_kappa * f_gb;
+                let exp_kf_eout = if kf > EXP_SKIP_CUTOFF {
+                    0.0
+                } else {
+                    (-kf).exp() * self.inv_eout
+                };
+
+                e_acc += -2.0 * self.half_qi * qj * (self.inv_ein - exp_kf_eout) * inv_fgb;
+                let d_half_df =
+                    self.half_qi_coul * qj * inv_fgb2 * (self.inv_ein - exp_kf_eout * (1.0 + kf));
+                let f_dir = -2.0 * d_half_df * (1.0 - 0.25 * exp_d) * inv_fgb;
+                let dfx = f_dir * dx;
+                let dfy = f_dir * dy;
+                let dfz = f_dir * dz;
+                fix += dfx;
+                fiy += dfy;
+                fiz += dfz;
+                *fxj -= dfx;
+                *fyj -= dfy;
+                *fzj -= dfz;
+
+                if exp_d != 0.0 {
+                    let r_common = d_half_df * exp_d * (1.0 + d_ij) * inv_fgb;
+                    dedr_i += r_common * rj;
+                    *drj += r_common * self.ri;
+                }
+            }
+
+            (e_acc, dedr_i, fix, fiy, fiz)
+        }
+    }
+
+    let start = i + 1;
+    let half_qi = 0.5 * q[i];
+    let (e_acc, dedr_i, dfx, dfy, dfz) = arch.dispatch(Kernel {
+        xi: soa.x[i],
+        yi: soa.y[i],
+        zi: soa.z[i],
+        ri: born_radii[i],
+        inv_4ri: 0.25 / born_radii[i],
+        cutoff_sq: kernel.cutoff_sq,
+        inv_ein: kernel.inv_ein,
+        inv_eout: kernel.inv_eout,
+        kscale_kappa: kernel.kscale_kappa,
+        half_qi,
+        half_qi_coul: COULOMB_KCAL_ANGSTROM * half_qi,
+        xs: &soa.x[start..],
+        ys: &soa.y[start..],
+        zs: &soa.z[start..],
+        qs: &q[start..],
+        rbs: &born_radii[start..],
+        dedrs: &mut de_dr[start..],
+        fxs: &mut fbuf.x[start..],
+        fys: &mut fbuf.y[start..],
+        fzs: &mut fbuf.z[start..],
+    });
+    de_dr[i] += dedr_i;
+    fbuf.x[i] += dfx;
+    fbuf.y[i] += dfy;
+    fbuf.z[i] += dfz;
+    e_acc
+}
+
+/// Shared read-only context for Pass 4 Born-radius chain-rule forces.
+struct Pass4Ctx<'a> {
+    prepared: &'a PreparedGbAtoms,
+    coords: &'a [[f64; 3]],
+    de_dpsi: &'a [f64],
     r_cut_born_sq: f64,
     rgbmax: f64,
-    has_neck: bool,
-    fix: &mut f64,
-    fiy: &mut f64,
-    fiz: &mut f64,
-    forces: &mut [[f64; 3]],
-) {
-    let dx = coords[i][0] - coords[j][0];
-    let dy = coords[i][1] - coords[j][1];
-    let dz = coords[i][2] - coords[j][2];
-    let r2 = dx * dx + dy * dy + dz * dz;
-    if r2 > r_cut_born_sq || r2 == 0.0 {
-        return;
+}
+
+impl Pass4Ctx<'_> {
+    /// Accumulate chain-rule force pair `(i, j)` (`i < j`) into `fi` and `forces[j]`.
+    #[inline]
+    fn pair_force(&self, i: usize, j: usize, fi: &mut [f64; 3], forces: &mut [[f64; 3]]) {
+        let dx = self.coords[i][0] - self.coords[j][0];
+        let dy = self.coords[i][1] - self.coords[j][1];
+        let dz = self.coords[i][2] - self.coords[j][2];
+        let r2 = dx * dx + dy * dy + dz * dz;
+        if r2 > self.r_cut_born_sq || r2 == 0.0 {
+            return;
+        }
+        let r = r2.sqrt();
+        let rho_i = self.prepared.rho[i];
+        let si = self.prepared.scaled_rho[i];
+        let rho_j = self.prepared.rho[j];
+        let sj = self.prepared.scaled_rho[j];
+
+        let mut di_ij_dr = hct_descreening_deriv(rho_i, sj, r, self.rgbmax);
+        let mut di_ji_dr = hct_descreening_deriv(rho_j, si, r, self.rgbmax);
+
+        if let Some(ref neck) = self.prepared.neck {
+            let rad_i = self.prepared.radii[i];
+            let rad_j = self.prepared.radii[j];
+            let (d0_ij, m0_ij) = neck.d0_m0(i, j);
+            let (d0_ji, m0_ji) = neck.d0_m0(j, i);
+            di_ij_dr += neck_descreening_deriv_table(rad_i, rad_j, d0_ij, m0_ij, r);
+            di_ji_dr += neck_descreening_deriv_table(rad_j, rad_i, d0_ji, m0_ji, r);
+        }
+
+        let f_chain = -(self.de_dpsi[i] * di_ij_dr + self.de_dpsi[j] * di_ji_dr) / r;
+        let dfx = f_chain * dx;
+        let dfy = f_chain * dy;
+        let dfz = f_chain * dz;
+        fi[0] += dfx;
+        fi[1] += dfy;
+        fi[2] += dfz;
+        forces[j][0] -= dfx;
+        forces[j][1] -= dfy;
+        forces[j][2] -= dfz;
     }
-    let r = r2.sqrt();
-    let rho_i = prepared.rho[i];
-    let si = prepared.scaled_rho[i];
-    let rho_j = prepared.rho[j];
-    let sj = prepared.scaled_rho[j];
 
-    let mut di_ij_dr = hct_descreening_deriv(rho_i, sj, r, rgbmax);
-    let mut di_ji_dr = hct_descreening_deriv(rho_j, si, r, rgbmax);
-
-    if has_neck {
-        let rad_i = prepared.radii[i];
-        let rad_j = prepared.radii[j];
-        let (d0_ij, m0_ij) = prepared.neck_d0_m0(i, j);
-        let (d0_ji, m0_ji) = prepared.neck_d0_m0(j, i);
-        di_ij_dr += neck_descreening_deriv_table(rad_i, rad_j, d0_ij, m0_ij, r);
-        di_ji_dr += neck_descreening_deriv_table(rad_j, rad_i, d0_ji, m0_ji, r);
+    /// Accumulate Pass 4 chain-rule forces for atom `i` over all later partners `j > i`.
+    #[inline]
+    fn row_forces(&self, i: usize, cell_list: Option<&CellList3D>, forces: &mut [[f64; 3]]) {
+        let mut fi = [0.0; 3];
+        match cell_list {
+            Some(cl) => {
+                cl.for_each_neighbor_atom(i, |j| {
+                    if j > i {
+                        self.pair_force(i, j, &mut fi, forces);
+                    }
+                });
+            }
+            None => {
+                for j in (i + 1)..self.coords.len() {
+                    self.pair_force(i, j, &mut fi, forces);
+                }
+            }
+        }
+        forces[i][0] += fi[0];
+        forces[i][1] += fi[1];
+        forces[i][2] += fi[2];
     }
-
-    let f_chain = -(de_dpsi[i] * di_ij_dr + de_dpsi[j] * di_ji_dr) / r;
-    let dfx = f_chain * dx;
-    let dfy = f_chain * dy;
-    let dfz = f_chain * dz;
-    *fix += dfx;
-    *fiy += dfy;
-    *fiz += dfz;
-    forces[j][0] -= dfx;
-    forces[j][1] -= dfy;
-    forces[j][2] -= dfz;
 }
 
 /// Reusable Generalized Born evaluator holding precomputed per-atom parameters,
@@ -2173,49 +2420,59 @@ impl GbEvaluator {
                     );
                 }
                 e_acc
-            } else if n >= GB_SIMD_THRESHOLD && self.kernel.kappa <= 0.0 {
+            } else if n >= GB_SIMD_THRESHOLD {
                 scratch.pack_soa(coords);
                 let arch = Arch::new();
-                let (x, y, z) = (&scratch.x, &scratch.y, &scratch.z);
+                let soa = SoaCoordsRef {
+                    x: &scratch.x,
+                    y: &scratch.y,
+                    z: &scratch.z,
+                };
+                let no_salt = self.kernel.kappa <= 0.0;
                 let n_threads = rayon::current_num_threads().clamp(1, n);
                 let partials: Vec<_> = (0..n_threads)
                     .into_par_iter()
                     .map(|tid| {
                         let mut dedr = vec![0.0; n];
-                        let mut fx = vec![0.0; n];
-                        let mut fy = vec![0.0; n];
-                        let mut fz = vec![0.0; n];
+                        let mut fbuf = SoaForceBuf::new(n);
                         let mut e_acc = 0.0;
                         let mut i = tid;
                         while i < n {
-                            e_acc += pass2_row_forces_nosalt_simd(
-                                x,
-                                y,
-                                z,
-                                &self.charges,
-                                &born_radii,
-                                &self.kernel,
-                                arch,
-                                i,
-                                &mut dedr,
-                                &mut fx,
-                                &mut fy,
-                                &mut fz,
-                            );
+                            e_acc += if no_salt {
+                                pass2_row_forces_nosalt_simd(
+                                    soa,
+                                    &self.charges,
+                                    &born_radii,
+                                    &self.kernel,
+                                    arch,
+                                    i,
+                                    &mut dedr,
+                                    &mut fbuf,
+                                )
+                            } else {
+                                pass2_row_forces_salt_simd(
+                                    soa,
+                                    &self.charges,
+                                    &born_radii,
+                                    &self.kernel,
+                                    arch,
+                                    i,
+                                    &mut dedr,
+                                    &mut fbuf,
+                                )
+                            };
                             i += n_threads;
                         }
-                        (e_acc, dedr, fx, fy, fz)
+                        (e_acc, dedr, fbuf)
                     })
                     .collect();
                 let mut e_total = 0.0;
-                for (pe, pdr, pfx, pfy, pfz) in partials {
+                for (pe, pdr, fbuf) in partials {
                     e_total += pe;
                     for i in 0..n {
                         scratch.de_dr[i] += pdr[i];
-                        forces[i][0] += pfx[i];
-                        forces[i][1] += pfy[i];
-                        forces[i][2] += pfz[i];
                     }
+                    fbuf.add_into(forces);
                 }
                 e_total
             } else {
@@ -2277,105 +2534,18 @@ impl GbEvaluator {
 
             // Pass 4: Born-radius chain-rule forces from dPsi_i/dr_ij and dPsi_j/dr_ij.
             let r_cut_born = self.prepared.born_cutoff(&self.params);
-            let r_cut_born_sq = r_cut_born * r_cut_born;
-            let rgbmax = self.params.rgbmax;
-            let has_neck = self.prepared.has_neck();
-            let de_dpsi = &scratch.de_dpsi;
+            let pass4 = Pass4Ctx {
+                prepared: &self.prepared,
+                coords,
+                de_dpsi: &scratch.de_dpsi,
+                r_cut_born_sq: r_cut_born * r_cut_born,
+                rgbmax: self.params.rgbmax,
+            };
+            let cell_list = scratch.cell_list.active.then_some(&scratch.cell_list);
 
-            if scratch.cell_list.active {
-                let cell_list = &scratch.cell_list;
-                if n < GB_RAYON_THRESHOLD {
-                    for i in 0..n {
-                        let (mut fix, mut fiy, mut fiz) = (0.0, 0.0, 0.0);
-                        cell_list.for_each_neighbor_atom(i, |j| {
-                            if j <= i {
-                                return;
-                            }
-                            pass4_pair_force(
-                                &self.prepared,
-                                coords,
-                                de_dpsi,
-                                i,
-                                j,
-                                r_cut_born_sq,
-                                rgbmax,
-                                has_neck,
-                                &mut fix,
-                                &mut fiy,
-                                &mut fiz,
-                                forces,
-                            );
-                        });
-                        forces[i][0] += fix;
-                        forces[i][1] += fiy;
-                        forces[i][2] += fiz;
-                    }
-                } else {
-                    let n_threads = rayon::current_num_threads().clamp(1, n);
-                    let partials: Vec<Vec<[f64; 3]>> = (0..n_threads)
-                        .into_par_iter()
-                        .map(|tid| {
-                            let mut f_acc = vec![[0.0; 3]; n];
-                            let mut i = tid;
-                            while i < n {
-                                let (mut fix, mut fiy, mut fiz) = (0.0, 0.0, 0.0);
-                                cell_list.for_each_neighbor_atom(i, |j| {
-                                    if j <= i {
-                                        return;
-                                    }
-                                    pass4_pair_force(
-                                        &self.prepared,
-                                        coords,
-                                        de_dpsi,
-                                        i,
-                                        j,
-                                        r_cut_born_sq,
-                                        rgbmax,
-                                        has_neck,
-                                        &mut fix,
-                                        &mut fiy,
-                                        &mut fiz,
-                                        &mut f_acc,
-                                    );
-                                });
-                                f_acc[i][0] += fix;
-                                f_acc[i][1] += fiy;
-                                f_acc[i][2] += fiz;
-                                i += n_threads;
-                            }
-                            f_acc
-                        })
-                        .collect();
-                    for pf in partials {
-                        for i in 0..n {
-                            forces[i][0] += pf[i][0];
-                            forces[i][1] += pf[i][1];
-                            forces[i][2] += pf[i][2];
-                        }
-                    }
-                }
-            } else if n < GB_RAYON_THRESHOLD {
+            if n < GB_RAYON_THRESHOLD {
                 for i in 0..n {
-                    let (mut fix, mut fiy, mut fiz) = (0.0, 0.0, 0.0);
-                    for j in (i + 1)..n {
-                        pass4_pair_force(
-                            &self.prepared,
-                            coords,
-                            de_dpsi,
-                            i,
-                            j,
-                            r_cut_born_sq,
-                            rgbmax,
-                            has_neck,
-                            &mut fix,
-                            &mut fiy,
-                            &mut fiz,
-                            forces,
-                        );
-                    }
-                    forces[i][0] += fix;
-                    forces[i][1] += fiy;
-                    forces[i][2] += fiz;
+                    pass4.row_forces(i, cell_list, forces);
                 }
             } else {
                 let n_threads = rayon::current_num_threads().clamp(1, n);
@@ -2385,26 +2555,7 @@ impl GbEvaluator {
                         let mut f_acc = vec![[0.0; 3]; n];
                         let mut i = tid;
                         while i < n {
-                            let (mut fix, mut fiy, mut fiz) = (0.0, 0.0, 0.0);
-                            for j in (i + 1)..n {
-                                pass4_pair_force(
-                                    &self.prepared,
-                                    coords,
-                                    de_dpsi,
-                                    i,
-                                    j,
-                                    r_cut_born_sq,
-                                    rgbmax,
-                                    has_neck,
-                                    &mut fix,
-                                    &mut fiy,
-                                    &mut fiz,
-                                    &mut f_acc,
-                                );
-                            }
-                            f_acc[i][0] += fix;
-                            f_acc[i][1] += fiy;
-                            f_acc[i][2] += fiz;
+                            pass4.row_forces(i, cell_list, &mut f_acc);
                             i += n_threads;
                         }
                         f_acc
