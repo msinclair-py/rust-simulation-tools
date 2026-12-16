@@ -35,7 +35,7 @@ use rst_ipsae::ScoringParams;
 
 use rst_tleap::IonCount;
 
-use rst_minimize::config::MinimizeConfig;
+use rst_minimize::config::{MinimizeConfig, MinimizeMethod};
 use rst_minimize::force::EnergyComponents;
 use rst_minimize::minimizer;
 use rst_minimize::{minimize_with_options, CoordinatesInput, MinimizeFileError, TopologyInput};
@@ -4256,7 +4256,10 @@ impl PyMinimizeConfig {
         initial_step_size=None,
         restraint_mask=None,
         gb_params=None,
+        method=None,
+        lbfgs_history=None,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         max_cycles: Option<usize>,
         sd_cycles: Option<usize>,
@@ -4267,6 +4270,8 @@ impl PyMinimizeConfig {
         initial_step_size: Option<f64>,
         restraint_mask: Option<String>,
         gb_params: Option<&PyGbParams>,
+        method: Option<&str>,
+        lbfgs_history: Option<usize>,
     ) -> PyResult<Self> {
         let restraints_sel = match (restraints, restraint_mask) {
             (Some(_), Some(_)) => {
@@ -4278,6 +4283,9 @@ impl PyMinimizeConfig {
             (None, Some(legacy_expr)) => Some(SubsetSelection::Expr(legacy_expr)),
             (None, None) => None,
         };
+
+        let method_enum =
+            MinimizeMethod::from_name(method, lbfgs_history).map_err(PyValueError::new_err)?;
 
         let mut config = MinimizeConfig::default();
         if let Some(v) = max_cycles {
@@ -4300,6 +4308,7 @@ impl PyMinimizeConfig {
             config.initial_step_size = v;
         }
         config.gb_params = gb_params.map(|p| p.inner.clone());
+        config.method = method_enum;
         Ok(PyMinimizeConfig { inner: config })
     }
 
@@ -4358,6 +4367,14 @@ impl PyMinimizeConfig {
             .gb_params
             .clone()
             .map(|inner| PyGbParams { inner })
+    }
+    #[getter]
+    fn method(&self) -> &'static str {
+        self.inner.method.as_str()
+    }
+    #[getter]
+    fn lbfgs_history(&self) -> Option<usize> {
+        self.inner.method.lbfgs_history()
     }
 
     fn __repr__(&self) -> String {

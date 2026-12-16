@@ -4875,6 +4875,8 @@ class MinimizeConfig:
         initial_step_size: float | None = None,
         restraint_mask: str | None = None,
         gb_params: GbParams | None = None,
+        method: str | None = None,
+        lbfgs_history: int | None = None,
     ) -> None:
         """Create an energy minimization configuration.
 
@@ -4905,12 +4907,21 @@ class MinimizeConfig:
             Optional Generalized Born implicit-solvent parameters for
             non-periodic minimization. Combining ``gb_params`` with a periodic
             box raises ``ValueError``.
+        method : str | None, optional
+            Minimization algorithm: ``"sd_cg"`` (default, steepest descent then
+            Polak-Ribière+ conjugate gradient) or ``"lbfgs"`` (steepest descent
+            pre-relaxation then two-loop L-BFGS).
+        lbfgs_history : int | None, optional
+            Number of curvature pairs retained when ``method="lbfgs"``
+            (default ``20``). Must be ``>= 1``; passing it with
+            ``method="sd_cg"`` raises ``ValueError``.
 
         Raises
         ------
         ValueError
-            If both ``restraints`` and ``restraint_mask`` are provided, or if
-            ``restraints`` contains invalid atom indices.
+            If both ``restraints`` and ``restraint_mask`` are provided, if
+            ``restraints`` contains invalid atom indices, or if ``method`` /
+            ``lbfgs_history`` are invalid.
         """
         ...
 
@@ -5011,6 +5022,28 @@ class MinimizeConfig:
         -------
         GbParams | None
             Configured GB parameters if implicit solvent is enabled.
+        """
+        ...
+
+    @property
+    def method(self) -> str:
+        """Configured minimization algorithm (``"sd_cg"`` or ``"lbfgs"``).
+
+        Returns
+        -------
+        str
+            Minimization method name.
+        """
+        ...
+
+    @property
+    def lbfgs_history(self) -> int | None:
+        """L-BFGS curvature history depth, or ``None`` for ``"sd_cg"``.
+
+        Returns
+        -------
+        int | None
+            History depth if ``method == "lbfgs"``, else ``None``.
         """
         ...
 

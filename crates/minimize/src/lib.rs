@@ -14,7 +14,7 @@ mod nonbonded;
 mod pme;
 pub mod restraints;
 
-pub use config::MinimizeConfig;
+pub use config::{MinimizeConfig, MinimizeMethod};
 pub use io::{
     minimize_file, minimize_with_options, CoordinatesInput, MinimizeFileError, TopologyInput,
 };
