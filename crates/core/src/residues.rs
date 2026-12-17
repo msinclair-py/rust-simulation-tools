@@ -217,3 +217,30 @@ pub fn is_ion_residue(name: &str) -> bool {
         || matches_any_ignore_case(trimmed, STRUCTURAL_ION_RESIDUES)
         || trimmed == "Ra"
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_lookup_tables_match_canonical_constants() {
+        for &res in PROTEIN_RESIDUES {
+            assert!(is_protein_residue(res), "missing protein residue {res}");
+            assert!(
+                is_protein_residue(&res.to_ascii_lowercase()),
+                "case-insensitive protein miss {res}"
+            );
+        }
+        for &res in TERMINAL_CAP_RESIDUES {
+            assert!(is_terminal_cap_residue(res), "missing cap residue {res}");
+            assert!(is_terminal_cap_residue(&res.to_ascii_lowercase()));
+        }
+        for &res in WATER_RESIDUES {
+            assert!(is_water_residue(res), "missing water residue {res}");
+            assert!(
+                is_water_residue(&res.to_ascii_lowercase()),
+                "case-insensitive water miss {res}"
+            );
+        }
+    }
+}

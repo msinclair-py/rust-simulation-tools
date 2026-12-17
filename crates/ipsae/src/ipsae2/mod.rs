@@ -19,7 +19,7 @@ use std::str::FromStr;
 use contacts::{prepare_geometry, CompactGeometry};
 use native_iptm::{read_native_confidences, NativeConfidences};
 use pae_reader::read_pae;
-use scoring::{calculate_scores, calculate_scores_compact, CompactToken};
+use scoring::{calculate_scores, calculate_scores_compact, CompactModel, CompactToken};
 use structure_reader::read_atoms;
 use tokens::{classify_atoms, infer_tokens};
 
@@ -475,15 +475,19 @@ pub fn compute_ipsae2_from_arrays(
         }
     };
 
+    let model = CompactModel {
+        tokens: &compact_tokens,
+        n_units,
+        chain_names: &chain_names,
+        chain_mol_types: &chain_mol_types,
+        chain_mol_labels: &chain_mol_labels,
+        geometries: &geometries,
+    };
+
     calculate_scores_compact(
         pae,
         n,
-        &compact_tokens,
-        n_units,
-        &chain_names,
-        &chain_mol_types,
-        &chain_mol_labels,
-        &geometries,
+        &model,
         &native,
         options.plddt,
         params,

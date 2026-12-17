@@ -112,45 +112,38 @@ impl CompactGeometry {
     }
 }
 
+/// Borrowed coordinate slice with its axis-aligned bounding box.
+#[derive(Clone, Copy)]
+struct CoordBox<'a> {
+    coords: &'a [[f64; 3]],
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
 /// Find contacting atom indices between two coordinate sets with inclusive `d <= cutoff`.
 /// Returns `None` if no atoms are within `cutoff`.
 fn find_contact_hits(
-    a_coords: &[[f64; 3]],
-    a_lo: [f64; 3],
-    a_hi: [f64; 3],
-    b_coords: &[[f64; 3]],
-    b_lo: [f64; 3],
-    b_hi: [f64; 3],
+    a: CoordBox<'_>,
+    b: CoordBox<'_>,
     cutoff: f64,
 ) -> Option<(Vec<bool>, Vec<bool>)> {
     for k in 0..3 {
-        if a_hi[k] + cutoff < b_lo[k] || b_hi[k] + cutoff < a_lo[k] {
+        if a.hi[k] + cutoff < b.lo[k] || b.hi[k] + cutoff < a.lo[k] {
             return None;
         }
     }
 
     let cutoff_sq = cutoff * cutoff;
-    let mut a_hits = vec![false; a_coords.len()];
-    let mut b_hits = vec![false; b_coords.len()];
+    let mut a_hits = vec![false; a.coords.len()];
+    let mut b_hits = vec![false; b.coords.len()];
     let mut any_hit = false;
 
-    if a_coords.len().saturating_mul(b_coords.len()) > CONTACT_CELL_GRID_THRESHOLD && cutoff > 0.0 {
-        any_hit = find_contacts_cell_grid(
-            a_coords,
-            a_lo,
-            a_hi,
-            b_coords,
-            b_lo,
-            b_hi,
-            cutoff,
-            cutoff_sq,
-            &mut a_hits,
-            &mut b_hits,
-        );
+    if a.coords.len().saturating_mul(b.coords.len()) > CONTACT_CELL_GRID_THRESHOLD && cutoff > 0.0 {
+        any_hit = find_contacts_cell_grid(a, b, cutoff, cutoff_sq, &mut a_hits, &mut b_hits);
     } else {
-        for (i, ca) in a_coords.iter().enumerate() {
+        for (i, ca) in a.coords.iter().enumerate() {
             let mut hit_i = false;
-            for (j, cb) in b_coords.iter().enumerate() {
+            for (j, cb) in b.coords.iter().enumerate() {
                 let dx = ca[0] - cb[0];
                 let dy = ca[1] - cb[1];
                 let dz = ca[2] - cb[2];
@@ -173,19 +166,20 @@ fn find_contact_hits(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn find_contacts_cell_grid(
-    a_coords: &[[f64; 3]],
-    a_lo: [f64; 3],
-    a_hi: [f64; 3],
-    b_coords: &[[f64; 3]],
-    b_lo: [f64; 3],
-    b_hi: [f64; 3],
+    a: CoordBox<'_>,
+    b: CoordBox<'_>,
     cutoff: f64,
     cutoff_sq: f64,
     a_hits: &mut [bool],
     b_hits: &mut [bool],
 ) -> bool {
+    let a_coords = a.coords;
+    let a_lo = a.lo;
+    let a_hi = a.hi;
+    let b_coords = b.coords;
+    let b_lo = b.lo;
+    let b_hi = b.hi;
     // Filter to atoms inside the expanded AABB intersection.
     let mut b_filtered: Vec<usize> = Vec::new();
     let mut b_box_lo = [f64::INFINITY; 3];
@@ -364,9 +358,19 @@ pub(crate) fn mark_contact_unit_ids(
     a_out: &mut [bool],
     b_out: &mut [bool],
 ) -> bool {
-    let Some((a_hits, b_hits)) =
-        find_contact_hits(&a.coords, a.lo, a.hi, &b.coords, b.lo, b.hi, cutoff)
-    else {
+    let Some((a_hits, b_hits)) = find_contact_hits(
+        CoordBox {
+            coords: &a.coords,
+            lo: a.lo,
+            hi: a.hi,
+        },
+        CoordBox {
+            coords: &b.coords,
+            lo: b.lo,
+            hi: b.hi,
+        },
+        cutoff,
+    ) else {
         return false;
     };
     for (i, &hit) in a_hits.iter().enumerate() {
@@ -388,9 +392,19 @@ pub fn contact_units(
     b: &MoleculeGeometry,
     cutoff: f64,
 ) -> (HashSet<UnitKey>, HashSet<UnitKey>) {
-    let Some((a_hits, b_hits)) =
-        find_contact_hits(&a.coords, a.lo, a.hi, &b.coords, b.lo, b.hi, cutoff)
-    else {
+    let Some((a_hits, b_hits)) = find_contact_hits(
+        CoordBox {
+            coords: &a.coords,
+            lo: a.lo,
+            hi: a.hi,
+        },
+        CoordBox {
+            coords: &b.coords,
+            lo: b.lo,
+            hi: b.hi,
+        },
+        cutoff,
+    ) else {
         return (HashSet::new(), HashSet::new());
     };
 

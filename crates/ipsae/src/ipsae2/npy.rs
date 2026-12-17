@@ -100,10 +100,11 @@ pub fn read_npz_file(path: &Path) -> Result<HashMap<String, NpyArray>, String> {
         .map_err(|e| format!("Failed to open NPZ file '{}': {}", path.display(), e))?;
     let mut archive = ZipArchive::new(BufReader::new(file))
         .map_err(|e| format!("Invalid NPZ (ZIP) archive '{}': {}", path.display(), e))?;
-    read_npz_archive(&mut archive, None)
+    let (arrays, _) = read_npz_archive(&mut archive, None)?;
+    Ok(arrays)
 }
 
-/// Read only `.npy` entries whose stripped key is in `wanted` (and return all archive keys if needed).
+/// Read only `.npy` entries whose stripped key is in `wanted` (also returning all archive keys).
 pub(crate) fn read_npz_selected(
     path: &Path,
     wanted: &[&str],
@@ -112,7 +113,13 @@ pub(crate) fn read_npz_selected(
         .map_err(|e| format!("Failed to open NPZ file '{}': {}", path.display(), e))?;
     let mut archive = ZipArchive::new(BufReader::new(file))
         .map_err(|e| format!("Invalid NPZ (ZIP) archive '{}': {}", path.display(), e))?;
+    read_npz_archive(&mut archive, Some(wanted))
+}
 
+fn read_npz_archive<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    filter: Option<&[&str]>,
+) -> Result<(HashMap<String, NpyArray>, Vec<String>), String> {
     let mut all_keys = Vec::with_capacity(archive.len());
     let mut arrays = HashMap::new();
     let mut buf = Vec::new();
@@ -125,34 +132,6 @@ pub(crate) fn read_npz_selected(
             continue;
         };
         all_keys.push(key.to_string());
-        if !wanted.contains(&key) {
-            continue;
-        }
-        buf.clear();
-        buf.reserve(entry.size() as usize);
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("Failed to decompress NPZ entry '{}': {}", name, e))?;
-        let arr = parse_npy(&buf).map_err(|e| format!("In NPZ entry '{}': {}", name, e))?;
-        arrays.insert(key.to_string(), arr);
-    }
-    Ok((arrays, all_keys))
-}
-
-fn read_npz_archive<R: Read + std::io::Seek>(
-    archive: &mut ZipArchive<R>,
-    filter: Option<&[&str]>,
-) -> Result<HashMap<String, NpyArray>, String> {
-    let mut arrays = HashMap::new();
-    let mut buf = Vec::new();
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| format!("Failed to read NPZ entry {}: {}", i, e))?;
-        let name = entry.name().to_string();
-        let Some(key) = name.strip_suffix(".npy") else {
-            continue;
-        };
         if let Some(wanted) = filter {
             if !wanted.contains(&key) {
                 continue;
@@ -166,7 +145,7 @@ fn read_npz_archive<R: Read + std::io::Seek>(
         let arr = parse_npy(&buf).map_err(|e| format!("In NPZ entry '{}': {}", name, e))?;
         arrays.insert(key.to_string(), arr);
     }
-    Ok(arrays)
+    Ok((arrays, all_keys))
 }
 
 /// Parse a `.npz` archive from raw bytes.
@@ -174,7 +153,8 @@ pub fn parse_npz(bytes: &[u8]) -> Result<HashMap<String, NpyArray>, String> {
     let cursor = Cursor::new(bytes);
     let mut archive =
         ZipArchive::new(cursor).map_err(|e| format!("Invalid NPZ (ZIP) archive: {}", e))?;
-    read_npz_archive(&mut archive, None)
+    let (arrays, _) = read_npz_archive(&mut archive, None)?;
+    Ok(arrays)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

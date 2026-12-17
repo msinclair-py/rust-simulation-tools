@@ -34,6 +34,16 @@ pub(crate) struct CompactToken {
     pub b_factor: f64,
 }
 
+/// Compact internal representation of chains, tokens, labels, and heavy-atom geometries.
+pub(crate) struct CompactModel<'a> {
+    pub tokens: &'a [CompactToken],
+    pub n_units: usize,
+    pub chain_names: &'a [String],
+    pub chain_mol_types: &'a [MolType],
+    pub chain_mol_labels: &'a [String],
+    pub geometries: &'a [Option<CompactGeometry>],
+}
+
 /// Shared read-only context for scoring all pairs in a model.
 struct ScoringContext<'a> {
     pae: &'a [f64],
@@ -294,53 +304,42 @@ fn score_unique_row(
     Ok((mean, d0, count))
 }
 
-fn score_direction_unique(
-    ctx: &ScoringContext<'_>,
-    input: &DirectionInput<'_>,
+/// Evaluate every alignment token in `possible`, using work-gated Rayon chunking and
+/// deterministic earliest-index tie breaking, returning the winning [`BestRow`].
+fn find_best_row<S, FInit, FEval>(
     possible: &[usize],
-    use_cutoff: bool,
-    has_protein: bool,
-    all_protein: bool,
-) -> Result<DirectionResult, String> {
-    let contiguous_start =
-        if !input.scored_idx.is_empty() && input.scored_idx.windows(2).all(|w| w[1] == w[0] + 1) {
-            Some(input.scored_idx[0])
-        } else {
-            None
-        };
-
-    let work = possible.len().saturating_mul(input.scored_idx.len());
-    let best = if work >= IPSAE2_RAYON_WORK_THRESHOLD && possible.len() > 1 {
+    scored_len: usize,
+    default_d0: f64,
+    make_scratch: FInit,
+    eval_row: FEval,
+) -> Result<BestRow, String>
+where
+    FInit: Fn() -> S + Sync,
+    FEval: Fn(usize, &mut S) -> Result<(f64, f64, usize), String> + Sync,
+{
+    let work = possible.len().saturating_mul(scored_len);
+    if work >= IPSAE2_RAYON_WORK_THRESHOLD && possible.len() > 1 {
         let chunk_size = (possible.len() / rayon::current_num_threads().max(1)).max(16);
         let chunk_results: Result<Vec<BestRow>, String> = possible
             .par_chunks(chunk_size)
             .enumerate()
             .map(|(chunk_idx, chunk)| {
                 let base_pos = chunk_idx * chunk_size;
-                let mut passing_pae = Vec::with_capacity(input.scored_idx.len());
+                let mut scratch = make_scratch();
                 let mut local_best = BestRow {
                     score: f64::NEG_INFINITY,
                     pos_idx: usize::MAX,
-                    d0: ctx.params.fixed_d0,
+                    d0: default_d0,
                     n0: 0,
                 };
                 for (offset, &i) in chunk.iter().enumerate() {
                     let pos_idx = base_pos + offset;
-                    let (mean, d0, count) = score_unique_row(
-                        ctx,
-                        input.scored_idx,
-                        contiguous_start,
-                        i,
-                        use_cutoff,
-                        has_protein,
-                        all_protein,
-                        &mut passing_pae,
-                    )?;
+                    let (score, d0, n0) = eval_row(i, &mut scratch)?;
                     let cand = BestRow {
-                        score: mean,
+                        score,
                         pos_idx,
                         d0,
-                        n0: count,
+                        n0,
                     };
                     if offset == 0 || cand.better_than(local_best) {
                         local_best = cand;
@@ -356,17 +355,52 @@ fn score_direction_unique(
                 overall = cand;
             }
         }
-        overall
+        Ok(overall)
     } else {
-        let mut passing_pae = Vec::with_capacity(input.scored_idx.len());
+        let mut scratch = make_scratch();
         let mut best_row = BestRow {
             score: f64::NEG_INFINITY,
             pos_idx: 0,
-            d0: ctx.params.fixed_d0,
+            d0: default_d0,
             n0: 0,
         };
         for (pos_idx, &i) in possible.iter().enumerate() {
-            let (mean, d0, count) = score_unique_row(
+            let (score, d0, n0) = eval_row(i, &mut scratch)?;
+            if pos_idx == 0 || score > best_row.score {
+                best_row = BestRow {
+                    score,
+                    pos_idx,
+                    d0,
+                    n0,
+                };
+            }
+        }
+        Ok(best_row)
+    }
+}
+
+fn score_direction_unique(
+    ctx: &ScoringContext<'_>,
+    input: &DirectionInput<'_>,
+    possible: &[usize],
+    use_cutoff: bool,
+    has_protein: bool,
+    all_protein: bool,
+) -> Result<DirectionResult, String> {
+    let contiguous_start =
+        if !input.scored_idx.is_empty() && input.scored_idx.windows(2).all(|w| w[1] == w[0] + 1) {
+            Some(input.scored_idx[0])
+        } else {
+            None
+        };
+
+    let best = find_best_row(
+        possible,
+        input.scored_idx.len(),
+        ctx.params.fixed_d0,
+        || Vec::with_capacity(input.scored_idx.len()),
+        |i, passing_pae| {
+            score_unique_row(
                 ctx,
                 input.scored_idx,
                 contiguous_start,
@@ -374,19 +408,10 @@ fn score_direction_unique(
                 use_cutoff,
                 has_protein,
                 all_protein,
-                &mut passing_pae,
-            )?;
-            if pos_idx == 0 || mean > best_row.score {
-                best_row = BestRow {
-                    score: mean,
-                    pos_idx,
-                    d0,
-                    n0: count,
-                };
-            }
-        }
-        best_row
-    };
+                passing_pae,
+            )
+        },
+    )?;
 
     let best_i = possible[best.pos_idx];
     let row = &ctx.pae[best_i * ctx.n..(best_i + 1) * ctx.n];
@@ -511,84 +536,29 @@ fn score_direction_grouped(
         }
     }
 
-    let work = possible.len().saturating_mul(input.scored_idx.len());
-    let best = if work >= IPSAE2_RAYON_WORK_THRESHOLD && possible.len() > 1 {
-        let chunk_size = (possible.len() / rayon::current_num_threads().max(1)).max(16);
-        let chunk_results: Result<Vec<BestRow>, String> = possible
-            .par_chunks(chunk_size)
-            .enumerate()
-            .map(|(chunk_idx, chunk)| {
-                let base_pos = chunk_idx * chunk_size;
-                let mut vals_scratch = Vec::with_capacity(input.scored_idx.len());
-                let mut selected_ranges = Vec::with_capacity(unit_groups.len());
-                let mut local_best = BestRow {
-                    score: f64::NEG_INFINITY,
-                    pos_idx: usize::MAX,
-                    d0: ctx.params.fixed_d0,
-                    n0: 0,
-                };
-                for (offset, &i) in chunk.iter().enumerate() {
-                    let pos_idx = base_pos + offset;
-                    let eval = score_grouped_row(
-                        ctx,
-                        &unit_groups,
-                        i,
-                        use_cutoff,
-                        has_protein,
-                        &mut vals_scratch,
-                        &mut selected_ranges,
-                    )?;
-                    let cand = BestRow {
-                        score: eval.score,
-                        pos_idx,
-                        d0: eval.d0,
-                        n0: eval.n0,
-                    };
-                    if offset == 0 || cand.better_than(local_best) {
-                        local_best = cand;
-                    }
-                }
-                Ok(local_best)
-            })
-            .collect();
-        let results = chunk_results?;
-        let mut overall = results[0];
-        for cand in results.into_iter().skip(1) {
-            if cand.better_than(overall) {
-                overall = cand;
-            }
-        }
-        overall
-    } else {
-        let mut vals_scratch = Vec::with_capacity(input.scored_idx.len());
-        let mut selected_ranges = Vec::with_capacity(unit_groups.len());
-        let mut best_row = BestRow {
-            score: f64::NEG_INFINITY,
-            pos_idx: 0,
-            d0: ctx.params.fixed_d0,
-            n0: 0,
-        };
-        for (pos_idx, &i) in possible.iter().enumerate() {
+    let best = find_best_row(
+        possible,
+        input.scored_idx.len(),
+        ctx.params.fixed_d0,
+        || {
+            (
+                Vec::with_capacity(input.scored_idx.len()),
+                Vec::with_capacity(unit_groups.len()),
+            )
+        },
+        |i, (vals_scratch, selected_ranges)| {
             let eval = score_grouped_row(
                 ctx,
                 &unit_groups,
                 i,
                 use_cutoff,
                 has_protein,
-                &mut vals_scratch,
-                &mut selected_ranges,
+                vals_scratch,
+                selected_ranges,
             )?;
-            if pos_idx == 0 || eval.score > best_row.score {
-                best_row = BestRow {
-                    score: eval.score,
-                    pos_idx,
-                    d0: eval.d0,
-                    n0: eval.n0,
-                };
-            }
-        }
-        best_row
-    };
+            Ok((eval.score, eval.d0, eval.n0))
+        },
+    )?;
 
     // Compute ipae and ncontacts once for the winning alignment token.
     let best_i = possible[best.pos_idx];
@@ -931,37 +901,33 @@ pub fn calculate_scores(
     let format_token =
         |idx: usize, include_chain: bool| format_align_token(&tokens[idx], include_chain);
 
-    calculate_scores_compact(
-        pae,
-        n,
-        &compact_tokens,
+    let model = CompactModel {
+        tokens: &compact_tokens,
         n_units,
-        &chain_names,
-        &chain_mol_types,
-        &chain_mol_labels,
-        &compact_geoms,
-        native,
-        plddt,
-        params,
-        &format_token,
-    )
+        chain_names: &chain_names,
+        chain_mol_types: &chain_mol_types,
+        chain_mol_labels: &chain_mol_labels,
+        geometries: &compact_geoms,
+    };
+
+    calculate_scores_compact(pae, n, &model, native, plddt, params, &format_token)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn calculate_scores_compact(
     pae: &[f64],
     n: usize,
-    tokens: &[CompactToken],
-    n_units: usize,
-    chain_names: &[String],
-    chain_mol_types: &[MolType],
-    chain_mol_labels: &[String],
-    geometries: &[Option<CompactGeometry>],
+    model: &CompactModel<'_>,
     native: &NativeConfidences,
     plddt: Option<&[f64]>,
     params: &Ipsae2Params,
     format_token: &(dyn Fn(usize, bool) -> String + Sync),
 ) -> Result<Vec<Ipsae2PairScore>, String> {
+    let tokens = model.tokens;
+    let n_units = model.n_units;
+    let chain_names = model.chain_names;
+    let chain_mol_types = model.chain_mol_types;
+    let chain_mol_labels = model.chain_mol_labels;
+    let geometries = model.geometries;
     if tokens.len() != n {
         return Err(format!(
             "PAE/token count mismatch: {} tokens vs {}x{} PAE",

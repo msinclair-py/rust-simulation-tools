@@ -118,46 +118,18 @@ pub fn unwrap_dcd(
     fragment_indices: Option<&[usize]>,
     topology: Option<&Topology>,
 ) -> Result<UnwrappedTrajectory, UnwrapDcdError> {
-    let mut reader = DcdReader::open(path)
-        .map_err(|e| UnwrapDcdError::Io(format!("Failed to open DCD: {}", e)))?;
-    if !reader.header().has_unit_cell {
-        return Err(UnwrapDcdError::Invalid(
-            "DCD file does not contain unit cell information required for unwrapping".into(),
-        ));
-    }
-
-    let mut positions = Vec::new();
-    let mut box_lengths = Vec::new();
-    let mut unwrapper: Option<FragmentUnwrapper> = None;
-
-    for frame in reader.frames(range).map_err(UnwrapDcdError::Invalid)? {
-        let mut frame = frame.map_err(UnwrapDcdError::Io)?;
-        let lengths = frame.box_lengths().ok_or_else(|| {
-            UnwrapDcdError::Invalid(format!(
-                "Frame {} missing unit cell information",
-                frame.index
-            ))
-        })?;
-        let state = match unwrapper.as_mut() {
-            Some(u) => u,
-            None => {
-                let u = FragmentUnwrapper::new(frame.positions.len(), fragment_indices, topology)
-                    .map_err(|e| {
-                    UnwrapDcdError::Invalid(format!("Unwrapping failed: {}", e))
-                })?;
-                unwrapper.insert(u)
-            }
-        };
-        state
-            .unwrap_frame_in_place(&mut frame.positions, lengths)
-            .map_err(|e| UnwrapDcdError::Invalid(format!("Unwrapping failed: {}", e)))?;
-        positions.push(frame.positions);
-        box_lengths.push(lengths);
-    }
-
+    let flat = unwrap_dcd_flat(path, range, fragment_indices, topology)?;
+    let positions = if flat.n_atoms == 0 {
+        vec![Vec::new(); flat.n_frames]
+    } else {
+        flat.positions
+            .chunks_exact(flat.n_atoms)
+            .map(<[[f64; 3]]>::to_vec)
+            .collect()
+    };
     Ok(UnwrappedTrajectory {
         positions,
-        box_lengths,
+        box_lengths: flat.box_lengths,
     })
 }
 

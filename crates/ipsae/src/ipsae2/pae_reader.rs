@@ -291,25 +291,25 @@ impl<'de> Visitor<'de> for PaeObjectVisitor {
 
             match key.as_str() {
                 "token_chain_ids" => {
-                    out.token_chain_ids = map.next_value_seed(OptStringVecSeed)?;
+                    out.token_chain_ids = map.next_value_seed(OptVecSeed(ScalarStringSeed))?;
                 }
                 "token_asym_id" => {
-                    out.token_asym_id = map.next_value_seed(OptStringVecSeed)?;
+                    out.token_asym_id = map.next_value_seed(OptVecSeed(ScalarStringSeed))?;
                 }
                 "asym_id" => {
-                    out.asym_id = map.next_value_seed(OptStringVecSeed)?;
+                    out.asym_id = map.next_value_seed(OptVecSeed(ScalarStringSeed))?;
                 }
                 "token_has_frame" => {
-                    out.token_has_frame = map.next_value_seed(OptBoolVecSeed)?;
+                    out.token_has_frame = map.next_value_seed(OptVecSeed(ScalarBoolSeed))?;
                 }
                 "frame_mask" => {
-                    out.frame_mask = map.next_value_seed(OptBoolVecSeed)?;
+                    out.frame_mask = map.next_value_seed(OptVecSeed(ScalarBoolSeed))?;
                 }
                 "atom_to_token_idx" => {
-                    out.atom_to_token_idx = map.next_value_seed(OptUsizeVecSeed)?;
+                    out.atom_to_token_idx = map.next_value_seed(OptVecSeed(ScalarUsizeSeed))?;
                 }
                 "plddt" => {
-                    out.plddt = map.next_value_seed(OptF64VecSeed)?;
+                    out.plddt = map.next_value_seed(OptVecSeed(ScalarF64Seed))?;
                 }
                 k if PAIR_IPTM_KEYS.contains(&k) => {
                     let val: Value = map.next_value()?;
@@ -541,142 +541,120 @@ impl<'de> Visitor<'de> for PaeCellVisitor {
     }
 }
 
-struct OptStringVecSeed;
-impl<'de> DeserializeSeed<'de> for OptStringVecSeed {
-    type Value = Option<Vec<String>>;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_any(OptStringVecVisitor)
-    }
-}
-struct OptStringVecVisitor;
-impl<'de> Visitor<'de> for OptStringVecVisitor {
-    type Value = Option<Vec<String>>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an array of scalar values")
-    }
-    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
-        let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        while let Some(s) = seq.next_element_seed(ScalarStringSeed)? {
-            out.push(s);
+/// Helper macro for `serde::de::Visitor` implementations that ignore non-matching JSON types.
+macro_rules! ignore_json_kinds {
+    ($ret:expr, $($kind:ident),+ $(,)?) => {
+        $(ignore_json_kinds!(@one $ret, $kind);)+
+    };
+    (@one $ret:expr, bool) => {
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok($ret) }
+    };
+    (@one $ret:expr, i64) => {
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok($ret) }
+    };
+    (@one $ret:expr, u64) => {
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok($ret) }
+    };
+    (@one $ret:expr, f64) => {
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok($ret) }
+    };
+    (@one $ret:expr, str) => {
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok($ret) }
+    };
+    (@one $ret:expr, unit) => {
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok($ret) }
+    };
+    (@one $ret:expr, seq) => {
+        fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> Result<Self::Value, S::Error> {
+            while s.next_element::<IgnoredAny>()?.is_some() {}
+            Ok($ret)
         }
-        Ok(Some(out))
-    }
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
-        while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
+    };
+    (@one $ret:expr, map) => {
+        fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
+            while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok($ret)
+        }
+    };
 }
 
-struct ScalarStringSeed;
-impl<'de> DeserializeSeed<'de> for ScalarStringSeed {
-    type Value = String;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
-        d.deserialize_any(ScalarStringVisitor)
-    }
-}
-struct ScalarStringVisitor;
-impl<'de> Visitor<'de> for ScalarStringVisitor {
-    type Value = String;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a scalar value")
-    }
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
-        Ok(v.to_string())
-    }
-    fn visit_string<E: de::Error>(self, v: String) -> Result<String, E> {
-        Ok(v)
-    }
-    fn visit_i64<E: de::Error>(self, v: i64) -> Result<String, E> {
-        Ok(v.to_string())
-    }
-    fn visit_u64<E: de::Error>(self, v: u64) -> Result<String, E> {
-        Ok(v.to_string())
-    }
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<String, E> {
-        Ok(v.to_string())
-    }
-    fn visit_bool<E: de::Error>(self, v: bool) -> Result<String, E> {
-        Ok(v.to_string())
-    }
-    fn visit_unit<E: de::Error>(self) -> Result<String, E> {
-        Ok(String::new())
-    }
-    fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> Result<String, S::Error> {
-        while s.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(String::new())
-    }
-    fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<String, M::Error> {
-        while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(String::new())
-    }
-}
+/// Generic `DeserializeSeed` for optional 1D JSON arrays of typed scalars.
+struct OptVecSeed<S>(S);
 
-struct OptBoolVecSeed;
-impl<'de> DeserializeSeed<'de> for OptBoolVecSeed {
-    type Value = Option<Vec<bool>>;
+impl<'de, T, S> DeserializeSeed<'de> for OptVecSeed<S>
+where
+    S: Copy + DeserializeSeed<'de, Value = Option<T>>,
+{
+    type Value = Option<Vec<T>>;
+
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_any(OptBoolVecVisitor)
+        d.deserialize_any(OptVecVisitor(self.0))
     }
 }
-struct OptBoolVecVisitor;
-impl<'de> Visitor<'de> for OptBoolVecVisitor {
-    type Value = Option<Vec<bool>>;
+
+struct OptVecVisitor<S>(S);
+
+impl<'de, T, S> Visitor<'de> for OptVecVisitor<S>
+where
+    S: Copy + DeserializeSeed<'de, Value = Option<T>>,
+{
+    type Value = Option<Vec<T>>;
+
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an array of booleans or numbers")
+        f.write_str("a JSON array")
     }
-    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
         let mut valid = true;
-        while let Some(b) = seq.next_element_seed(ScalarBoolSeed)? {
-            match b {
+        while let Some(item) = seq.next_element_seed(self.0)? {
+            match item {
                 Some(v) if valid => out.push(v),
                 _ => valid = false,
             }
         }
         Ok(valid.then_some(out))
     }
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
-        while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
+
+    ignore_json_kinds!(None, bool, i64, u64, f64, str, unit, map);
 }
 
+#[derive(Clone, Copy)]
+struct ScalarStringSeed;
+impl<'de> DeserializeSeed<'de> for ScalarStringSeed {
+    type Value = Option<String>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(ScalarStringVisitor)
+    }
+}
+struct ScalarStringVisitor;
+impl<'de> Visitor<'de> for ScalarStringVisitor {
+    type Value = Option<String>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a scalar value")
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Some(v.to_string()))
+    }
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Some(v))
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Some(v.to_string()))
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Some(v.to_string()))
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(Some(v.to_string()))
+    }
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Some(v.to_string()))
+    }
+    ignore_json_kinds!(Some(String::new()), unit, seq, map);
+}
+
+#[derive(Clone, Copy)]
 struct ScalarBoolSeed;
 impl<'de> DeserializeSeed<'de> for ScalarBoolSeed {
     type Value = Option<bool>;
@@ -702,70 +680,10 @@ impl<'de> Visitor<'de> for ScalarBoolVisitor {
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
         Ok(Some(v != 0.0))
     }
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> Result<Self::Value, S::Error> {
-        while s.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
-    fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
-        while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
+    ignore_json_kinds!(None, str, unit, seq, map);
 }
 
-struct OptUsizeVecSeed;
-impl<'de> DeserializeSeed<'de> for OptUsizeVecSeed {
-    type Value = Option<Vec<usize>>;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_any(OptUsizeVecVisitor)
-    }
-}
-struct OptUsizeVecVisitor;
-impl<'de> Visitor<'de> for OptUsizeVecVisitor {
-    type Value = Option<Vec<usize>>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an array of unsigned integers")
-    }
-    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
-        let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        let mut valid = true;
-        while let Some(v) = seq.next_element_seed(ScalarUsizeSeed)? {
-            match v {
-                Some(u) if valid => out.push(u),
-                _ => valid = false,
-            }
-        }
-        Ok(valid.then_some(out))
-    }
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
-        while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
-}
-
+#[derive(Clone, Copy)]
 struct ScalarUsizeSeed;
 impl<'de> DeserializeSeed<'de> for ScalarUsizeSeed {
     type Value = Option<usize>;
@@ -785,76 +703,10 @@ impl<'de> Visitor<'de> for ScalarUsizeVisitor {
     fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
         Ok(usize::try_from(v).ok())
     }
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> Result<Self::Value, S::Error> {
-        while s.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
-    fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
-        while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
+    ignore_json_kinds!(None, bool, f64, str, unit, seq, map);
 }
 
-struct OptF64VecSeed;
-impl<'de> DeserializeSeed<'de> for OptF64VecSeed {
-    type Value = Option<Vec<f64>>;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_any(OptF64VecVisitor)
-    }
-}
-struct OptF64VecVisitor;
-impl<'de> Visitor<'de> for OptF64VecVisitor {
-    type Value = Option<Vec<f64>>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an array of numbers")
-    }
-    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
-        let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        let mut valid = true;
-        while let Some(v) = seq.next_element_seed(ScalarF64Seed)? {
-            match v {
-                Some(x) if valid => out.push(x),
-                _ => valid = false,
-            }
-        }
-        Ok(valid.then_some(out))
-    }
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
-        while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
-}
-
+#[derive(Clone, Copy)]
 struct ScalarF64Seed;
 impl<'de> DeserializeSeed<'de> for ScalarF64Seed {
     type Value = Option<f64>;
@@ -877,21 +729,5 @@ impl<'de> Visitor<'de> for ScalarF64Visitor {
     fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
         Ok(Some(v as f64))
     }
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> Result<Self::Value, S::Error> {
-        while s.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
-    fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
-        while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
+    ignore_json_kinds!(None, bool, str, unit, seq, map);
 }

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
-use super::{compute_fingerprints_precomputed, CsrCellList};
+use super::{compute_fingerprints_precomputed, AtomParams, CsrCellList};
 use crate::amber::prmtop::parse_prmtop;
 use crate::selection::SubsetSelection;
 use crate::topology::{AtomSelection, Topology};
@@ -285,12 +285,15 @@ impl Session {
         }
         let (fingerprinted, partner) = self.sides()?;
 
+        let atoms = AtomParams {
+            positions,
+            charges: self.topology.charges(),
+            sigmas: &self.sigmas,
+            sqrt_eps: &self.sqrt_eps,
+        };
         let mut cell_list = self.cell_list.lock().unwrap_or_else(|e| e.into_inner());
         let (vdw, elec) = compute_fingerprints_precomputed(
-            positions,
-            self.topology.charges(),
-            &self.sigmas,
-            &self.sqrt_eps,
+            &atoms,
             &fingerprinted.atom_indices,
             &fingerprinted.residue_offsets,
             &partner.atom_indices,

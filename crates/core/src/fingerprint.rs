@@ -216,22 +216,31 @@ impl CsrCellList {
     }
 }
 
+/// Borrowed per-atom coordinates and force-field parameters for fingerprint evaluation.
+pub(crate) struct AtomParams<'a> {
+    pub positions: &'a [[f64; 3]],
+    pub charges: &'a [f64],
+    pub sigmas: &'a [f64],
+    pub sqrt_eps: &'a [f64],
+}
+
 /// Accumulate interaction energy between a single residue's atoms and the partner cell list.
 ///
 /// Fuses the 27-cell neighbor traversal directly into the LJ + reaction-field energy loop,
 /// reading `positions`, `charges`, `sigmas`, and precomputed `sqrt_eps` by global atom index.
-#[allow(clippy::too_many_arguments)]
 fn compute_residue_energy_direct(
     res_atoms: &[usize],
-    positions: &[[f64; 3]],
-    charges: &[f64],
-    sigmas: &[f64],
-    sqrt_eps: &[f64],
+    atoms: &AtomParams<'_>,
     cell_list: &CsrCellList,
 ) -> (f64, f64) {
     if cell_list.entries.is_empty() {
         return (0.0, 0.0);
     }
+
+    let positions = atoms.positions;
+    let charges = atoms.charges;
+    let sigmas = atoms.sigmas;
+    let sqrt_eps = atoms.sqrt_eps;
 
     let mut total_vdw = 0.0_f64;
     let mut total_elec = 0.0_f64;
@@ -324,19 +333,15 @@ fn compute_residue_energy_direct(
 }
 
 /// Internal entry point accepting precomputed `sqrt_eps` and a reusable `CsrCellList`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_fingerprints_precomputed(
-    positions: &[[f64; 3]],
-    charges: &[f64],
-    sigmas: &[f64],
-    sqrt_eps: &[f64],
+    atoms: &AtomParams<'_>,
     resmap_indices: &[usize],
     resmap_offsets: &[usize],
     binder_indices: &[usize],
     cell_list: &mut CsrCellList,
 ) -> (Vec<f64>, Vec<f64>) {
     let n_res = resmap_offsets.len() - 1;
-    cell_list.rebuild(positions, binder_indices, CUTOFF_DISTANCE);
+    cell_list.rebuild(atoms.positions, binder_indices, CUTOFF_DISTANCE);
     let cell_list: &CsrCellList = cell_list;
     let work = resmap_indices.len().saturating_mul(binder_indices.len());
 
@@ -345,9 +350,7 @@ pub(crate) fn compute_fingerprints_precomputed(
             .into_par_iter()
             .map(|r| {
                 let res_atoms = &resmap_indices[resmap_offsets[r]..resmap_offsets[r + 1]];
-                compute_residue_energy_direct(
-                    res_atoms, positions, charges, sigmas, sqrt_eps, cell_list,
-                )
+                compute_residue_energy_direct(res_atoms, atoms, cell_list)
             })
             .collect();
         let mut vdw = Vec::with_capacity(n_res);
@@ -362,9 +365,7 @@ pub(crate) fn compute_fingerprints_precomputed(
         let mut elec = Vec::with_capacity(n_res);
         for r in 0..n_res {
             let res_atoms = &resmap_indices[resmap_offsets[r]..resmap_offsets[r + 1]];
-            let (v, e) = compute_residue_energy_direct(
-                res_atoms, positions, charges, sigmas, sqrt_eps, cell_list,
-            );
+            let (v, e) = compute_residue_energy_direct(res_atoms, atoms, cell_list);
             vdw.push(v);
             elec.push(e);
         }
@@ -454,12 +455,15 @@ pub fn compute_fingerprints(
         .map(|&e| if e > 0.0 { e.sqrt() } else { 0.0 })
         .collect();
 
-    let mut cell_list = CsrCellList::default();
-    Ok(compute_fingerprints_precomputed(
+    let atoms = AtomParams {
         positions,
         charges,
         sigmas,
-        &sqrt_eps,
+        sqrt_eps: &sqrt_eps,
+    };
+    let mut cell_list = CsrCellList::default();
+    Ok(compute_fingerprints_precomputed(
+        &atoms,
         resmap_indices,
         resmap_offsets,
         binder_indices,
