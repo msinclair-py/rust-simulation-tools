@@ -703,8 +703,9 @@ fn restrict_into(
         });
 }
 
-/// Prolongate a coarse-grid correction to the fine grid using trilinear interpolation.
-/// Adds the interpolated correction to the fine-grid array.
+/// Prolongate a coarse-grid correction to the fine grid's interior using trilinear interpolation.
+/// Adds the interpolated correction to interior fine-grid points only, preserving exact Dirichlet
+/// boundary values on all 6 faces (including when intermediate coarse grids have even dimensions).
 fn prolongate_add(
     coarse: &[f64],
     coarse_dims: &[usize; 3],
@@ -713,6 +714,10 @@ fn prolongate_add(
 ) {
     let fnx = fine_dims[0];
     let fny = fine_dims[1];
+    let fnz = fine_dims[2];
+    if fnx <= 2 || fny <= 2 || fnz <= 2 {
+        return;
+    }
     let cnx = coarse_dims[0];
     let cny = coarse_dims[1];
     let cnz = coarse_dims[2];
@@ -721,20 +726,22 @@ fn prolongate_add(
 
     fine.par_chunks_mut(plane)
         .enumerate()
+        .skip(1)
+        .take(fnz - 2)
         .for_each(|(fz, f_plane)| {
             let cz_f = fz as f64 * 0.5;
             let cz0 = (fz / 2).min(cnz.saturating_sub(2));
             let dz = cz_f - cz0 as f64;
             let om_dz = 1.0 - dz;
 
-            for fy in 0..fny {
+            for fy in 1..fny - 1 {
                 let cy_f = fy as f64 * 0.5;
                 let cy0 = (fy / 2).min(cny.saturating_sub(2));
                 let dy = cy_f - cy0 as f64;
                 let om_dy = 1.0 - dy;
                 let row_off = fy * fnx;
 
-                for fx in 0..fnx {
+                for fx in 1..fnx - 1 {
                     let cx_f = fx as f64 * 0.5;
                     let cx0 = (fx / 2).min(cnx.saturating_sub(2));
                     let dx = cx_f - cx0 as f64;
@@ -2004,15 +2011,25 @@ mod tests {
                 v
             );
         }
-        // Prolongate to a zero fine grid, should add 3.0 everywhere
+        // Prolongate to a zero fine grid: interior points should receive 3.0 while
+        // Dirichlet boundary faces remain untouched at 0.0.
         let mut fine_out = vec![0.0; 9 * 9 * 9];
         prolongate_add(&coarse, &cdims, &mut fine_out, &dims);
-        for &v in &fine_out {
-            assert!(
-                (v - 3.0).abs() < 0.5,
-                "Prolongate failed on constant: got {}",
-                v
-            );
+        for z in 0..9 {
+            for y in 0..9 {
+                for x in 0..9 {
+                    let v = fine_out[x + 9 * (y + 9 * z)];
+                    let is_boundary = x == 0 || x == 8 || y == 0 || y == 8 || z == 0 || z == 8;
+                    if is_boundary {
+                        assert_eq!(v, 0.0, "Prolongate must not modify boundary ({x},{y},{z})");
+                    } else {
+                        assert!(
+                            (v - 3.0).abs() < 1e-12,
+                            "Prolongate failed on constant interior ({x},{y},{z}): got {v}",
+                        );
+                    }
+                }
+            }
         }
     }
 }
