@@ -8,7 +8,8 @@
 
 use crate::decomposition::{decompose_from_inputs, DecompositionResult, FrameDecompositionInputs};
 use crate::gb_energy::GbParams;
-use crate::pb_energy::{compute_pb_energy, compute_pb_per_atom, PbParams};
+use crate::mm_energy::{compute_partitioned_mm_energy, PartnerCmapInputs, SubsystemCmapInput};
+use crate::pb_energy::{compute_pb_energy, compute_pb_per_atom_and_total, PbParams};
 use crate::sa_energy::{compute_sa_energy_with_model, SaEnergy, SaParams};
 use crate::subsystem::{
     build_complex_subsystem_targets, extract_coords, ComplexLayout, CovalentCutWarning,
@@ -154,6 +155,21 @@ pub struct TrajectoryOptions {
     pub range: FrameRange,
 }
 
+/// Whether multi-frame trajectory batches should run frames in parallel via Rayon.
+///
+/// PB solves already use internal Rayon parallelism over z-slabs and allocate
+/// large 3D f64 grids, so running multiple PB frames concurrently causes nested
+/// thread oversubscription and multiplies peak memory by the thread count.
+pub(crate) fn should_parallelize_frames(
+    solvation_method: &SolvationMethod,
+    batch_len: usize,
+) -> bool {
+    if matches!(solvation_method, SolvationMethod::PB(_)) {
+        return false;
+    }
+    batch_len >= rayon::current_num_threads()
+}
+
 /// Precomputed polar-solvation evaluator for a [`PreparedSubsystem`].
 enum PreparedPolar {
     Gb(Box<GbEvaluator>),
@@ -164,14 +180,19 @@ enum PreparedPolar {
 /// (complex, receptor, or ligand).
 struct PreparedSubsystem {
     topology: Topology,
-    mm: MmModel,
+    mm: Option<MmModel>,
     polar: PreparedPolar,
     sasa: SasaModel,
 }
 
 impl PreparedSubsystem {
-    fn new(topology: Topology, solvation_method: &SolvationMethod, sasa_cfg: SasaConfig) -> Self {
-        let mm = MmModel::new(&topology);
+    fn new(
+        topology: Topology,
+        solvation_method: &SolvationMethod,
+        sasa_cfg: SasaConfig,
+        build_mm: bool,
+    ) -> Self {
+        let mm = build_mm.then(|| MmModel::new(&topology));
         let polar = match solvation_method {
             SolvationMethod::GB(gb_params) => {
                 PreparedPolar::Gb(Box::new(GbEvaluator::new(&topology, gb_params.clone())))
@@ -187,19 +208,29 @@ impl PreparedSubsystem {
         }
     }
 
+    fn mm_model(&self) -> &MmModel {
+        self.mm
+            .as_ref()
+            .expect("MmModel not built for this subsystem")
+    }
+
+    fn evaluate_polar(&self, coords: &[[f64; 3]]) -> f64 {
+        match &self.polar {
+            PreparedPolar::Gb(gb) => gb.energy(coords).total,
+            PreparedPolar::Pb(pb_params) => {
+                compute_pb_energy(&self.topology, coords, pb_params).total
+            }
+        }
+    }
+
     fn evaluate(
         &self,
         coords: &[[f64; 3]],
         _solvation_method: &SolvationMethod,
         sa_params: &SaParams,
     ) -> SubsystemEnergy {
-        let mm = self.mm.energy(&self.topology, coords);
-        let polar = match &self.polar {
-            PreparedPolar::Gb(gb) => gb.energy(coords).total,
-            PreparedPolar::Pb(pb_params) => {
-                compute_pb_energy(&self.topology, coords, pb_params).total
-            }
-        };
+        let mm = self.mm_model().energy(&self.topology, coords);
+        let polar = self.evaluate_polar(coords);
         let sa = self.compute_sa(coords, sa_params);
         SubsystemEnergy {
             mm: mm.total(),
@@ -208,18 +239,42 @@ impl PreparedSubsystem {
         }
     }
 
-    fn compute_polar_per_atom(
+    fn evaluate_solvation(
         &self,
         coords: &[[f64; 3]],
         _solvation_method: &SolvationMethod,
-    ) -> Vec<f64> {
+        sa_params: &SaParams,
+    ) -> (f64, f64) {
+        let polar = self.evaluate_polar(coords);
+        let sa = self.compute_sa(coords, sa_params);
+        (polar, sa.total)
+    }
+
+    fn compute_polar_per_atom_and_total(
+        &self,
+        coords: &[[f64; 3]],
+        _solvation_method: &SolvationMethod,
+    ) -> (f64, Vec<f64>) {
         match &self.polar {
             PreparedPolar::Gb(gb) => {
                 let born_radii = gb.born_radii(coords);
-                gb.per_atom_energy_from_radii(coords, &born_radii)
+                let per_atom = gb.per_atom_energy_from_radii(coords, &born_radii);
+                let total: f64 = per_atom.iter().sum();
+                (total, per_atom)
             }
-            PreparedPolar::Pb(pb_params) => compute_pb_per_atom(&self.topology, coords, pb_params),
+            PreparedPolar::Pb(pb_params) => {
+                compute_pb_per_atom_and_total(&self.topology, coords, pb_params)
+            }
         }
+    }
+
+    fn compute_polar_per_atom(
+        &self,
+        coords: &[[f64; 3]],
+        solvation_method: &SolvationMethod,
+    ) -> Vec<f64> {
+        self.compute_polar_per_atom_and_total(coords, solvation_method)
+            .1
     }
 
     fn compute_sa(&self, coords: &[[f64; 3]], sa_params: &SaParams) -> SaEnergy {
@@ -235,6 +290,7 @@ impl PreparedSubsystem {
 /// same prepared subsystems without rebuilding them per frame.
 pub struct BindingModel {
     layout: ComplexLayout,
+    is_receptor: Vec<bool>,
     source_residue_labels: Vec<String>,
     complex: PreparedSubsystem,
     receptor: PreparedSubsystem,
@@ -251,6 +307,25 @@ impl BindingModel {
         complex_top: &Topology,
         spec: &BindingSpec,
         ref_coords: Option<&[[f64; 3]]>,
+    ) -> Result<Self, MmpbsaError> {
+        Self::build_internal(complex_top, spec, ref_coords, false)
+    }
+
+    /// Internal constructor used by standalone decomposition entrypoints, which
+    /// never need partner `MmModel` instances even under `allow_covalent_cuts`.
+    pub(crate) fn new_for_decomposition(
+        complex_top: &Topology,
+        spec: &BindingSpec,
+        ref_coords: Option<&[[f64; 3]]>,
+    ) -> Result<Self, MmpbsaError> {
+        Self::build_internal(complex_top, spec, ref_coords, true)
+    }
+
+    fn build_internal(
+        complex_top: &Topology,
+        spec: &BindingSpec,
+        ref_coords: Option<&[[f64; 3]]>,
+        for_decomposition_only: bool,
     ) -> Result<Self, MmpbsaError> {
         let (complex_sub_top, receptor_top, ligand_top, layout) = build_complex_subsystem_targets(
             complex_top,
@@ -270,13 +345,38 @@ impl BindingModel {
             layout.ligand.residues.len(),
         );
 
+        let mut is_receptor = vec![false; complex_sub_top.n_atoms()];
+        for &idx in &layout.receptor.sel.atom_indices {
+            is_receptor[idx] = true;
+        }
+
+        // Single-pass 1-trajectory MM only needs complex.mm unless covalent cuts
+        // cross the partner boundary or both partners contain CMAP terms.
+        let both_have_cmaps = !complex_sub_top.cmaps().is_empty()
+            && !receptor_top.cmaps().is_empty()
+            && !ligand_top.cmaps().is_empty();
+        let need_partner_mm =
+            !for_decomposition_only && (layout.has_partner_covalent_cuts || both_have_cmaps);
+
         let sasa_cfg = spec.sa_params.sasa_config();
-        let complex = PreparedSubsystem::new(complex_sub_top, &spec.solvation_method, sasa_cfg);
-        let receptor = PreparedSubsystem::new(receptor_top, &spec.solvation_method, sasa_cfg);
-        let ligand = PreparedSubsystem::new(ligand_top, &spec.solvation_method, sasa_cfg);
+        let complex =
+            PreparedSubsystem::new(complex_sub_top, &spec.solvation_method, sasa_cfg, true);
+        let receptor = PreparedSubsystem::new(
+            receptor_top,
+            &spec.solvation_method,
+            sasa_cfg,
+            need_partner_mm,
+        );
+        let ligand = PreparedSubsystem::new(
+            ligand_top,
+            &spec.solvation_method,
+            sasa_cfg,
+            need_partner_mm,
+        );
 
         Ok(Self {
             layout,
+            is_receptor,
             source_residue_labels: complex_top.residue_labels().to_vec(),
             complex,
             receptor,
@@ -316,44 +416,92 @@ impl BindingModel {
         Ok(frame)
     }
 
+    fn partner_cmap_inputs<'a>(
+        &'a self,
+        rec_coords: &'a [[f64; 3]],
+        lig_coords: &'a [[f64; 3]],
+    ) -> Option<PartnerCmapInputs<'a>> {
+        match (self.receptor.mm.as_ref(), self.ligand.mm.as_ref()) {
+            (Some(rm), Some(lm)) => Some(PartnerCmapInputs {
+                receptor: SubsystemCmapInput {
+                    topology: &self.receptor.topology,
+                    model: rm,
+                    coords: rec_coords,
+                },
+                ligand: SubsystemCmapInput {
+                    topology: &self.ligand.topology,
+                    model: lm,
+                    coords: lig_coords,
+                },
+            }),
+            _ => None,
+        }
+    }
+
+    fn compute_sa_triple(
+        &self,
+        complex_coords: &[[f64; 3]],
+        rec_coords: &[[f64; 3]],
+        lig_coords: &[[f64; 3]],
+    ) -> (SaEnergy, SaEnergy, SaEnergy) {
+        let (c_sa, (r_sa, l_sa)) = rayon::join(
+            || self.complex.compute_sa(complex_coords, &self.sa_params),
+            || {
+                rayon::join(
+                    || self.receptor.compute_sa(rec_coords, &self.sa_params),
+                    || self.ligand.compute_sa(lig_coords, &self.sa_params),
+                )
+            },
+        );
+        (c_sa, r_sa, l_sa)
+    }
+
     /// Compute per-residue GB/SA or PB/SA decomposition for a single frame.
     pub fn decompose_frame(&self, coords: &[[f64; 3]]) -> Result<DecompositionResult, MmpbsaError> {
         let complex_coords = self.layout.extract_frame_coords(coords)?;
         let rec_coords = extract_coords(&complex_coords, &self.layout.receptor.sel.atom_indices);
         let lig_coords = extract_coords(&complex_coords, &self.layout.ligand.sel.atom_indices);
 
-        let (complex_polar_per_atom, (receptor_polar_per_atom, ligand_polar_per_atom)) =
-            rayon::join(
-                || {
-                    self.complex
-                        .compute_polar_per_atom(&complex_coords, &self.solvation_method)
-                },
-                || {
-                    rayon::join(
-                        || {
-                            self.receptor
-                                .compute_polar_per_atom(&rec_coords, &self.solvation_method)
-                        },
-                        || {
-                            self.ligand
-                                .compute_polar_per_atom(&lig_coords, &self.solvation_method)
-                        },
-                    )
-                },
-            );
+        let (
+            (complex_polar_per_atom, (receptor_polar_per_atom, ligand_polar_per_atom)),
+            (complex_sa, receptor_sa, ligand_sa),
+        ) = rayon::join(
+            || {
+                rayon::join(
+                    || {
+                        self.complex
+                            .compute_polar_per_atom(&complex_coords, &self.solvation_method)
+                    },
+                    || {
+                        rayon::join(
+                            || {
+                                self.receptor
+                                    .compute_polar_per_atom(&rec_coords, &self.solvation_method)
+                            },
+                            || {
+                                self.ligand
+                                    .compute_polar_per_atom(&lig_coords, &self.solvation_method)
+                            },
+                        )
+                    },
+                )
+            },
+            || self.compute_sa_triple(&complex_coords, &rec_coords, &lig_coords),
+        );
 
         let inputs = FrameDecompositionInputs {
             complex_top: &self.complex.topology,
-            complex_mm: &self.complex.mm,
+            complex_mm: self.complex.mm_model(),
             complex_coords: &complex_coords,
             complex_polar_per_atom,
             receptor_polar_per_atom,
             ligand_polar_per_atom,
-            complex_sa: self.complex.compute_sa(&complex_coords, &self.sa_params),
-            receptor_sa: self.receptor.compute_sa(&rec_coords, &self.sa_params),
-            ligand_sa: self.ligand.compute_sa(&lig_coords, &self.sa_params),
+            complex_sa,
+            receptor_sa,
+            ligand_sa,
             receptor: &self.layout.receptor,
             ligand: &self.layout.ligand,
+            has_partner_covalent_cuts: self.layout.has_partner_covalent_cuts,
             source_residue_labels: &self.source_residue_labels,
             sa_params: &self.sa_params,
             warnings: &self.layout.warnings,
@@ -361,32 +509,298 @@ impl BindingModel {
         Ok(decompose_from_inputs(inputs))
     }
 
+    /// Evaluate both total binding free energy and per-residue decomposition
+    /// for a single frame, sharing polar (GB/PB) and SA evaluations.
+    ///
+    /// Produces the same [`FrameEnergy`] and [`DecompositionResult`] as calling
+    /// [`Self::evaluate_frame`] and [`Self::decompose_frame`] separately, at
+    /// roughly half the cost when polar solvation (especially PB) dominates.
+    pub fn evaluate_and_decompose_frame(
+        &self,
+        coords: &[[f64; 3]],
+    ) -> Result<(FrameEnergy, DecompositionResult), MmpbsaError> {
+        let complex_coords = self.layout.extract_frame_coords(coords)?;
+        let rec_coords = extract_coords(&complex_coords, &self.layout.receptor.sel.atom_indices);
+        let lig_coords = extract_coords(&complex_coords, &self.layout.ligand.sel.atom_indices);
+
+        let eval_mm = || -> (f64, f64, f64, f64) {
+            if self.layout.has_partner_covalent_cuts {
+                let c_mm = self
+                    .complex
+                    .mm_model()
+                    .energy(&self.complex.topology, &complex_coords)
+                    .total();
+                let r_mm = self
+                    .receptor
+                    .mm_model()
+                    .energy(&self.receptor.topology, &rec_coords)
+                    .total();
+                let l_mm = self
+                    .ligand
+                    .mm_model()
+                    .energy(&self.ligand.topology, &lig_coords)
+                    .total();
+                (c_mm, r_mm, l_mm, c_mm - r_mm - l_mm)
+            } else {
+                let part = compute_partitioned_mm_energy(
+                    &self.complex.topology,
+                    self.complex.mm_model(),
+                    &complex_coords,
+                    &self.is_receptor,
+                    None,
+                    None,
+                    self.partner_cmap_inputs(&rec_coords, &lig_coords),
+                );
+                (part.complex, part.receptor, part.ligand, part.delta)
+            }
+        };
+
+        let (
+            (c_mm, r_mm, l_mm, delta_mm),
+            (
+                ((c_polar, c_polar_pa), ((r_polar, r_polar_pa), (l_polar, l_polar_pa))),
+                (complex_sa, receptor_sa, ligand_sa),
+            ),
+        ) = rayon::join(eval_mm, || {
+            rayon::join(
+                || {
+                    rayon::join(
+                        || {
+                            self.complex.compute_polar_per_atom_and_total(
+                                &complex_coords,
+                                &self.solvation_method,
+                            )
+                        },
+                        || {
+                            rayon::join(
+                                || {
+                                    self.receptor.compute_polar_per_atom_and_total(
+                                        &rec_coords,
+                                        &self.solvation_method,
+                                    )
+                                },
+                                || {
+                                    self.ligand.compute_polar_per_atom_and_total(
+                                        &lig_coords,
+                                        &self.solvation_method,
+                                    )
+                                },
+                            )
+                        },
+                    )
+                },
+                || self.compute_sa_triple(&complex_coords, &rec_coords, &lig_coords),
+            )
+        });
+
+        let c_sa = complex_sa.total;
+        let r_sa = receptor_sa.total;
+        let l_sa = ligand_sa.total;
+        let delta_polar = c_polar - r_polar - l_polar;
+        let delta_sa = c_sa - r_sa - l_sa;
+        let delta_total = delta_mm + delta_polar + delta_sa;
+
+        let frame = FrameEnergy {
+            complex: SubsystemEnergy {
+                mm: c_mm,
+                polar: c_polar,
+                sa: c_sa,
+            },
+            receptor: SubsystemEnergy {
+                mm: r_mm,
+                polar: r_polar,
+                sa: r_sa,
+            },
+            ligand: SubsystemEnergy {
+                mm: l_mm,
+                polar: l_polar,
+                sa: l_sa,
+            },
+            delta_mm,
+            delta_polar,
+            delta_sa,
+            delta_total,
+            warnings: self.layout.warnings.clone(),
+        };
+
+        let decomp = decompose_from_inputs(FrameDecompositionInputs {
+            complex_top: &self.complex.topology,
+            complex_mm: self.complex.mm_model(),
+            complex_coords: &complex_coords,
+            complex_polar_per_atom: c_polar_pa,
+            receptor_polar_per_atom: r_polar_pa,
+            ligand_polar_per_atom: l_polar_pa,
+            complex_sa,
+            receptor_sa,
+            ligand_sa,
+            receptor: &self.layout.receptor,
+            ligand: &self.layout.ligand,
+            has_partner_covalent_cuts: self.layout.has_partner_covalent_cuts,
+            source_residue_labels: &self.source_residue_labels,
+            sa_params: &self.sa_params,
+            warnings: &self.layout.warnings,
+        });
+
+        Ok((frame, decomp))
+    }
+
+    /// Evaluate binding energy for a single frame, optionally reusing an
+    /// already-evaluated partner's energies (used by alanine scanning).
+    pub(crate) fn evaluate_frame_with_cached_partner(
+        &self,
+        coords: &[[f64; 3]],
+        cached_receptor: Option<&SubsystemEnergy>,
+        cached_ligand: Option<&SubsystemEnergy>,
+    ) -> Result<FrameEnergy, MmpbsaError> {
+        let complex_coords = self.layout.extract_frame_coords(coords)?;
+        let mut frame = self.evaluate_complex_coords_with_cache(
+            &complex_coords,
+            cached_receptor,
+            cached_ligand,
+        );
+        frame.warnings = self.layout.warnings.clone();
+        Ok(frame)
+    }
+
+    pub(crate) fn partner_contains_residue(&self, orig_residue_index: usize) -> (bool, bool) {
+        let in_rec = self
+            .layout
+            .receptor
+            .residues
+            .iter()
+            .any(|r| r.original == orig_residue_index);
+        let in_lig = self
+            .layout
+            .ligand
+            .residues
+            .iter()
+            .any(|r| r.original == orig_residue_index);
+        (in_rec, in_lig)
+    }
+
     fn evaluate_complex_coords(&self, complex_coords: &[[f64; 3]]) -> FrameEnergy {
+        self.evaluate_complex_coords_with_cache(complex_coords, None, None)
+    }
+
+    fn evaluate_complex_coords_with_cache(
+        &self,
+        complex_coords: &[[f64; 3]],
+        cached_receptor: Option<&SubsystemEnergy>,
+        cached_ligand: Option<&SubsystemEnergy>,
+    ) -> FrameEnergy {
         let r_coords = extract_coords(complex_coords, &self.layout.receptor.sel.atom_indices);
         let l_coords = extract_coords(complex_coords, &self.layout.ligand.sel.atom_indices);
 
-        let (complex_e, (receptor_e, ligand_e)) = rayon::join(
+        if self.layout.has_partner_covalent_cuts {
+            let (complex_e, (receptor_e, ligand_e)) = rayon::join(
+                || {
+                    self.complex
+                        .evaluate(complex_coords, &self.solvation_method, &self.sa_params)
+                },
+                || {
+                    rayon::join(
+                        || match cached_receptor {
+                            Some(e) => e.clone(),
+                            None => self.receptor.evaluate(
+                                &r_coords,
+                                &self.solvation_method,
+                                &self.sa_params,
+                            ),
+                        },
+                        || match cached_ligand {
+                            Some(e) => e.clone(),
+                            None => self.ligand.evaluate(
+                                &l_coords,
+                                &self.solvation_method,
+                                &self.sa_params,
+                            ),
+                        },
+                    )
+                },
+            );
+
+            let delta_mm = complex_e.mm - receptor_e.mm - ligand_e.mm;
+            let delta_polar = complex_e.polar - receptor_e.polar - ligand_e.polar;
+            let delta_sa = complex_e.sa - receptor_e.sa - ligand_e.sa;
+            let delta_total = delta_mm + delta_polar + delta_sa;
+
+            return FrameEnergy {
+                complex: complex_e,
+                receptor: receptor_e,
+                ligand: ligand_e,
+                delta_mm,
+                delta_polar,
+                delta_sa,
+                delta_total,
+                warnings: Vec::new(),
+            };
+        }
+
+        // Standard 1-trajectory non-covalent binding: single-pass MM split +
+        // parallel solvation (skipping any cached unmutated partner).
+        let (mm_part, ((c_polar, c_sa), ((r_polar, r_sa), (l_polar, l_sa)))) = rayon::join(
             || {
-                self.complex
-                    .evaluate(complex_coords, &self.solvation_method, &self.sa_params)
+                compute_partitioned_mm_energy(
+                    &self.complex.topology,
+                    self.complex.mm_model(),
+                    complex_coords,
+                    &self.is_receptor,
+                    cached_receptor.map(|e| e.mm),
+                    cached_ligand.map(|e| e.mm),
+                    self.partner_cmap_inputs(&r_coords, &l_coords),
+                )
             },
             || {
                 rayon::join(
                     || {
-                        self.receptor
-                            .evaluate(&r_coords, &self.solvation_method, &self.sa_params)
+                        self.complex.evaluate_solvation(
+                            complex_coords,
+                            &self.solvation_method,
+                            &self.sa_params,
+                        )
                     },
                     || {
-                        self.ligand
-                            .evaluate(&l_coords, &self.solvation_method, &self.sa_params)
+                        rayon::join(
+                            || match cached_receptor {
+                                Some(e) => (e.polar, e.sa),
+                                None => self.receptor.evaluate_solvation(
+                                    &r_coords,
+                                    &self.solvation_method,
+                                    &self.sa_params,
+                                ),
+                            },
+                            || match cached_ligand {
+                                Some(e) => (e.polar, e.sa),
+                                None => self.ligand.evaluate_solvation(
+                                    &l_coords,
+                                    &self.solvation_method,
+                                    &self.sa_params,
+                                ),
+                            },
+                        )
                     },
                 )
             },
         );
 
-        let delta_mm = complex_e.mm - receptor_e.mm - ligand_e.mm;
-        let delta_polar = complex_e.polar - receptor_e.polar - ligand_e.polar;
-        let delta_sa = complex_e.sa - receptor_e.sa - ligand_e.sa;
+        let complex_e = SubsystemEnergy {
+            mm: mm_part.complex,
+            polar: c_polar,
+            sa: c_sa,
+        };
+        let receptor_e = SubsystemEnergy {
+            mm: mm_part.receptor,
+            polar: r_polar,
+            sa: r_sa,
+        };
+        let ligand_e = SubsystemEnergy {
+            mm: mm_part.ligand,
+            polar: l_polar,
+            sa: l_sa,
+        };
+        let delta_mm = mm_part.delta;
+        let delta_polar = c_polar - r_polar - l_polar;
+        let delta_sa = c_sa - r_sa - l_sa;
         let delta_total = delta_mm + delta_polar + delta_sa;
 
         FrameEnergy {
@@ -415,8 +829,7 @@ impl BindingModel {
     }
 
     fn process_batch(&self, batch: &[Vec<[f64; 3]>], start_idx: usize) -> Vec<FrameEnergy> {
-        let n_threads = rayon::current_num_threads();
-        if batch.len() >= n_threads {
+        if should_parallelize_frames(&self.solvation_method, batch.len()) {
             batch
                 .par_iter()
                 .enumerate()
@@ -470,17 +883,19 @@ impl BindingModel {
 
         for item in frames_iter {
             let (raw_coords, box_dims) = item?;
-            let mut coords = self.layout.extract_frame_coords(&raw_coords)?;
+            let mut coords = self.layout.extract_frame_coords_owned(raw_coords)?;
             if let Some(box_dims) = box_dims {
                 reimage_frame(&mut coords, self.complex.topology.bonds(), box_dims);
             }
-            last_frame_coords = coords.clone();
             batch.push(coords);
 
             if batch.len() >= BATCH_SIZE {
                 let batch_results = self.process_batch(&batch, global_frame_idx);
                 global_frame_idx += batch.len();
                 frames.extend(batch_results);
+                if let Some(last) = batch.pop() {
+                    last_frame_coords = last;
+                }
                 batch.clear();
             }
         }
@@ -488,6 +903,9 @@ impl BindingModel {
         if !batch.is_empty() {
             let batch_results = self.process_batch(&batch, global_frame_idx);
             frames.extend(batch_results);
+            if let Some(last) = batch.pop() {
+                last_frame_coords = last;
+            }
         }
 
         log::info!(
@@ -742,6 +1160,7 @@ fn evaluate_subsystem_trajectory(
         sub_top,
         &spec.solvation_method,
         spec.sa_params.sasa_config(),
+        true,
     );
 
     const BATCH_SIZE: usize = 64;
@@ -750,8 +1169,7 @@ fn evaluate_subsystem_trajectory(
     let mut batch: Vec<Vec<[f64; 3]>> = Vec::with_capacity(BATCH_SIZE);
 
     let eval_batch = |batch: &[Vec<[f64; 3]>]| -> Vec<SubsystemEnergy> {
-        let n_threads = rayon::current_num_threads();
-        if batch.len() >= n_threads {
+        if should_parallelize_frames(&spec.solvation_method, batch.len()) {
             batch
                 .par_iter()
                 .map(|c| prepared.evaluate(c, &spec.solvation_method, &spec.sa_params))
@@ -781,16 +1199,21 @@ fn evaluate_subsystem_trajectory(
         if let Some(box_dims) = box_dims {
             reimage_frame(&mut coords, prepared.topology.bonds(), box_dims);
         }
-        last_frame_coords = coords.clone();
         batch.push(coords);
 
         if batch.len() >= BATCH_SIZE {
             frames.extend(eval_batch(&batch));
+            if let Some(last) = batch.pop() {
+                last_frame_coords = last;
+            }
             batch.clear();
         }
     }
     if !batch.is_empty() {
         frames.extend(eval_batch(&batch));
+        if let Some(last) = batch.pop() {
+            last_frame_coords = last;
+        }
     }
 
     if frames.is_empty() {

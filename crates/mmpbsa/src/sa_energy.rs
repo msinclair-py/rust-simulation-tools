@@ -26,6 +26,10 @@ const WATER_EPSILON: f64 = 0.1520;
 const DISPERSION_PROBE_RADIUS: f64 = 0.557;
 /// Grid spacing (Å) for numerical WCA integration over the solvent-excluded volume.
 const DISPERSION_GRID_SPACING: f64 = 0.5;
+/// Spatial cutoff (Å) for numerical WCA integration over solvent-excluded voxels.
+/// Beyond 12 Å, `(σ/r)^6 < 1e-3`, so distant solute voxels contribute < 0.5% to
+/// total dispersion while cutting complexity from O(N · V) to O(N).
+const DISPERSION_CUTOFF: f64 = 12.0;
 /// `2^(1/6)` factor converting LJ σ to r_min.
 const TWO_POW_ONE_SIXTH: f64 = 1.122_462_048_309_373;
 
@@ -111,7 +115,7 @@ pub struct SaEnergy {
     pub cavity: f64,
     /// WCA attractive dispersion energy in kcal/mol (`0.0` for `LinearSasa`).
     pub dispersion: f64,
-    /// Per-atom WCA dispersion energy in kcal/mol (zeros for `LinearSasa`).
+    /// Per-atom WCA dispersion energy in kcal/mol (empty for `LinearSasa`).
     pub per_atom_dispersion: Vec<f64>,
 }
 
@@ -188,19 +192,28 @@ fn compute_wca_dispersion_per_atom(topology: &Topology, coords: &[[f64; 3]]) -> 
         }
     }
 
-    let mut sev_points: Vec<[f64; 3]> = Vec::new();
+    // Build a CSR index mapping each (iz, iy) grid row to its sorted x-coordinates
+    // of solvent-excluded voxels. This lets each atom visit only voxels within
+    // DISPERSION_CUTOFF in O(1) per atom instead of scanning the entire protein.
+    let n_rows = ny * nz;
+    let mut row_starts: Vec<usize> = Vec::with_capacity(n_rows + 1);
+    let mut sev_x: Vec<f64> = Vec::new();
     for iz in 0..nz {
-        let z = origin[2] + iz as f64 * h;
         for iy in 0..ny {
-            let y = origin[1] + iy as f64 * h;
+            row_starts.push(sev_x.len());
             let row_offset = nx * (iy + ny * iz);
             for ix in 0..nx {
                 if inside[row_offset + ix] {
-                    sev_points.push([origin[0] + ix as f64 * h, y, z]);
+                    sev_x.push(origin[0] + ix as f64 * h);
                 }
             }
         }
     }
+    row_starts.push(sev_x.len());
+
+    let r_cut = DISPERSION_CUTOFF;
+    let r_cut_sq = r_cut * r_cut;
+    let inv_h = 1.0 / h;
 
     let eval_atom = |i: usize| -> f64 {
         let (sigma_i, eps_i) = topology.lj_sigma_epsilon(i);
@@ -214,21 +227,63 @@ fn compute_wca_dispersion_per_atom(topology: &Topology, coords: &[[f64; 3]]) -> 
         let sigma6 = sigma_iw.powi(6);
 
         let i_full = -(32.0 * PI / 9.0) * eps_iw * rmin_iw.powi(3);
-        let ci = coords[i];
+        let [cx, cy, cz] = coords[i];
+
+        let iz0 = (((cz - r_cut - origin[2]) * inv_h).floor().max(0.0) as usize).min(nz);
+        let iz1 = ((((cz + r_cut - origin[2]) * inv_h).ceil().max(0.0) as usize) + 1).min(nz);
+
         let mut i_sev = 0.0;
-        for g in &sev_points {
-            let dx = g[0] - ci[0];
-            let dy = g[1] - ci[1];
-            let dz = g[2] - ci[2];
-            let r2 = dx * dx + dy * dy + dz * dz;
-            let u = if r2 <= rmin_iw_sq {
-                -eps_iw
-            } else {
-                let inv_r6 = 1.0 / (r2 * r2 * r2);
-                let sr6 = sigma6 * inv_r6;
-                4.0 * eps_iw * (sr6 * sr6 - sr6)
-            };
-            i_sev += u;
+        for iz in iz0..iz1 {
+            let dz = origin[2] + iz as f64 * h - cz;
+            let dz2 = dz * dz;
+            let rem_yz = r_cut_sq - dz2;
+            if rem_yz < 0.0 {
+                continue;
+            }
+            let dy_max = rem_yz.sqrt();
+            let iy0 = (((cy - dy_max - origin[1]) * inv_h).floor().max(0.0) as usize).min(ny);
+            let iy1 = ((((cy + dy_max - origin[1]) * inv_h).ceil().max(0.0) as usize) + 1).min(ny);
+            let z_row_base = iz * ny;
+
+            for iy in iy0..iy1 {
+                let row_idx = z_row_base + iy;
+                let start = row_starts[row_idx];
+                let end = row_starts[row_idx + 1];
+                if start == end {
+                    continue;
+                }
+                let dy = origin[1] + iy as f64 * h - cy;
+                let dyz2 = dz2 + dy * dy;
+                let rem_x = r_cut_sq - dyz2;
+                if rem_x < 0.0 {
+                    continue;
+                }
+                let dx_max = rem_x.sqrt();
+                let x_lo = cx - dx_max;
+                let x_hi = cx + dx_max;
+                let row = &sev_x[start..end];
+                if row[row.len() - 1] < x_lo || row[0] > x_hi {
+                    continue;
+                }
+                for &x in row {
+                    if x < x_lo {
+                        continue;
+                    }
+                    if x > x_hi {
+                        break;
+                    }
+                    let dx = x - cx;
+                    let r2 = dyz2 + dx * dx;
+                    let u = if r2 <= rmin_iw_sq {
+                        -eps_iw
+                    } else {
+                        let inv_r6 = 1.0 / (r2 * r2 * r2);
+                        let sr6 = sigma6 * inv_r6;
+                        4.0 * eps_iw * (sr6 * sr6 - sr6)
+                    };
+                    i_sev += u;
+                }
+            }
         }
         WATER_NUMBER_DENSITY * (i_full - i_sev * dv)
     };
@@ -252,7 +307,7 @@ pub(crate) fn compute_sa_energy_with_model(
     let cavity = params.surface_tension * total_sasa + params.offset;
 
     let (dispersion, per_atom_dispersion) = match params.nonpolar_model {
-        NonpolarModel::LinearSasa => (0.0, vec![0.0; coords.len()]),
+        NonpolarModel::LinearSasa => (0.0, Vec::new()),
         NonpolarModel::CavityDispersion => {
             let per_atom = compute_wca_dispersion_per_atom(topology, coords);
             let sum: f64 = per_atom.iter().sum();

@@ -1765,7 +1765,11 @@ impl PySaEnergy {
     }
 
     fn per_atom_dispersion<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, self.inner.per_atom_dispersion.clone())
+        if self.inner.per_atom_dispersion.is_empty() {
+            PyArray1::zeros(py, self.inner.per_atom_sasa.len(), false)
+        } else {
+            PyArray1::from_vec(py, self.inner.per_atom_dispersion.clone())
+        }
     }
 }
 

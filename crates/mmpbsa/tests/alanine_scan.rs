@@ -245,3 +245,55 @@ fn alanine_scan_trajectory_computes_ddg_over_frames() {
     assert!(res.std_delta_delta_total >= 0.0);
     assert!(res.sem_delta_delta_total >= 0.0);
 }
+
+#[test]
+fn alanine_scan_partner_reuse_matches_full_recomputation_for_receptor_and_ligand() {
+    use rst_mmpbsa::binding::BindingModel;
+
+    let (wt_top, wt_coords) = protein_protein_fixture();
+    let rec_res: Vec<usize> = (0..7).collect();
+    let lig_res: Vec<usize> = (7..wt_top.n_residues()).collect();
+    let spec = BindingSpec::from_residues(rec_res, lig_res);
+
+    // Find a mutable ligand residue (not GLY, PRO, ALA, ACE, NME).
+    let lig_target = (7..wt_top.n_residues())
+        .find(|&r| {
+            let lbl = wt_top.residue_labels()[r].trim();
+            !matches!(lbl, "GLY" | "PRO" | "ALA" | "ACE" | "NME")
+        })
+        .expect("protein_protein fixture should have a mutable ligand residue");
+
+    for target_res in [2usize, lig_target] {
+        let scan = compute_alanine_scan_single_frame(
+            &wt_top,
+            &wt_coords,
+            target_res,
+            &spec,
+            &AlanineScanOptions::default(),
+        )
+        .expect("compute_alanine_scan_single_frame failed");
+
+        let mutation = mutate_residue_to_alanine(&wt_top, target_res).unwrap();
+        let mut_coords = mutation.transform_coords(&wt_coords).unwrap();
+
+        let wt_model = BindingModel::new(&wt_top, &spec, Some(&wt_coords)).unwrap();
+        let mut_model = BindingModel::new(&mutation.topology, &spec, Some(&mut_coords)).unwrap();
+        let ref_wt = wt_model.evaluate_frame(&wt_coords).unwrap();
+        let ref_mut = mut_model.evaluate_frame(&mut_coords).unwrap();
+
+        let got_wt = &scan.wild_type.frames[0];
+        let got_mut = &scan.mutant.frames[0];
+
+        assert!((got_wt.delta_total - ref_wt.delta_total).abs() < 1e-10);
+        assert!((got_mut.complex.mm - ref_mut.complex.mm).abs() < 1e-10);
+        assert!((got_mut.receptor.mm - ref_mut.receptor.mm).abs() < 1e-10);
+        assert!((got_mut.ligand.mm - ref_mut.ligand.mm).abs() < 1e-10);
+        assert!((got_mut.delta_mm - ref_mut.delta_mm).abs() < 1e-10);
+        assert!((got_mut.delta_polar - ref_mut.delta_polar).abs() < 1e-10);
+        assert!((got_mut.delta_sa - ref_mut.delta_sa).abs() < 1e-10);
+        assert!((got_mut.delta_total - ref_mut.delta_total).abs() < 1e-10);
+        assert!(
+            (scan.delta_delta_total - (ref_mut.delta_total - ref_wt.delta_total)).abs() < 1e-10
+        );
+    }
+}
