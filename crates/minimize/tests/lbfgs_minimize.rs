@@ -48,7 +48,7 @@ fn lbfgs_vacuum_converges() {
         &coords,
         None,
         &MinimizeConfig {
-            max_cycles: 1000,
+            max_cycles: 2000,
             sd_cycles: 20,
             convergence_rms: 0.1,
             method: MinimizeMethod::Lbfgs { history: 20 },

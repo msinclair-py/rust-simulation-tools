@@ -83,8 +83,16 @@ fn build_alkane(n_carbons: usize) -> (Vec<u8>, Vec<[f64; 3]>) {
     z.push(1);
     coords.push([-ch * 0.816, dy * 0.5, 0.0]);
     let last_x = (n_carbons - 1) as f64 * dx;
-    let last_y = if (n_carbons - 1) % 2 == 0 { 0.0 } else { dy };
-    let end_sign = if (n_carbons - 1) % 2 == 0 { 1.0 } else { -1.0 };
+    let last_y = if (n_carbons - 1).is_multiple_of(2) {
+        0.0
+    } else {
+        dy
+    };
+    let end_sign = if (n_carbons - 1).is_multiple_of(2) {
+        1.0
+    } else {
+        -1.0
+    };
     z.push(1);
     coords.push([last_x + ch * 0.816, last_y + end_sign * ch * 0.577, 0.0]);
 
