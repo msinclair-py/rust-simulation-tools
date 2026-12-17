@@ -102,6 +102,12 @@ print(f"Pocket atoms: {pocket.n_atoms} | Ligand SASA in complex: {sasa['total']:
 | **Energies** | kcal/mol | Applies to MM energies, minimization, interaction fingerprints, LJ \(\varepsilon\), MM-PBSA/GBSA, and entropy estimates |
 | **Partial charges** | Elementary charge (`e`) | AMBER's internal \(18.2223\) charge scaling factor is strictly confined to `Prmtop` reading and writing |
 
+## Performance at a Glance
+
+Benchmarked in `--release` mode against pinned **AmberTools 26.0** (`sqm`, `antechamber`, `sander`, `MMPBSA.py`, `cpptraj`); full parity metrics and timing tables live in [Validation & Benchmarks](validation/README.md):
+
+![Computational Efficiency Comparison](validation/performance_comparison.svg)
+
 ## Where to Go Next
 
 - **User Guides** — End-to-end workflows with runnable examples:
@@ -112,6 +118,6 @@ print(f"Pocket atoms: {pocket.n_atoms} | Ligand SASA in complex: {sasa['total']:
   [Selections, SASA & Interaction Fingerprints](guides/selections-sasa-fingerprints.md),
   [MM-PBSA/GBSA & Entropy](guides/mmpbsa.md), and
   [ipSAE Interface Scoring](guides/ipsae.md).
-- **[Python API Reference](api/index.md)** — Domain-grouped reference for all 24 classes and 31 functions with NumPy array shapes, types, and unit conventions.
+- **[Python API Reference](api/index.md)** — Domain-grouped reference for all 38 classes and 41 functions with NumPy array shapes, types, and unit conventions.
 - **[Validation & Benchmarks](validation/README.md)** — Differential parity against AmberTools 26.0 (`tleap`, `antechamber`, `sqm`, `sander`, `MMPBSA.py`, `cpptraj`) and kernel/pipeline benchmarks.
 - **[Concepts & Glossary](glossary.md)** — Canonical domain terminology (`Topology`, `Prmtop`, `Inpcrd`, `Parameter set`, `Frcmod`, `CMAP`, `Fragment`, `Subset selection`).
