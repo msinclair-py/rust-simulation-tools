@@ -664,3 +664,214 @@ HETATM O2P TPO B 2 O 2.5 0.0 1.0
         assert_eq!(r.align_token21.as_deref(), Some("TPO:2:P"));
     }
 }
+
+#[test]
+fn test_contact_units_brute_force_and_cell_grid_parity() {
+    use rst_ipsae::ipsae2::contacts::{contact_units, MoleculeGeometry};
+    use rst_ipsae::ipsae2::tokens::UnitKey;
+    use std::collections::HashSet;
+
+    // Test both below (200 * 200 = 40,000) and above (260 * 260 = 67,600) the 50,000 threshold.
+    for n in [200usize, 260usize] {
+        let mut coords_a = Vec::with_capacity(n);
+        let mut units_a = Vec::with_capacity(n);
+        let mut coords_b = Vec::with_capacity(n);
+        let mut units_b = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let fi = i as f64;
+            // Include negative coordinates and an exact boundary hit at i=0 (dist == 5.0).
+            coords_a.push([
+                fi * 1.2 - 50.0,
+                (fi * 0.3).sin() * 4.0,
+                (fi * 0.17).cos() * 3.0,
+            ]);
+            units_a.push(UnitKey::AtomToken {
+                chain: "A".into(),
+                token_id: i + 1,
+            });
+            let bx = if i == 0 {
+                coords_a[0][0] + 5.0
+            } else {
+                fi * 1.2 - 50.0 + 4.8
+            };
+            let by = if i == 0 {
+                coords_a[0][1]
+            } else {
+                (fi * 0.3).sin() * 4.0 + 1.5
+            };
+            let bz = if i == 0 {
+                coords_a[0][2]
+            } else {
+                (fi * 0.17).cos() * 3.0 - 0.5
+            };
+            coords_b.push([bx, by, bz]);
+            units_b.push(UnitKey::AtomToken {
+                chain: "B".into(),
+                token_id: n + i + 1,
+            });
+        }
+
+        let cutoff = 5.0;
+        let cutoff_sq = cutoff * cutoff;
+        let mut expected_a = HashSet::new();
+        let mut expected_b = HashSet::new();
+        for (i, ca) in coords_a.iter().enumerate() {
+            for (j, cb) in coords_b.iter().enumerate() {
+                let dx = ca[0] - cb[0];
+                let dy = ca[1] - cb[1];
+                let dz = ca[2] - cb[2];
+                if dx * dx + dy * dy + dz * dz <= cutoff_sq {
+                    expected_a.insert(units_a[i].clone());
+                    expected_b.insert(units_b[j].clone());
+                }
+            }
+        }
+
+        let ga = MoleculeGeometry::from_coords(coords_a, units_a).unwrap();
+        let gb = MoleculeGeometry::from_coords(coords_b, units_b).unwrap();
+        let (got_a, got_b) = contact_units(&ga, &gb, cutoff);
+        assert_eq!(got_a, expected_a, "contact set A mismatch for n={n}");
+        assert_eq!(got_b, expected_b, "contact set B mismatch for n={n}");
+        assert!(!got_a.is_empty());
+    }
+}
+
+#[test]
+fn test_ipsae2_above_and_below_rayon_threshold() {
+    // Test both below (200 * 200 = 40,000) and above (500 * 500 = 250,000) the 200,000 threshold.
+    for half in [200usize, 500usize] {
+        let n = half * 2;
+        let mut coords = Vec::with_capacity(n);
+        let mut chains = Vec::with_capacity(n);
+        let mut token_types = Vec::with_capacity(n);
+        let mut plddt = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let is_b = i >= half;
+            let k = (i % half) as f64;
+            coords.push([if is_b { 4.0 } else { 0.0 }, k * 1.5, 0.0]);
+            chains.push(if is_b {
+                "B".to_string()
+            } else {
+                "A".to_string()
+            });
+            token_types.push("protein".to_string());
+            plddt.push(85.0);
+        }
+
+        // Uniform interface PAE of 2.0 for first 10 residues of B from row 5 of A, 25.0 elsewhere.
+        let mut pae = vec![25.0; n * n];
+        for j in 0..10 {
+            pae[5 * n + (half + j)] = 2.0;
+        }
+        // Tie at row 10 of A with identical PAE values -> row 5 (earliest) must win deterministically.
+        for j in 0..10 {
+            pae[10 * n + (half + j)] = 2.0;
+        }
+        // Reverse direction: row half+3 of B has 10 residues at PAE = 1.0 -> higher score.
+        for j in 0..10 {
+            pae[(half + 3) * n + j] = 1.0;
+        }
+
+        let opts = Ipsae2ArrayOptions {
+            plddt: Some(&plddt),
+            ..Default::default()
+        };
+        let params = Ipsae2Params {
+            include_legacy_metrics: true,
+            ..Default::default()
+        };
+        let rows = compute_ipsae2_from_arrays(&coords, &chains, &token_types, &pae, &opts, &params)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        let d0 = protein_d0(10, 2.0);
+        let expected_12 = 1.0 / (1.0 + (2.0 / d0).powi(2));
+        let expected_21 = 1.0 / (1.0 + (1.0 / d0).powi(2));
+        assert!((r.ipsae12.unwrap() - expected_12).abs() < 1e-6);
+        assert!((r.ipsae21.unwrap() - expected_21).abs() < 1e-6);
+        assert_eq!(r.align_token12.as_deref(), Some("ALA:6:CA"));
+        assert_eq!(r.align_token21.as_deref(), Some("ALA:4:CA"));
+        assert!(r.pdockq.unwrap() > 0.0);
+        assert!(r.pdockq2.unwrap() > 0.0);
+        assert!(r.lis.unwrap() > 0.0);
+    }
+}
+
+#[test]
+fn test_streaming_json_pae_edge_cases() {
+    use rst_ipsae::ipsae2::pae_reader::read_pae;
+
+    let dir = TempDir::new().unwrap();
+
+    // 1. Valid single-element list wrapper (ColabFold/AF2) with extra ignored huge keys
+    let valid_list = dir.path().join("list.json");
+    std::fs::write(
+        &valid_list,
+        r#"[{"extra_ignored": [[1,2],[3,4]], "pae": [[0.0, 1.5], [2.5, 0.0]], "plddt": [90.0, 80.0], "token_chain_ids": ["A", "B"], "token_has_frame": [1, 0], "atom_to_token_idx": [0, 1]}]"#,
+    )
+    .unwrap();
+    let data = read_pae(&valid_list).unwrap();
+    assert_eq!(data.n, 2);
+    assert_eq!(data.pae, vec![0.0, 1.5, 2.5, 0.0]);
+    assert_eq!(data.metadata.plddt.as_deref(), Some(&[90.0, 80.0][..]));
+    assert_eq!(
+        data.metadata.token_chain_ids.as_deref(),
+        Some(&["A".to_string(), "B".to_string()][..])
+    );
+    assert_eq!(
+        data.metadata.token_has_frame.as_deref(),
+        Some(&[true, false][..])
+    );
+    assert_eq!(
+        data.metadata.atom_to_token_idx.as_deref(),
+        Some(&[0usize, 1][..])
+    );
+
+    // 2. Malformed JSON, non-2D PAE, empty PAE, ragged rows, non-square matrix, multi-element list
+    let bad_cases = [
+        ("syntax.json", r#"{"pae": [[1.0, 2.0]"#),
+        ("scalar_pae.json", r#"{"pae": 42}"#),
+        ("oned_pae.json", r#"{"pae": [1.0, 2.0]}"#),
+        ("empty_pae.json", r#"{"pae": []}"#),
+        ("empty_row.json", r#"{"pae": [[]]}"#),
+        ("ragged.json", r#"{"pae": [[1.0, 2.0], [3.0]]}"#),
+        (
+            "nonsquare.json",
+            r#"{"pae": [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]}"#,
+        ),
+        (
+            "two_elem_list.json",
+            r#"[{"pae": [[0.0]]}, {"pae": [[0.0]]}]"#,
+        ),
+        ("missing_pae.json", r#"{"plddt": [90.0]}"#),
+    ];
+    for (name, content) in bad_cases {
+        let p = dir.path().join(name);
+        std::fs::write(&p, content).unwrap();
+        assert!(
+            read_pae(&p).is_err(),
+            "expected error for malformed JSON PAE case '{name}'"
+        );
+    }
+
+    // 3. Selective NPZ loading skips unused arrays (pde, contact_probs)
+    let npz_path = dir.path().join("selective.npz");
+    write_npz(
+        &npz_path,
+        &[
+            ("pae", make_npy_f64(&[2, 2], &[0.0, 3.0, 4.0, 0.0])),
+            ("pde", make_npy_f64(&[2, 2], &[1.0, 1.0, 1.0, 1.0])),
+            (
+                "contact_probs",
+                make_npy_f64(&[2, 2], &[0.5, 0.5, 0.5, 0.5]),
+            ),
+            ("plddt", make_npy_f64(&[2], &[90.0, 85.0])),
+        ],
+    );
+    let npz_data = read_pae(&npz_path).unwrap();
+    assert_eq!(npz_data.n, 2);
+    assert_eq!(npz_data.pae, vec![0.0, 3.0, 4.0, 0.0]);
+    assert_eq!(npz_data.metadata.plddt.as_deref(), Some(&[90.0, 85.0][..]));
+}

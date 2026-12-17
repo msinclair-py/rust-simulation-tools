@@ -96,33 +96,72 @@ pub struct TokenRecord {
 
 /// Classify each chain into `Protein`, `NucleicAcid`, `Ligand`, or `Ion`.
 pub fn classify_atoms(atoms: &mut [AtomRecord]) -> Result<(), String> {
-    let mut chain_order: Vec<String> = Vec::new();
-    let mut chain_residues: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    let mut seen_res: HashSet<ResidueKey> = HashSet::new();
-
-    for atom in atoms.iter() {
-        if !chain_residues.contains_key(&atom.chain) {
-            chain_order.push(atom.chain.clone());
-            chain_residues.insert(atom.chain.clone(), Vec::new());
-        }
-        let key = ResidueKey {
-            chain: atom.chain.clone(),
-            resnum: atom.resnum.clone(),
-            resname: atom.resname.clone(),
-        };
-        if seen_res.insert(key) {
-            chain_residues
-                .get_mut(&atom.chain)
-                .unwrap()
-                .push((atom.resnum.clone(), atom.resname.clone()));
-        }
+    struct ResSummary {
+        resname: String,
+        atom_count: usize,
+        first_atom_idx: usize,
+    }
+    struct ChainSummary {
+        atom_count: usize,
+        first_atom_idx: usize,
+        residues: Vec<ResSummary>,
     }
 
-    let mut chain_types: HashMap<String, MolType> = HashMap::new();
+    let mut chain_order: Vec<String> = Vec::new();
+    let mut chain_summaries: HashMap<String, ChainSummary> = HashMap::new();
+    let mut res_to_pos: HashMap<(&str, &str, &str), (usize, usize)> = HashMap::new();
+
+    // First pass: collect chain & residue stats without O(N_atoms) rescans.
+    let mut chain_idx_map: HashMap<&str, usize> = HashMap::new();
+    let mut summaries: Vec<ChainSummary> = Vec::new();
+    for (idx, atom) in atoms.iter().enumerate() {
+        let c_idx = *chain_idx_map.entry(atom.chain.as_str()).or_insert_with(|| {
+            let next = chain_order.len();
+            chain_order.push(atom.chain.clone());
+            summaries.push(ChainSummary {
+                atom_count: 0,
+                first_atom_idx: idx,
+                residues: Vec::new(),
+            });
+            next
+        });
+        summaries[c_idx].atom_count += 1;
+
+        let rkey = (
+            atom.chain.as_str(),
+            atom.resnum.as_str(),
+            atom.resname.as_str(),
+        );
+        if let Some(&(ci, ri)) = res_to_pos.get(&rkey) {
+            summaries[ci].residues[ri].atom_count += 1;
+        } else {
+            let ri = summaries[c_idx].residues.len();
+            summaries[c_idx].residues.push(ResSummary {
+                resname: atom.resname.clone(),
+                atom_count: 1,
+                first_atom_idx: idx,
+            });
+            res_to_pos.insert(rkey, (c_idx, ri));
+        }
+    }
+    drop(res_to_pos);
+    drop(chain_idx_map);
+
+    for (chain, summary) in chain_order.iter().zip(summaries) {
+        chain_summaries.insert(chain.clone(), summary);
+    }
+
+    let mut chain_types: HashMap<String, MolType> = HashMap::with_capacity(chain_order.len());
     for chain in &chain_order {
-        let residues = &chain_residues[chain];
-        let has_p = residues.iter().any(|(_, rn)| PROT.contains(&rn.as_str()));
-        let has_n = residues.iter().any(|(_, rn)| NUC.contains(&rn.as_str()));
+        let summary = &chain_summaries[chain];
+        let has_p = summary
+            .residues
+            .iter()
+            .any(|r| PROT.contains(&r.resname.as_str()));
+        let has_n = summary
+            .residues
+            .iter()
+            .any(|r| NUC.contains(&r.resname.as_str()));
         let ctype = if has_p && !has_n {
             MolType::Protein
         } else if has_n && !has_p {
@@ -133,17 +172,16 @@ pub fn classify_atoms(atoms: &mut [AtomRecord]) -> Result<(), String> {
                 chain
             ));
         } else {
-            if residues.len() > 1 {
+            if summary.residues.len() > 1 {
                 return Err(format!(
                     "Chain {} has multiple nonpolymer residues. Split the molecules into unique chain IDs (one per ligand/ion).",
                     chain
                 ));
             }
-            let chain_atoms: Vec<&AtomRecord> =
-                atoms.iter().filter(|a| &a.chain == chain).collect();
-            let elem = chain_atoms[0].element.trim().to_ascii_uppercase();
-            let res_upper = residues[0].1.to_ascii_uppercase();
-            if chain_atoms.len() == 1
+            let first = &atoms[summary.first_atom_idx];
+            let elem = first.element.trim().to_ascii_uppercase();
+            let res_upper = summary.residues[0].resname.to_ascii_uppercase();
+            if summary.atom_count == 1
                 && (IONS.contains(&res_upper.as_str()) || IONS.contains(&elem.as_str()))
             {
                 MolType::Ion
@@ -154,33 +192,27 @@ pub fn classify_atoms(atoms: &mut [AtomRecord]) -> Result<(), String> {
         chain_types.insert(chain.clone(), ctype);
     }
 
-    for atom in atoms.iter_mut() {
-        atom.mol_type = chain_types[&atom.chain];
-    }
-
-    // Reject ions sharing a protein chain.
+    // Reject ions sharing a protein chain (O(N_residues), no O(N_atoms) rescan).
     for chain in &chain_order {
         if chain_types[chain] == MolType::Protein {
-            for (resnum, resname) in &chain_residues[chain] {
-                if !PROT.contains(&resname.as_str()) {
-                    let res_atoms: Vec<&AtomRecord> = atoms
-                        .iter()
-                        .filter(|a| {
-                            &a.chain == chain && &a.resnum == resnum && &a.resname == resname
-                        })
-                        .collect();
-                    if res_atoms.len() == 1
-                        && res_atoms[0].record == "HETATM"
-                        && IONS.contains(&res_atoms[0].element.trim().to_ascii_uppercase().as_str())
+            for res in &chain_summaries[chain].residues {
+                if !PROT.contains(&res.resname.as_str()) && res.atom_count == 1 {
+                    let a = &atoms[res.first_atom_idx];
+                    if a.record == "HETATM"
+                        && IONS.contains(&a.element.trim().to_ascii_uppercase().as_str())
                     {
                         return Err(format!(
                             "Ion {} shares protein chain {}; use unique per-molecule chain IDs",
-                            resname, chain
+                            res.resname, chain
                         ));
                     }
                 }
             }
         }
+    }
+
+    for atom in atoms.iter_mut() {
+        atom.mol_type = chain_types[&atom.chain];
     }
 
     Ok(())
@@ -333,26 +365,28 @@ pub fn infer_tokens(
         ));
     }
 
-    let mut distinct_sigs: HashSet<Vec<(String, String, String, String)>> = HashSet::new();
-    for (t, _) in &matches {
-        let sig: Vec<(String, String, String, String)> = t
-            .iter()
-            .map(|tok| {
-                (
-                    tok.chain.clone(),
-                    tok.resnum.clone(),
-                    tok.resname.clone(),
-                    tok.atom_name.clone(),
-                )
-            })
-            .collect();
-        distinct_sigs.insert(sig);
-    }
-    if distinct_sigs.len() != 1 {
-        return Err(format!(
-            "Ambiguous token order: {} count-compatible mappings. Provide source token metadata or a supported predictor format.",
-            distinct_sigs.len()
-        ));
+    if matches.len() > 1 {
+        let mut distinct_sigs: HashSet<Vec<(&str, &str, &str, &str)>> = HashSet::new();
+        for (t, _) in &matches {
+            let sig: Vec<(&str, &str, &str, &str)> = t
+                .iter()
+                .map(|tok| {
+                    (
+                        tok.chain.as_str(),
+                        tok.resnum.as_str(),
+                        tok.resname.as_str(),
+                        tok.atom_name.as_str(),
+                    )
+                })
+                .collect();
+            distinct_sigs.insert(sig);
+        }
+        if distinct_sigs.len() != 1 {
+            return Err(format!(
+                "Ambiguous token order: {} count-compatible mappings. Provide source token metadata or a supported predictor format.",
+                distinct_sigs.len()
+            ));
+        }
     }
 
     let (mut tokens, atom_to_tok) = matches.into_iter().next().unwrap();

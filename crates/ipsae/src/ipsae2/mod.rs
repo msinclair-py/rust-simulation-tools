@@ -16,12 +16,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 
-use contacts::{prepare_geometry, MoleculeGeometry};
+use contacts::{prepare_geometry, CompactGeometry};
 use native_iptm::{read_native_confidences, NativeConfidences};
 use pae_reader::read_pae;
-use scoring::calculate_scores;
+use scoring::{calculate_scores, calculate_scores_compact, CompactToken};
 use structure_reader::read_atoms;
-use tokens::{classify_atoms, infer_tokens, TokenRecord, UnitKey};
+use tokens::{classify_atoms, infer_tokens};
 
 /// Molecular category in ipSAE2, ordered by alignment hierarchy (`prot < nuc < lig < ion`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -281,85 +281,163 @@ pub fn compute_ipsae2_from_arrays(
         .map(|s| s.parse::<MolType>())
         .collect::<Result<_, _>>()?;
 
-    // Track per-chain residue counter for default resnums.
-    let mut chain_counts: HashMap<&str, usize> = HashMap::new();
-    let mut tokens = Vec::with_capacity(n);
+    let default_resname = |i: usize, mtype: MolType| -> &str {
+        if let Some(r) = options.resnames {
+            return r[i].as_str();
+        }
+        match mtype {
+            MolType::Protein => "ALA",
+            MolType::NucleicAcid => {
+                let t = token_types[i].trim();
+                if t.eq_ignore_ascii_case("dna") {
+                    "DA"
+                } else if t.eq_ignore_ascii_case("rna") {
+                    "A"
+                } else {
+                    "NUC"
+                }
+            }
+            MolType::Ligand => "LIG",
+            MolType::Ion => "ION",
+        }
+    };
+
+    // Assign compact chain_idx, per-chain 1-based counter, and compact unit_id without per-token Strings.
+    let mut chain_names: Vec<String> = Vec::new();
+    let mut chain_mol_types: Vec<MolType> = Vec::new();
+    let mut chain_counts: Vec<usize> = Vec::new();
+    let mut chain_to_idx: HashMap<&str, usize> = HashMap::new();
+    let mut per_token_chain_pos: Vec<u32> = Vec::with_capacity(n);
+    let mut compact_tokens: Vec<CompactToken> = Vec::with_capacity(n);
+
+    // Only needed when custom resnums are provided (which may group multiple tokens into one residue unit).
+    let mut polymer_unit_map: HashMap<(usize, &str, &str), u32> = if options.resnums.is_some() {
+        HashMap::with_capacity(n)
+    } else {
+        HashMap::new()
+    };
+    let mut next_unit_id: u32 = 0;
+
+    let mut grouped_coords: Vec<(Vec<[f64; 3]>, Vec<u32>)> = Vec::new();
 
     for i in 0..n {
         let mtype = parsed_types[i];
         let chain = &chains[i];
-        let count = chain_counts.entry(chain.as_str()).or_insert(0);
-        *count += 1;
+        let chain_idx = *chain_to_idx.entry(chain.as_str()).or_insert_with(|| {
+            let next = chain_names.len();
+            chain_names.push(chain.clone());
+            chain_mol_types.push(mtype);
+            chain_counts.push(0);
+            grouped_coords.push((Vec::new(), Vec::new()));
+            next
+        });
+        chain_counts[chain_idx] += 1;
+        per_token_chain_pos.push(chain_counts[chain_idx] as u32);
 
-        let resname = options
-            .resnames
-            .map(|r| r[i].clone())
-            .unwrap_or_else(|| match mtype {
-                MolType::Protein => "ALA".to_string(),
-                MolType::NucleicAcid => {
-                    let lower = token_types[i].trim().to_ascii_lowercase();
-                    if lower == "dna" {
-                        "DA".to_string()
-                    } else if lower == "rna" {
-                        "A".to_string()
-                    } else {
-                        "NUC".to_string()
-                    }
+        let unit_id = if let Some(resnums) = options.resnums {
+            match mtype {
+                MolType::Protein | MolType::NucleicAcid => {
+                    let rn = default_resname(i, mtype);
+                    let key = (chain_idx, resnums[i].as_str(), rn);
+                    *polymer_unit_map.entry(key).or_insert_with(|| {
+                        let id = next_unit_id;
+                        next_unit_id += 1;
+                        id
+                    })
                 }
-                MolType::Ligand => "LIG".to_string(),
-                MolType::Ion => "ION".to_string(),
-            });
-
-        let resnum = options
-            .resnums
-            .map(|r| r[i].clone())
-            .unwrap_or_else(|| count.to_string());
-
-        let atom_name = options
-            .atom_names
-            .map(|a| a[i].clone())
-            .unwrap_or_else(|| match mtype {
-                MolType::Protein => "CA".to_string(),
-                MolType::NucleicAcid => "C3'".to_string(),
-                MolType::Ligand | MolType::Ion => format!("A{}", i + 1),
-            });
+                MolType::Ligand | MolType::Ion => {
+                    let id = next_unit_id;
+                    next_unit_id += 1;
+                    id
+                }
+            }
+        } else {
+            let id = next_unit_id;
+            next_unit_id += 1;
+            id
+        };
 
         let frame_valid = options
             .frame_valid
             .map(|f| f[i] && mtype != MolType::Ion)
             .unwrap_or(mtype != MolType::Ion);
 
-        let token_id = i + 1;
-        let is_atom_token = matches!(mtype, MolType::Ligand | MolType::Ion);
-        let unit_key = UnitKey::for_token(chain, &resnum, &resname, mtype, token_id);
-
-        tokens.push(TokenRecord {
-            token_id,
-            chain: chain.clone(),
-            resnum,
-            resname,
+        compact_tokens.push(CompactToken {
+            chain_idx,
+            unit_id,
             mol_type: mtype,
-            is_atom_token,
-            atom_name,
+            frame_valid,
             coords: coords[i],
             b_factor: options.plddt.map(|p| p[i]).unwrap_or(0.0),
-            frame_valid,
-            unit_key,
         });
+
+        let g = &mut grouped_coords[chain_idx];
+        g.0.push(coords[i]);
+        g.1.push(unit_id);
     }
 
-    // Build per-chain geometries from token coordinates.
-    let mut grouped_coords: HashMap<String, (Vec<[f64; 3]>, Vec<UnitKey>)> = HashMap::new();
-    for tok in &tokens {
-        let entry = grouped_coords
-            .entry(tok.chain.clone())
-            .or_insert_with(|| (Vec::new(), Vec::new()));
-        entry.0.push(tok.coords);
-        entry.1.push(tok.unit_key.clone());
+    let n_units = next_unit_id as usize;
+
+    let mut geometries: Vec<Option<CompactGeometry>> = Vec::with_capacity(chain_names.len());
+    for (c, u) in grouped_coords {
+        geometries.push(Some(CompactGeometry::from_coords(c, u)?));
     }
-    let mut geometries = HashMap::with_capacity(grouped_coords.len());
-    for (chain, (c, u)) in grouped_coords {
-        geometries.insert(chain, MoleculeGeometry::from_coords(c, u)?);
+
+    // Precompute molecule_label once per chain without allocating TokenRecords.
+    let dna_bases: &[&str] = &["DA", "DC", "DG", "DT", "DI", "DU"];
+    let rna_bases: &[&str] = &["A", "C", "G", "U", "I"];
+    let mut chain_mol_labels: Vec<String> = Vec::with_capacity(chain_names.len());
+    for (c_idx, &mtype) in chain_mol_types.iter().enumerate() {
+        let label = match mtype {
+            MolType::Protein => {
+                let mut seen = HashSet::new();
+                for t in compact_tokens.iter().filter(|t| t.chain_idx == c_idx) {
+                    seen.insert(t.unit_id);
+                }
+                format!("AA_{}", seen.len())
+            }
+            MolType::NucleicAcid => {
+                let mut seen = HashSet::new();
+                let mut has_dna = false;
+                let mut has_rna = false;
+                for (i, t) in compact_tokens.iter().enumerate() {
+                    if t.chain_idx == c_idx && seen.insert(t.unit_id) {
+                        let upper = default_resname(i, t.mol_type).to_ascii_uppercase();
+                        if dna_bases.contains(&upper.as_str()) {
+                            has_dna = true;
+                        }
+                        if rna_bases.contains(&upper.as_str()) {
+                            has_rna = true;
+                        }
+                    }
+                }
+                let kind = match (has_dna, has_rna) {
+                    (true, true) => "NUC",
+                    (true, false) => "DNA",
+                    (false, true) => "RNA",
+                    (false, false) => "NA",
+                };
+                format!("{}_{}", kind, seen.len())
+            }
+            MolType::Ligand | MolType::Ion => {
+                let mut seen = HashSet::new();
+                let mut names = Vec::new();
+                for (i, t) in compact_tokens.iter().enumerate() {
+                    if t.chain_idx == c_idx {
+                        let rn = default_resname(i, t.mol_type);
+                        if seen.insert(rn) {
+                            names.push(rn);
+                        }
+                    }
+                }
+                if names.is_empty() {
+                    "-".to_string()
+                } else {
+                    names.join("+")
+                }
+            }
+        };
+        chain_mol_labels.push(label);
     }
 
     let native = options
@@ -367,7 +445,50 @@ pub fn compute_ipsae2_from_arrays(
         .map(NativeConfidences::from_pair_map)
         .unwrap_or_default();
 
-    calculate_scores(pae, n, &tokens, &geometries, &native, options.plddt, params)
+    let format_token = |idx: usize, include_chain: bool| -> String {
+        let mtype = parsed_types[idx];
+        let resname = default_resname(idx, mtype);
+        let resnum_owned;
+        let resnum: &str = match options.resnums {
+            Some(r) => r[idx].as_str(),
+            None => {
+                resnum_owned = per_token_chain_pos[idx].to_string();
+                &resnum_owned
+            }
+        };
+        let atom_owned;
+        let atom_name: &str = match options.atom_names {
+            Some(a) => a[idx].as_str(),
+            None => match mtype {
+                MolType::Protein => "CA",
+                MolType::NucleicAcid => "C3'",
+                MolType::Ligand | MolType::Ion => {
+                    atom_owned = format!("A{}", idx + 1);
+                    &atom_owned
+                }
+            },
+        };
+        if include_chain {
+            format!("{}/{}:{}:{}", chains[idx], resname, resnum, atom_name)
+        } else {
+            format!("{}:{}:{}", resname, resnum, atom_name)
+        }
+    };
+
+    calculate_scores_compact(
+        pae,
+        n,
+        &compact_tokens,
+        n_units,
+        &chain_names,
+        &chain_mol_types,
+        &chain_mol_labels,
+        &geometries,
+        &native,
+        options.plddt,
+        params,
+        &format_token,
+    )
 }
 
 fn check_len(name: &str, len: usize, expected: usize) -> Result<(), String> {

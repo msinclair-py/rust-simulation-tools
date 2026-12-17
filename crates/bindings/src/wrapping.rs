@@ -9,11 +9,13 @@ use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
 
 use rst_core::trajectory::dcd::FrameRange;
-use rst_core::wrapping::{unwrap_dcd, unwrap_system_in_place, unwrap_system_into, UnwrapDcdError};
+use rst_core::wrapping::{
+    unwrap_dcd_flat, unwrap_system_in_place, unwrap_system_into, UnwrapDcdError,
+};
 
 use crate::{
     coords_cow, extract_inplace_traj_mut, extract_usize_vec, flat_traj_to_pyarray3,
-    flat_traj_to_pyarray3_f32, traj_flat_cow, trajectory_to_pyarray3, PyTopology,
+    flat_traj_to_pyarray3_f32, traj_flat_cow, PyTopology,
 };
 
 fn extract_box_dimensions_f32(arr: &Bound<'_, PyUntypedArray>) -> PyResult<Vec<[f64; 3]>> {
@@ -197,14 +199,14 @@ fn unwrap_dcd_py<'py>(
     let topo_ref = topology.map(|t| &t.inner);
 
     let out = py
-        .detach(|| unwrap_dcd(dcd_path, range, frags_slice, topo_ref))
+        .detach(|| unwrap_dcd_flat(dcd_path, range, frags_slice, topo_ref))
         .map_err(|e| match e {
             UnwrapDcdError::Io(m) => PyIOError::new_err(m),
             UnwrapDcdError::Invalid(m) => PyValueError::new_err(m),
         })?;
 
     Ok((
-        trajectory_to_pyarray3(py, out.positions)?,
+        flat_traj_to_pyarray3(py, out.positions, out.n_frames, out.n_atoms)?,
         PyArray::from_owned_array(py, Array2::from(out.box_lengths)),
     ))
 }

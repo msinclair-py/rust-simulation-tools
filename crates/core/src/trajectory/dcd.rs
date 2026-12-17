@@ -43,6 +43,19 @@ pub struct DcdHeader {
     pub frame_size: usize,
 }
 
+/// Complete DCD trajectory loaded into a single flat coordinate buffer (positions in Å).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlatDcdTrajectory {
+    /// Flattened positions of length `n_frames * n_atoms` in frame-major order (Å).
+    pub positions: Vec<[f64; 3]>,
+    /// Number of frames.
+    pub n_frames: usize,
+    /// Number of atoms per frame.
+    pub n_atoms: usize,
+    /// Packed unit cells `[a, b, c, alpha, beta, gamma]` (Å, degrees) per frame, if present.
+    pub unit_cells: Option<Vec<[f64; 6]>>,
+}
+
 /// Complete DCD trajectory loaded into memory (positions in Å, optional packed unit cells).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DcdTrajectory {
@@ -105,11 +118,16 @@ impl Iterator for Frames<'_> {
     }
 }
 
+/// Default `BufReader` capacity for DCD streaming I/O (256 KiB).
+const DCD_BUF_CAPACITY: usize = 256 * 1024;
+
 /// DCD trajectory reader with streaming capability.
 pub struct DcdReader {
     reader: BufReader<File>,
     header: DcdHeader,
     current_frame: usize,
+    /// Reusable raw frame buffer (`header.frame_size` bytes) for single-read bulk frame I/O.
+    frame_buf: Vec<u8>,
 }
 
 impl DcdReader {
@@ -117,13 +135,15 @@ impl DcdReader {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let file =
             File::open(path.as_ref()).map_err(|e| format!("Failed to open DCD file: {}", e))?;
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::with_capacity(DCD_BUF_CAPACITY, file);
         let header = read_dcd_header_internal(&mut reader)?;
+        let frame_buf = vec![0u8; header.frame_size];
 
         Ok(Self {
             reader,
             header,
             current_frame: 0,
+            frame_buf,
         })
     }
 
@@ -142,6 +162,24 @@ impl DcdReader {
         self.header.n_atoms
     }
 
+    /// Read the next frame into a caller-provided slice of length `n_atoms`.
+    /// Returns `Ok(None)` at end of trajectory, or `Ok(Some(unit_cell))`.
+    pub(crate) fn read_frame_into(
+        &mut self,
+        dst: &mut [[f64; 3]],
+    ) -> Result<Option<Option<[f64; 6]>>, String> {
+        if self.current_frame >= self.header.n_frames {
+            return Ok(None);
+        }
+        if let Err(e) = self.reader.read_exact(&mut self.frame_buf) {
+            self.current_frame = usize::MAX;
+            return Err(format!("Failed to read DCD frame: {}", e));
+        }
+        let box_info = decode_frame_buf(&self.frame_buf, &self.header, dst);
+        self.current_frame += 1;
+        Ok(Some(box_info))
+    }
+
     /// Read the next frame: positions in Å and, if present, the unit cell as
     /// `[a, b, c, alpha, beta, gamma]` (lengths in Å, angles in degrees).
     /// Returns None if at end of trajectory.
@@ -149,13 +187,14 @@ impl DcdReader {
         if self.current_frame >= self.header.n_frames {
             return Ok(None);
         }
-
-        let result = read_frame_internal(&mut self.reader, &self.header)?;
-        self.current_frame += 1;
-        Ok(Some(result))
+        let mut positions = vec![[0.0; 3]; self.header.n_atoms];
+        let Some(box_info) = self.read_frame_into(&mut positions)? else {
+            return Ok(None);
+        };
+        Ok(Some((positions, box_info)))
     }
 
-    /// Seek to a specific frame.
+    /// Seek to a specific frame. Skips the underlying seek syscall if already positioned there.
     pub fn seek_frame(&mut self, frame: usize) -> Result<(), String> {
         if self.header.n_frames == 0 {
             return Err(format!(
@@ -170,6 +209,9 @@ impl DcdReader {
                 self.header.n_frames - 1
             ));
         }
+        if self.current_frame == frame {
+            return Ok(());
+        }
 
         let offset =
             self.header.first_frame_offset + (frame as u64) * (self.header.frame_size as u64);
@@ -180,19 +222,30 @@ impl DcdReader {
         Ok(())
     }
 
-    /// Seek to `index` in O(1) and read that frame as a [`DcdFrame`].
+    /// Seek to `index` (no-op when reading sequentially) and decode directly into `dst`.
+    pub(crate) fn read_frame_at_index_into(
+        &mut self,
+        index: usize,
+        dst: &mut [[f64; 3]],
+    ) -> Result<Option<[f64; 6]>, String> {
+        if self.current_frame != index {
+            self.seek_frame(index)
+                .map_err(|e| format!("Failed to read frame {}: {}", index, e))?;
+        }
+        self.read_frame_into(dst)
+            .and_then(|opt| opt.ok_or_else(|| format!("Frame {} not found", index)))
+            .map_err(|e| format!("Failed to read frame {}: {}", index, e))
+    }
+
+    /// Seek to `index` in O(1) (skipping seek on sequential `stride == 1`) and read that frame as a [`DcdFrame`].
     pub(crate) fn read_frame_at_index(&mut self, index: usize) -> Result<DcdFrame, String> {
-        let frame = self.seek_frame(index).and_then(|()| {
-            let (positions, unit_cell) = self
-                .read_frame()?
-                .ok_or_else(|| format!("Frame {} not found", index))?;
-            Ok(DcdFrame {
-                index,
-                positions,
-                unit_cell,
-            })
-        });
-        frame.map_err(|e| format!("Failed to read frame {}: {}", index, e))
+        let mut positions = vec![[0.0; 3]; self.header.n_atoms];
+        let unit_cell = self.read_frame_at_index_into(index, &mut positions)?;
+        Ok(DcdFrame {
+            index,
+            positions,
+            unit_cell,
+        })
     }
 
     /// Iterate over the frames selected by `range`.
@@ -215,6 +268,46 @@ impl DcdReader {
         Ok(Frames {
             reader: self,
             indices: (range.start..end).step_by(range.stride),
+        })
+    }
+
+    /// Read all frames into a single contiguous flat buffer `(n_frames * n_atoms)`,
+    /// avoiding `Vec<Vec<[f64; 3]>>` per-frame allocations and intermediate copies.
+    pub fn read_all_flat(&mut self) -> Result<FlatDcdTrajectory, ReadAllError> {
+        let n_frames = self.header.n_frames;
+        let n_atoms = self.header.n_atoms;
+        if n_frames == 0 {
+            return Err(ReadAllError::Empty);
+        }
+        self.seek_frame(0).map_err(ReadAllError::Io)?;
+
+        let total = n_frames
+            .checked_mul(n_atoms)
+            .ok_or_else(|| ReadAllError::Io("Trajectory size overflows usize".to_string()))?;
+        let mut positions = vec![[0.0; 3]; total];
+        let mut unit_cells = self
+            .header
+            .has_unit_cell
+            .then(|| Vec::with_capacity(n_frames));
+
+        for f in 0..n_frames {
+            let dst = &mut positions[f * n_atoms..(f + 1) * n_atoms];
+            let box_info = self
+                .read_frame_into(dst)
+                .map_err(ReadAllError::Io)?
+                .ok_or_else(|| {
+                    ReadAllError::Io(format!("Unexpected EOF at frame {f}/{n_frames}"))
+                })?;
+            if let Some(ref mut cells) = unit_cells {
+                cells.push(box_info.unwrap_or([0.0; 6]));
+            }
+        }
+
+        Ok(FlatDcdTrajectory {
+            positions,
+            n_frames,
+            n_atoms,
+            unit_cells,
         })
     }
 
@@ -290,24 +383,6 @@ fn read_f32<R: Read>(reader: &mut R) -> Result<f32, String> {
         .read_exact(&mut buf)
         .map_err(|e| format!("Failed to read f32: {}", e))?;
     Ok(f32::from_le_bytes(buf))
-}
-
-/// Read an 8-byte float (little-endian).
-fn read_f64<R: Read>(reader: &mut R) -> Result<f64, String> {
-    let mut buf = [0u8; 8];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|e| format!("Failed to read f64: {}", e))?;
-    Ok(f64::from_le_bytes(buf))
-}
-
-/// Read a Fortran record block marker (4 bytes).
-fn read_block_size<R: Read>(reader: &mut R, is_big_endian: bool) -> Result<i32, String> {
-    if is_big_endian {
-        read_i32_be(reader)
-    } else {
-        read_i32(reader)
-    }
 }
 
 /// Read a 4-byte integer (big-endian).
@@ -506,56 +581,41 @@ fn read_dcd_header_internal<R: Read + Seek>(reader: &mut R) -> Result<DcdHeader,
     })
 }
 
-/// Read a single frame from the current position.
-fn read_frame_internal<R: Read>(
-    reader: &mut R,
-    header: &DcdHeader,
-) -> Result<(Vec<[f64; 3]>, Option<[f64; 6]>), String> {
+/// Decode a bulk-read DCD frame buffer directly into `dst` (length `header.n_atoms`).
+fn decode_frame_buf(buf: &[u8], header: &DcdHeader, dst: &mut [[f64; 3]]) -> Option<[f64; 6]> {
     let n_atoms = header.n_atoms;
-    let is_big_endian = header.is_big_endian;
-
-    // Read unit cell if present
-    let box_info = if header.has_unit_cell {
-        let _block_size = read_block_size(reader, is_big_endian)?;
-        let a = read_f64(reader)?;
-        let gamma = read_f64(reader)?;
-        let b = read_f64(reader)?;
-        let beta = read_f64(reader)?;
-        let alpha = read_f64(reader)?;
-        let c = read_f64(reader)?;
-        let _block_end = read_block_size(reader, is_big_endian)?;
-
-        Some([a, b, c, alpha, beta, gamma])
+    let (box_info, coord_offset) = if header.has_unit_cell {
+        let cell_bytes = &buf[4..52];
+        let a = f64::from_le_bytes(cell_bytes[0..8].try_into().unwrap());
+        let gamma = f64::from_le_bytes(cell_bytes[8..16].try_into().unwrap());
+        let b = f64::from_le_bytes(cell_bytes[16..24].try_into().unwrap());
+        let beta = f64::from_le_bytes(cell_bytes[24..32].try_into().unwrap());
+        let alpha = f64::from_le_bytes(cell_bytes[32..40].try_into().unwrap());
+        let c = f64::from_le_bytes(cell_bytes[40..48].try_into().unwrap());
+        (Some([a, b, c, alpha, beta, gamma]), 56)
     } else {
-        None
+        (None, 0)
     };
 
-    // Read X coordinates
-    let _x_block = read_block_size(reader, is_big_endian)?;
-    let x_coords: Vec<f32> = (0..n_atoms)
-        .map(|_| read_f32(reader))
-        .collect::<Result<Vec<_>, _>>()?;
-    let _x_end = read_block_size(reader, is_big_endian)?;
+    let coord_bytes = n_atoms * 4;
+    let block_stride = coord_bytes + 8;
+    let x_start = coord_offset + 4;
+    let y_start = x_start + block_stride;
+    let z_start = y_start + block_stride;
 
-    // Read Y coordinates
-    let _y_block = read_block_size(reader, is_big_endian)?;
-    let y_coords: Vec<f32> = (0..n_atoms)
-        .map(|_| read_f32(reader))
-        .collect::<Result<Vec<_>, _>>()?;
-    let _y_end = read_block_size(reader, is_big_endian)?;
+    let x_chunks = buf[x_start..x_start + coord_bytes].as_chunks::<4>().0;
+    let y_chunks = buf[y_start..y_start + coord_bytes].as_chunks::<4>().0;
+    let z_chunks = buf[z_start..z_start + coord_bytes].as_chunks::<4>().0;
 
-    // Read Z coordinates
-    let _z_block = read_block_size(reader, is_big_endian)?;
-    let z_coords: Vec<f32> = (0..n_atoms)
-        .map(|_| read_f32(reader))
-        .collect::<Result<Vec<_>, _>>()?;
-    let _z_end = read_block_size(reader, is_big_endian)?;
+    for i in 0..n_atoms {
+        dst[i] = [
+            f32::from_le_bytes(x_chunks[i]) as f64,
+            f32::from_le_bytes(y_chunks[i]) as f64,
+            f32::from_le_bytes(z_chunks[i]) as f64,
+        ];
+    }
 
-    let positions: Vec<[f64; 3]> = (0..n_atoms)
-        .map(|i| [x_coords[i] as f64, y_coords[i] as f64, z_coords[i] as f64])
-        .collect();
-
-    Ok((positions, box_info))
+    box_info
 }
 
 // ============================================================================

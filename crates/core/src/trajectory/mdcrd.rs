@@ -16,6 +16,8 @@ pub struct MdcrdReader {
     has_box: bool,
     current_frame: usize,
     first_frame_offset: u64,
+    /// Reusable line buffer to avoid per-frame/per-line allocations.
+    line_buf: String,
 }
 
 impl MdcrdReader {
@@ -27,12 +29,12 @@ impl MdcrdReader {
     /// * `has_box` - Whether the trajectory contains box dimensions
     pub fn open<P: AsRef<Path>>(path: P, n_atoms: usize, has_box: bool) -> Result<Self, String> {
         let file = File::open(path.as_ref()).map_err(|e| format!("Failed to open mdcrd: {}", e))?;
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
 
         // Skip title line
-        let mut title = String::new();
+        let mut line_buf = String::with_capacity(128);
         reader
-            .read_line(&mut title)
+            .read_line(&mut line_buf)
             .map_err(|e| format!("Failed to read mdcrd title: {}", e))?;
         let first_frame_offset = reader
             .stream_position()
@@ -44,6 +46,7 @@ impl MdcrdReader {
             has_box,
             current_frame: 0,
             first_frame_offset,
+            line_buf,
         })
     }
 
@@ -56,38 +59,69 @@ impl MdcrdReader {
         Ok(())
     }
 
+    /// Skip one frame without parsing floats or allocating coordinate buffers.
+    /// Returns `Ok(true)` if a frame was skipped, or `Ok(false)` at clean EOF.
+    pub(crate) fn skip_frame(&mut self) -> Result<bool, String> {
+        let n_values = self.n_atoms * 3 + if self.has_box { 3 } else { 0 };
+        let mut seen = 0usize;
+
+        while seen < n_values {
+            self.line_buf.clear();
+            let bytes = self
+                .reader
+                .read_line(&mut self.line_buf)
+                .map_err(|e| format!("Failed to read mdcrd line: {}", e))?;
+            if bytes == 0 {
+                if seen == 0 {
+                    return Ok(false);
+                } else {
+                    return Err(format!(
+                        "Unexpected EOF at frame {} (got {}/{} values)",
+                        self.current_frame, seen, n_values
+                    ));
+                }
+            }
+            let trimmed = self.line_buf.trim_end_matches('\n').trim_end_matches('\r');
+            let fields = trimmed.len().div_ceil(8);
+            seen += fields.min(n_values - seen);
+        }
+
+        self.current_frame += 1;
+        Ok(true)
+    }
+
     /// Read the next frame. Returns `None` at EOF.
     ///
     /// Returns `(coordinates, box_dimensions)` where coordinates are in Å
     /// and `box_dimensions` (if present) are `[X, Y, Z]` in Å.
     pub fn read_frame(&mut self) -> Result<Option<(Vec<[f64; 3]>, Option<[f64; 3]>)>, String> {
-        let n_values = self.n_atoms * 3 + if self.has_box { 3 } else { 0 };
-        let mut values = Vec::with_capacity(n_values);
-        let mut line = String::new();
+        let n_coord_vals = self.n_atoms * 3;
+        let n_values = n_coord_vals + if self.has_box { 3 } else { 0 };
+        let mut coords = vec![[0.0; 3]; self.n_atoms];
+        let mut box_arr = [0.0; 3];
+        let mut count = 0usize;
 
-        while values.len() < n_values {
-            line.clear();
+        while count < n_values {
+            self.line_buf.clear();
             let bytes = self
                 .reader
-                .read_line(&mut line)
+                .read_line(&mut self.line_buf)
                 .map_err(|e| format!("Failed to read mdcrd line: {}", e))?;
             if bytes == 0 {
-                if values.is_empty() {
+                if count == 0 {
                     return Ok(None);
                 } else {
                     return Err(format!(
                         "Unexpected EOF at frame {} (got {}/{} values)",
-                        self.current_frame,
-                        values.len(),
-                        n_values
+                        self.current_frame, count, n_values
                     ));
                 }
             }
 
             // Parse fixed-width 8-character fields
-            let trimmed = line.trim_end_matches('\n').trim_end_matches('\r');
+            let trimmed = self.line_buf.trim_end_matches('\n').trim_end_matches('\r');
             let mut pos = 0;
-            while pos < trimmed.len() && values.len() < n_values {
+            while pos < trimmed.len() && count < n_values {
                 let end = (pos + 8).min(trimmed.len());
                 let field = &trimmed[pos..end];
                 let val: f64 = field.trim().parse().map_err(|e| {
@@ -98,23 +132,17 @@ impl MdcrdReader {
                         e
                     )
                 })?;
-                values.push(val);
+                if count < n_coord_vals {
+                    coords[count / 3][count % 3] = val;
+                } else {
+                    box_arr[count - n_coord_vals] = val;
+                }
+                count += 1;
                 pos = end;
             }
         }
 
-        let mut coords = Vec::with_capacity(self.n_atoms);
-        for i in 0..self.n_atoms {
-            coords.push([values[i * 3], values[i * 3 + 1], values[i * 3 + 2]]);
-        }
-
-        let box_dims = if self.has_box {
-            let base = self.n_atoms * 3;
-            Some([values[base], values[base + 1], values[base + 2]])
-        } else {
-            None
-        };
-
+        let box_dims = self.has_box.then_some(box_arr);
         self.current_frame += 1;
         Ok(Some((coords, box_dims)))
     }

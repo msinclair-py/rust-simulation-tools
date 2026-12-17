@@ -528,22 +528,24 @@ fn resolve_alt_locs(raw_atoms: Vec<RawAtom>) -> Vec<RawAtom> {
 // Structure Building
 // ============================================================================
 
-/// Convert a RawAtom into a PdbAtom.
-fn raw_to_pdb_atom(raw: &RawAtom) -> PdbAtom {
-    PdbAtom {
+/// Convert a RawAtom into a (PdbAtom, segment_id), moving its owned Strings.
+fn raw_to_pdb_atom(raw: RawAtom) -> (PdbAtom, usize) {
+    let seg = raw.segment_id;
+    let atom = PdbAtom {
         serial: raw.serial,
-        name: raw.name.clone(),
+        name: raw.name,
         alt_loc: raw.alt_loc,
-        residue_name: raw.residue_name.clone(),
+        residue_name: raw.residue_name,
         chain_id: raw.chain_id,
         res_seq: raw.res_seq,
         i_code: raw.i_code,
         position: raw.position,
         occupancy: raw.occupancy,
         temp_factor: raw.temp_factor,
-        element: raw.element.clone(),
+        element: raw.element,
         is_hetatm: raw.is_hetatm,
-    }
+    };
+    (atom, seg)
 }
 
 /// Build residue and chain groupings from a list of atoms.
@@ -562,13 +564,33 @@ fn build_hierarchy(
     let mut residue_map: HashMap<ResKey, usize> = HashMap::new();
     let mut residues: Vec<PdbResidue> = Vec::new();
     let mut last_res_for_segment: HashMap<usize, usize> = HashMap::new();
+    let mut last_res_cache: Option<(ResKey, usize)> = None;
 
     for (atom_idx, atom) in atoms.iter().enumerate() {
         let seg = atom_segments[atom_idx];
         let key: ResKey = (seg, atom.chain_id, atom.res_seq, atom.i_code);
-        let res_idx = if let Some(&res_idx) = residue_map.get(&key) {
-            residues[res_idx].atom_indices.push(atom_idx);
-            res_idx
+        let res_idx = if let Some((last_key, last_idx)) = last_res_cache {
+            if last_key == key {
+                residues[last_idx].atom_indices.push(atom_idx);
+                last_idx
+            } else if let Some(&res_idx) = residue_map.get(&key) {
+                residues[res_idx].atom_indices.push(atom_idx);
+                last_res_cache = Some((key, res_idx));
+                res_idx
+            } else {
+                let res_idx = residues.len();
+                residue_map.insert(key, res_idx);
+                residues.push(PdbResidue {
+                    name: atom.residue_name.clone(),
+                    chain_id: atom.chain_id,
+                    res_seq: atom.res_seq,
+                    i_code: atom.i_code,
+                    atom_indices: vec![atom_idx],
+                    ter_after: false,
+                });
+                last_res_cache = Some((key, res_idx));
+                res_idx
+            }
         } else {
             let res_idx = residues.len();
             residue_map.insert(key, res_idx);
@@ -580,9 +602,12 @@ fn build_hierarchy(
                 atom_indices: vec![atom_idx],
                 ter_after: false,
             });
+            last_res_cache = Some((key, res_idx));
             res_idx
         };
-        last_res_for_segment.insert(seg, res_idx);
+        if !ter_segments.is_empty() {
+            last_res_for_segment.insert(seg, res_idx);
+        }
     }
 
     for &seg in ter_segments {
@@ -670,7 +695,8 @@ fn build_conect_bonds(
 ///   and unit cell
 /// * `Err(String)` - Descriptive error message on parse failure
 pub fn parse_pdb(content: &str) -> Result<PdbStructure, String> {
-    let mut raw_atoms: Vec<RawAtom> = Vec::new();
+    let mut raw_atoms: Vec<RawAtom> = Vec::with_capacity(content.len() / 80);
+    let mut has_alt_locs = false;
     let mut conect_records: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut ssbonds: Vec<PdbSsbond> = Vec::new();
     let mut unit_cell: Option<UnitCell> = None;
@@ -752,6 +778,9 @@ pub fn parse_pdb(content: &str) -> Result<PdbStructure, String> {
         if line.starts_with("ATOM  ") || line.starts_with("ATOM\t") {
             match parse_atom_line(line, false, segment_id) {
                 Ok(atom) => {
+                    if atom.alt_loc != ' ' {
+                        has_alt_locs = true;
+                    }
                     raw_atoms.push(atom);
                     segment_has_atoms = true;
                 }
@@ -765,6 +794,9 @@ pub fn parse_pdb(content: &str) -> Result<PdbStructure, String> {
         if line.starts_with("HETATM") {
             match parse_atom_line(line, true, segment_id) {
                 Ok(atom) => {
+                    if atom.alt_loc != ' ' {
+                        has_alt_locs = true;
+                    }
                     raw_atoms.push(atom);
                     segment_has_atoms = true;
                 }
@@ -827,22 +859,33 @@ pub fn parse_pdb(content: &str) -> Result<PdbStructure, String> {
         // TER, REMARK, TITLE, HEADER, etc. are silently skipped.
     }
 
-    // -- Resolve alternate conformations --
-    let resolved = resolve_alt_locs(raw_atoms);
+    // -- Resolve alternate conformations (fast-path skip when none exist) --
+    let resolved = if has_alt_locs {
+        resolve_alt_locs(raw_atoms)
+    } else {
+        raw_atoms
+    };
 
-    // -- Convert to PdbAtom --
-    let atoms: Vec<PdbAtom> = resolved.iter().map(raw_to_pdb_atom).collect();
-    let atom_segments: Vec<usize> = resolved.iter().map(|r| r.segment_id).collect();
-
-    // -- Build serial-to-index map --
-    let mut serial_to_index: HashMap<usize, usize> = HashMap::with_capacity(atoms.len());
-    for (idx, atom) in atoms.iter().enumerate() {
-        // If duplicate serials exist, the last one wins (unusual but safe).
-        serial_to_index.insert(atom.serial, idx);
+    // -- Convert to PdbAtom (moving owned Strings) --
+    let mut atoms: Vec<PdbAtom> = Vec::with_capacity(resolved.len());
+    let mut atom_segments: Vec<usize> = Vec::with_capacity(resolved.len());
+    for raw in resolved {
+        let (atom, seg) = raw_to_pdb_atom(raw);
+        atoms.push(atom);
+        atom_segments.push(seg);
     }
 
-    // -- Build CONECT bonds --
-    let conect_bonds = build_conect_bonds(&conect_records, &serial_to_index);
+    // -- Build CONECT bonds (skip serial_to_index map when no CONECT records exist) --
+    let conect_bonds = if conect_records.is_empty() {
+        Vec::new()
+    } else {
+        let mut serial_to_index: HashMap<usize, usize> = HashMap::with_capacity(atoms.len());
+        for (idx, atom) in atoms.iter().enumerate() {
+            // If duplicate serials exist, the last one wins (unusual but safe).
+            serial_to_index.insert(atom.serial, idx);
+        }
+        build_conect_bonds(&conect_records, &serial_to_index)
+    };
 
     // -- Build residue and chain hierarchy --
     let (residues, chains) = build_hierarchy(&atoms, &atom_segments, &ter_segments);
@@ -968,5 +1011,39 @@ END
         assert_eq!(s2.sym1, None);
         assert_eq!(s2.sym2, None);
         assert_eq!(s2.length, None);
+    }
+
+    #[test]
+    fn parse_pdb_with_and_without_alt_locs_and_conect() {
+        // Without alt-locs or CONECT (fast paths)
+        let plain = "\
+ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 10.00           N
+ATOM      2  CA  ALA A   1       1.450   0.000   0.000  1.00 10.00           C
+ATOM      3  N   GLY A   2       2.900   0.000   0.000  1.00 10.00           N
+END
+";
+        let s_plain = parse_pdb(plain).unwrap();
+        assert_eq!(s_plain.atoms.len(), 3);
+        assert_eq!(s_plain.residues.len(), 2);
+        assert_eq!(s_plain.residues[0].atom_indices, vec![0, 1]);
+        assert_eq!(s_plain.residues[1].atom_indices, vec![2]);
+        assert!(s_plain.conect_bonds.is_empty());
+
+        // With alt-locs (higher occupancy B wins) and CONECT
+        let with_alt_conect = "\
+ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 10.00           N
+ATOM      2  CA AALA A   1       1.450   0.000   0.000  0.30 10.00           C
+ATOM      3  CA BALA A   1       1.500   0.000   0.000  0.70 10.00           C
+CONECT    1    3
+CONECT    3    1
+END
+";
+        let s_alt = parse_pdb(with_alt_conect).unwrap();
+        assert_eq!(s_alt.atoms.len(), 2);
+        assert_eq!(s_alt.atoms[1].alt_loc, 'B');
+        assert!((s_alt.atoms[1].position[0] - 1.500).abs() < 1e-6);
+        assert_eq!(s_alt.conect_bonds.len(), 1);
+        assert_eq!(s_alt.conect_bonds[0].atom1, 0);
+        assert_eq!(s_alt.conect_bonds[0].atom2, 1);
     }
 }

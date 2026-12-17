@@ -4,8 +4,9 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Mutex;
 
-use super::compute_fingerprints;
+use super::{compute_fingerprints_precomputed, CsrCellList};
 use crate::amber::prmtop::parse_prmtop;
 use crate::selection::SubsetSelection;
 use crate::topology::{AtomSelection, Topology};
@@ -51,30 +52,37 @@ impl std::error::Error for SessionError {}
 /// selections (positions and σ in Å, interaction energies and ε in kcal/mol).
 pub struct Session {
     topology: Topology,
-    /// Per-atom LJ σ (Å) and ε (kcal/mol).
+    /// Per-atom LJ σ (Å) and precomputed √ε (√(kcal/mol)).
     sigmas: Vec<f64>,
-    epsilons: Vec<f64>,
+    sqrt_eps: Vec<f64>,
     trajectory: Option<DcdReader>,
     mode: FingerprintMode,
     return_residue_names: bool,
     target: Option<AtomSelection>,
     binder: Option<AtomSelection>,
+    /// Reusable flat CSR cell list buffers across frames.
+    cell_list: Mutex<CsrCellList>,
 }
 
 impl Session {
     /// A session over `topology`, optionally stepping through `trajectory`.
     pub fn new(topology: Topology, trajectory: Option<DcdReader>) -> Self {
         let sigmas = topology.sigmas();
-        let epsilons = topology.epsilons();
+        let sqrt_eps = topology
+            .epsilons()
+            .into_iter()
+            .map(|e| if e > 0.0 { e.sqrt() } else { 0.0 })
+            .collect();
         Self {
             topology,
             sigmas,
-            epsilons,
+            sqrt_eps,
             trajectory,
             mode: FingerprintMode::default(),
             return_residue_names: false,
             target: None,
             binder: None,
+            cell_list: Mutex::new(CsrCellList::default()),
         }
     }
 
@@ -277,16 +285,17 @@ impl Session {
         }
         let (fingerprinted, partner) = self.sides()?;
 
-        let (vdw, elec) = compute_fingerprints(
+        let mut cell_list = self.cell_list.lock().unwrap_or_else(|e| e.into_inner());
+        let (vdw, elec) = compute_fingerprints_precomputed(
             positions,
             self.topology.charges(),
             &self.sigmas,
-            &self.epsilons,
+            &self.sqrt_eps,
             &fingerprinted.atom_indices,
             &fingerprinted.residue_offsets,
             &partner.atom_indices,
-        )
-        .map_err(|e| SessionError::Invalid(e.to_string()))?;
+            &mut cell_list,
+        );
         let residue_labels = self
             .return_residue_names
             .then(|| fingerprinted.residue_labels.clone());

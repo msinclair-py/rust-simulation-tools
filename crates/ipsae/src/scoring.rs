@@ -1,10 +1,13 @@
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use rayon::prelude::*;
 
 use crate::{ChainPairScore, ChainType, IpsaeResult, ScoringParams, Structure};
+
+/// Minimum pairwise work (`sum(|mask1| * |mask2|)`) before dispatching v1 chain pairs to Rayon.
+const V1_RAYON_WORK_THRESHOLD: usize = 100_000;
 
 pub fn compute_ipsae_scores(
     structure: &Structure,
@@ -12,12 +15,30 @@ pub fn compute_ipsae_scores(
     pae: &[f64],
     params: &ScoringParams,
 ) -> Result<IpsaeResult, String> {
-    let n = structure.coords.len();
+    compute_ipsae_scores_slices(
+        &structure.coords,
+        &structure.chains,
+        &structure.chain_types,
+        plddt,
+        pae,
+        params,
+    )
+}
 
-    if structure.chains.len() != n {
+pub(crate) fn compute_ipsae_scores_slices(
+    coords: &[[f64; 3]],
+    chains: &[String],
+    chain_types: &HashMap<String, ChainType>,
+    plddt: &[f64],
+    pae: &[f64],
+    params: &ScoringParams,
+) -> Result<IpsaeResult, String> {
+    let n = coords.len();
+
+    if chains.len() != n {
         return Err(format!(
             "Chains length ({}) does not match number of coordinates ({})",
-            structure.chains.len(),
+            chains.len(),
             n
         ));
     }
@@ -39,19 +60,19 @@ pub fn compute_ipsae_scores(
         ));
     }
 
-    // Compute distance matrix
-    let dist = compute_distance_matrix(&structure.coords);
-
-    // Get unique chains preserving order
-    let unique_chains: Vec<String> = {
-        let mut seen = HashSet::new();
-        structure
-            .chains
-            .iter()
-            .filter(|c| seen.insert((*c).clone()))
-            .cloned()
-            .collect()
-    };
+    // Get unique chains preserving order, and build per-chain masks in one pass
+    let mut unique_chains: Vec<&str> = Vec::new();
+    let mut chain_to_idx: HashMap<&str, usize> = HashMap::new();
+    let mut chain_masks: Vec<Vec<usize>> = Vec::new();
+    for (i, c) in chains.iter().enumerate() {
+        let idx = *chain_to_idx.entry(c.as_str()).or_insert_with(|| {
+            let next = unique_chains.len();
+            unique_chains.push(c.as_str());
+            chain_masks.push(Vec::new());
+            next
+        });
+        chain_masks[idx].push(i);
+    }
 
     if unique_chains.len() < 2 {
         return Ok(IpsaeResult {
@@ -61,62 +82,47 @@ pub fn compute_ipsae_scores(
     }
 
     // Generate directed pairs (permutations of 2)
-    let mut chain_pairs = Vec::new();
+    let mut chain_pairs: Vec<(usize, usize)> =
+        Vec::with_capacity(unique_chains.len() * (unique_chains.len() - 1));
+    let mut total_work = 0usize;
     for i in 0..unique_chains.len() {
         for j in 0..unique_chains.len() {
             if i != j {
-                chain_pairs.push((unique_chains[i].clone(), unique_chains[j].clone()));
+                chain_pairs.push((i, j));
+                total_work = total_work.saturating_add(chain_masks[i].len() * chain_masks[j].len());
             }
         }
     }
 
-    // Pre-compute chain masks (residue indices belonging to each chain)
-    let chain_masks: HashMap<String, Vec<usize>> = unique_chains
-        .iter()
-        .map(|c| {
-            let mask: Vec<usize> = structure
-                .chains
-                .iter()
-                .enumerate()
-                .filter(|(_, ch)| *ch == c)
-                .map(|(i, _)| i)
-                .collect();
-            (c.clone(), mask)
-        })
-        .collect();
+    let score_pair = |&(i1, i2): &(usize, usize)| {
+        let c1 = unique_chains[i1];
+        let c2 = unique_chains[i2];
+        let mask1 = &chain_masks[i1];
+        let mask2 = &chain_masks[i2];
 
-    // Compute scores in parallel
-    let directed_pairs: Vec<ChainPairScore> = chain_pairs
-        .par_iter()
-        .map(|(c1, c2)| {
-            let mask1 = &chain_masks[c1];
-            let mask2 = &chain_masks[c2];
+        let (pdockq, pdockq2) =
+            compute_pdockq_from_coords(mask1, mask2, coords, plddt, pae, n, params.pdockq_cutoff);
+        let lis = compute_lis(mask1, mask2, pae, n, params.pae_cutoff);
+        let (iptm, ipsae) =
+            compute_iptm_ipsae(mask1, mask2, pae, n, chain_types, c1, c2, params.pae_cutoff);
 
-            let (pdockq, pdockq2) =
-                compute_pdockq(mask1, mask2, &dist, plddt, pae, n, params.pdockq_cutoff);
-            let lis = compute_lis(mask1, mask2, pae, n, params.pae_cutoff);
-            let (iptm, ipsae) = compute_iptm_ipsae(
-                mask1,
-                mask2,
-                pae,
-                n,
-                &structure.chain_types,
-                c1,
-                c2,
-                params.pae_cutoff,
-            );
+        ChainPairScore {
+            chain1: c1.to_string(),
+            chain2: c2.to_string(),
+            pdockq,
+            pdockq2,
+            lis,
+            iptm,
+            ipsae,
+        }
+    };
 
-            ChainPairScore {
-                chain1: c1.clone(),
-                chain2: c2.clone(),
-                pdockq,
-                pdockq2,
-                lis,
-                iptm,
-                ipsae,
-            }
-        })
-        .collect();
+    let directed_pairs: Vec<ChainPairScore> =
+        if chain_pairs.len() > 1 && total_work >= V1_RAYON_WORK_THRESHOLD {
+            chain_pairs.par_iter().map(score_pair).collect()
+        } else {
+            chain_pairs.iter().map(score_pair).collect()
+        };
 
     let max_pairs = extract_max_pairs(&directed_pairs);
 
@@ -126,42 +132,40 @@ pub fn compute_ipsae_scores(
     })
 }
 
-pub(crate) fn compute_distance_matrix(coords: &[[f64; 3]]) -> Vec<f64> {
-    let n = coords.len();
-    let mut dist = vec![0.0; n * n];
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let dx = coords[i][0] - coords[j][0];
-            let dy = coords[i][1] - coords[j][1];
-            let dz = coords[i][2] - coords[j][2];
-            let d = (dx * dx + dy * dy + dz * dz).sqrt();
-            dist[i * n + j] = d;
-            dist[j * n + i] = d;
-        }
-    }
-    dist
-}
-
-pub(crate) fn compute_pdockq(
+pub(crate) fn compute_pdockq_from_coords(
     mask1: &[usize],
     mask2: &[usize],
-    dist: &[f64],
+    coords: &[[f64; 3]],
     plddt: &[f64],
     pae: &[f64],
     n: usize,
     cutoff: f64,
 ) -> (f64, f64) {
+    let cutoff_sq = cutoff * cutoff;
     let mut n_contacts = 0u64;
     let mut c1_has_contact = vec![false; mask1.len()];
     let mut c2_has_contact = vec![false; mask2.len()];
+    let mut ptm_sum = 0.0_f64;
 
     for (mi, &i) in mask1.iter().enumerate() {
+        let ci = coords[i];
+        let row = &pae[i * n..(i + 1) * n];
+        let mut hit_i = false;
         for (mj, &j) in mask2.iter().enumerate() {
-            if dist[i * n + j] <= cutoff {
+            let cj = coords[j];
+            let dx = ci[0] - cj[0];
+            let dy = ci[1] - cj[1];
+            let dz = ci[2] - cj[2];
+            if dx * dx + dy * dy + dz * dz <= cutoff_sq {
                 n_contacts += 1;
-                c1_has_contact[mi] = true;
+                hit_i = true;
                 c2_has_contact[mj] = true;
+                let ratio = row[j] * 0.1; // d0 = 10.0
+                ptm_sum += 1.0 / (1.0 + ratio * ratio);
             }
+        }
+        if hit_i {
+            c1_has_contact[mi] = true;
         }
     }
 
@@ -191,17 +195,7 @@ pub(crate) fn compute_pdockq(
     let pdockq = pdockq_sigmoid(x);
 
     // pDockQ2: pTM of PAE at contact positions with d0=10
-    let mut ptm_sum = 0.0;
-    let mut ptm_count = 0usize;
-    for &i in mask1 {
-        for &j in mask2 {
-            if dist[i * n + j] <= cutoff {
-                ptm_sum += compute_ptm_value(pae[i * n + j], 10.0);
-                ptm_count += 1;
-            }
-        }
-    }
-    let mean_ptm = ptm_sum / ptm_count as f64;
+    let mean_ptm = ptm_sum / n_contacts as f64;
     let x2 = mean_plddt * mean_ptm;
     let pdockq2 = pdockq2_sigmoid(x2);
 
@@ -219,10 +213,11 @@ pub(crate) fn compute_lis(
     let mut count = 0usize;
 
     for &i in mask1 {
+        let row = &pae[i * n..(i + 1) * n];
         for &j in mask2 {
-            let val = pae[i * n + j];
+            let val = row[j];
             if val < cutoff {
-                sum += (cutoff - val) / cutoff;
+                sum += cutoff - val;
                 count += 1;
             }
         }
@@ -231,7 +226,7 @@ pub(crate) fn compute_lis(
     if count == 0 {
         0.0
     } else {
-        sum / count as f64
+        sum / (count as f64 * cutoff)
     }
 }
 
@@ -255,36 +250,42 @@ fn compute_iptm_ipsae(
 
     let l = mask1.len() + mask2.len();
     let d0 = compute_d0(l, pair_type);
+    let inv_d0 = 1.0 / d0;
 
-    // ipTM: max over rows (mask1) of mean over cols (mask2) of ptm
+    if mask2.is_empty() {
+        return (0.0, 0.0);
+    }
+
+    // Single row-major pass for both ipTM (row means) and ipSAE (column means where pae < cutoff)
+    let inv_m2 = 1.0 / mask2.len() as f64;
     let mut max_iptm = 0.0_f64;
-    if !mask2.is_empty() {
-        for &i in mask1 {
-            let mut row_sum = 0.0;
-            for &j in mask2 {
-                row_sum += compute_ptm_value(pae[i * n + j], d0);
+    let mut col_sum = vec![0.0_f64; mask2.len()];
+    let mut col_count = vec![0usize; mask2.len()];
+
+    for &i in mask1 {
+        let row = &pae[i * n..(i + 1) * n];
+        let mut row_sum = 0.0;
+        for (mj, &j) in mask2.iter().enumerate() {
+            let pae_val = row[j];
+            let ratio = pae_val * inv_d0;
+            let ptm = 1.0 / (1.0 + ratio * ratio);
+            row_sum += ptm;
+            if pae_val < pae_cutoff {
+                col_sum[mj] += ptm;
+                col_count[mj] += 1;
             }
-            let row_mean = row_sum / mask2.len() as f64;
-            if row_mean > max_iptm {
-                max_iptm = row_mean;
-            }
+        }
+        let row_mean = row_sum * inv_m2;
+        if row_mean > max_iptm {
+            max_iptm = row_mean;
         }
     }
 
-    // ipSAE: max over cols (mask2) of mean over valid rows (mask1 where pae < cutoff)
     let mut max_ipsae = 0.0_f64;
-    for &j in mask2 {
-        let mut col_sum = 0.0;
-        let mut col_count = 0usize;
-        for &i in mask1 {
-            let pae_val = pae[i * n + j];
-            if pae_val < pae_cutoff {
-                col_sum += compute_ptm_value(pae_val, d0);
-                col_count += 1;
-            }
-        }
-        if col_count > 0 {
-            let col_mean = col_sum / col_count as f64;
+    for mj in 0..mask2.len() {
+        let c = col_count[mj];
+        if c > 0 {
+            let col_mean = col_sum[mj] / c as f64;
             if col_mean > max_ipsae {
                 max_ipsae = col_mean;
             }
@@ -398,13 +399,18 @@ mod tests {
     }
 
     #[test]
-    fn test_distance_matrix() {
-        let coords = vec![[0.0, 0.0, 0.0], [3.0, 4.0, 0.0], [0.0, 0.0, 5.0]];
-        let dist = compute_distance_matrix(&coords);
-        assert!((dist[0 * 3 + 0]).abs() < 1e-10); // self-distance
-        assert!((dist[0 * 3 + 1] - 5.0).abs() < 1e-10); // 3-4-5 triangle
-        assert!((dist[0 * 3 + 2] - 5.0).abs() < 1e-10);
-        assert!((dist[1 * 3 + 0] - 5.0).abs() < 1e-10); // symmetric
+    fn test_pdockq_from_coords_boundary() {
+        let coords = vec![[0.0, 0.0, 0.0], [3.0, 4.0, 0.0], [0.0, 0.0, 5.01]];
+        let plddt = vec![90.0, 85.0, 80.0];
+        let pae = vec![0.0; 9];
+        // Distance 0->1 is exactly 5.0 (<= 5.0); 0->2 is 5.01 (> 5.0)
+        let (p1, p2) = compute_pdockq_from_coords(&[0], &[1, 2], &coords, &plddt, &pae, 3, 5.0);
+        assert!(p1 > 0.0);
+        assert!(p2 > 0.0);
+        let (p1_only, p2_only) =
+            compute_pdockq_from_coords(&[0], &[1], &coords, &plddt, &pae, 3, 5.0);
+        assert!((p1 - p1_only).abs() < 1e-12);
+        assert!((p2 - p2_only).abs() < 1e-12);
     }
 
     #[test]
@@ -436,11 +442,12 @@ mod tests {
         let mask1 = vec![0];
         let mask2 = vec![1];
         let n = 2;
-        let dist = vec![0.0, 100.0, 100.0, 0.0];
+        let coords = vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]];
         let plddt = vec![90.0, 85.0];
         let pae = vec![0.0; 4];
 
-        let (pdockq, pdockq2) = compute_pdockq(&mask1, &mask2, &dist, &plddt, &pae, n, 8.0);
+        let (pdockq, pdockq2) =
+            compute_pdockq_from_coords(&mask1, &mask2, &coords, &plddt, &pae, n, 8.0);
         assert!((pdockq).abs() < 1e-10);
         assert!((pdockq2).abs() < 1e-10);
     }
