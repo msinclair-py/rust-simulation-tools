@@ -252,24 +252,6 @@ pub(crate) fn flat_traj_to_pyarray3_f32<'py>(
     Ok(PyArray::from_owned_array(py, arr))
 }
 
-/// Flatten an owned `Vec<Vec<[f64; 3]>>` once and transfer ownership to NumPy without `.to_pyarray()`.
-pub(crate) fn trajectory_to_pyarray3<'py>(
-    py: Python<'py>,
-    traj: Vec<Vec<[f64; 3]>>,
-) -> PyResult<Bound<'py, PyArray3<f64>>> {
-    let n_frames = traj.len();
-    let n_atoms = traj.first().map_or(0, Vec::len);
-    let mut flat = Vec::with_capacity(n_frames * n_atoms * 3);
-    for frame in traj {
-        for atom in frame {
-            flat.extend_from_slice(&atom);
-        }
-    }
-    let arr = Array3::from_shape_vec((n_frames, n_atoms, 3), flat)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyArray::from_owned_array(py, arr))
-}
-
 /// Borrowed or owned `Topology` extracted from an `AmberTopology` object or prmtop path.
 pub(crate) enum TopologyArg<'a> {
     Borrowed(PyRef<'a, PyTopology>),
@@ -1068,11 +1050,13 @@ impl PyDcdReader {
         &mut self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyArray3<f64>>, Option<Bound<'py, PyArray2<f64>>>)> {
-        let traj = py.detach(|| self.reader.read_all()).map_err(|e| match e {
-            ReadAllError::Empty => PyValueError::new_err(e.to_string()),
-            ReadAllError::Io(m) => PyIOError::new_err(m),
-        })?;
-        let positions = trajectory_to_pyarray3(py, traj.positions)?;
+        let traj = py
+            .detach(|| self.reader.read_all_flat())
+            .map_err(|e| match e {
+                ReadAllError::Empty => PyValueError::new_err(e.to_string()),
+                ReadAllError::Io(m) => PyIOError::new_err(m),
+            })?;
+        let positions = flat_traj_to_pyarray3(py, traj.positions, traj.n_frames, traj.n_atoms)?;
         let unit_cells = traj
             .unit_cells
             .map(|cells| PyArray::from_owned_array(py, Array2::from(cells)));

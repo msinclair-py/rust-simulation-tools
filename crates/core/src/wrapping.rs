@@ -25,11 +25,86 @@ impl std::fmt::Display for UnwrapDcdError {
 
 impl std::error::Error for UnwrapDcdError {}
 
+/// An unwrapped trajectory in flat frame-major layout: positions and per-frame box edge lengths, in Å.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlatUnwrappedTrajectory {
+    /// Flattened positions of length `n_frames * n_atoms` in frame-major order (Å).
+    pub positions: Vec<[f64; 3]>,
+    pub n_frames: usize,
+    pub n_atoms: usize,
+    pub box_lengths: Vec<[f64; 3]>,
+}
+
 /// An unwrapped trajectory: positions and per-frame box edge lengths, in Å.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnwrappedTrajectory {
     pub positions: Vec<Vec<[f64; 3]>>,
     pub box_lengths: Vec<[f64; 3]>,
+}
+
+/// Read `range` of a DCD file and unwrap it directly into a single flat coordinate buffer
+/// `(n_frames * n_atoms)`, avoiding `Vec<Vec<[f64; 3]>>` per-frame allocations.
+pub fn unwrap_dcd_flat(
+    path: impl AsRef<Path>,
+    range: FrameRange,
+    fragment_indices: Option<&[usize]>,
+    topology: Option<&Topology>,
+) -> Result<FlatUnwrappedTrajectory, UnwrapDcdError> {
+    let mut reader = DcdReader::open(path)
+        .map_err(|e| UnwrapDcdError::Io(format!("Failed to open DCD: {}", e)))?;
+    if !reader.header().has_unit_cell {
+        return Err(UnwrapDcdError::Invalid(
+            "DCD file does not contain unit cell information required for unwrapping".into(),
+        ));
+    }
+    if range.stride == 0 {
+        return Err(UnwrapDcdError::Invalid(
+            "stride must be at least 1".to_string(),
+        ));
+    }
+    let end = range
+        .end
+        .unwrap_or(reader.n_frames())
+        .min(reader.n_frames());
+    if range.start >= end {
+        return Err(UnwrapDcdError::Invalid(format!(
+            "start_frame ({}) must be less than end_frame ({})",
+            range.start, end
+        )));
+    }
+
+    let indices = (range.start..end).step_by(range.stride);
+    let n_frames = indices.len();
+    let n_atoms = reader.n_atoms();
+    let total = n_frames.checked_mul(n_atoms).ok_or_else(|| {
+        UnwrapDcdError::Invalid("Unwrapped trajectory size overflows usize".to_string())
+    })?;
+
+    let mut positions = vec![[0.0; 3]; total];
+    let mut box_lengths = Vec::with_capacity(n_frames);
+    let mut unwrapper = FragmentUnwrapper::new(n_atoms, fragment_indices, topology)
+        .map_err(|e| UnwrapDcdError::Invalid(format!("Unwrapping failed: {}", e)))?;
+
+    for (out_idx, frame_idx) in indices.enumerate() {
+        let frame_slice = &mut positions[out_idx * n_atoms..(out_idx + 1) * n_atoms];
+        let unit_cell = reader
+            .read_frame_at_index_into(frame_idx, frame_slice)
+            .map_err(UnwrapDcdError::Io)?;
+        let lengths = unit_cell.map(|c| [c[0], c[1], c[2]]).ok_or_else(|| {
+            UnwrapDcdError::Invalid(format!("Frame {} missing unit cell information", frame_idx))
+        })?;
+        unwrapper
+            .unwrap_frame_in_place(frame_slice, lengths)
+            .map_err(|e| UnwrapDcdError::Invalid(format!("Unwrapping failed: {}", e)))?;
+        box_lengths.push(lengths);
+    }
+
+    Ok(FlatUnwrappedTrajectory {
+        positions,
+        n_frames,
+        n_atoms,
+        box_lengths,
+    })
 }
 
 /// Read `range` of a DCD file and unwrap it with [`FragmentUnwrapper`].
@@ -43,46 +118,18 @@ pub fn unwrap_dcd(
     fragment_indices: Option<&[usize]>,
     topology: Option<&Topology>,
 ) -> Result<UnwrappedTrajectory, UnwrapDcdError> {
-    let mut reader = DcdReader::open(path)
-        .map_err(|e| UnwrapDcdError::Io(format!("Failed to open DCD: {}", e)))?;
-    if !reader.header().has_unit_cell {
-        return Err(UnwrapDcdError::Invalid(
-            "DCD file does not contain unit cell information required for unwrapping".into(),
-        ));
-    }
-
-    let mut positions = Vec::new();
-    let mut box_lengths = Vec::new();
-    let mut unwrapper: Option<FragmentUnwrapper> = None;
-
-    for frame in reader.frames(range).map_err(UnwrapDcdError::Invalid)? {
-        let mut frame = frame.map_err(UnwrapDcdError::Io)?;
-        let lengths = frame.box_lengths().ok_or_else(|| {
-            UnwrapDcdError::Invalid(format!(
-                "Frame {} missing unit cell information",
-                frame.index
-            ))
-        })?;
-        let state = match unwrapper.as_mut() {
-            Some(u) => u,
-            None => {
-                let u = FragmentUnwrapper::new(frame.positions.len(), fragment_indices, topology)
-                    .map_err(|e| {
-                    UnwrapDcdError::Invalid(format!("Unwrapping failed: {}", e))
-                })?;
-                unwrapper.insert(u)
-            }
-        };
-        state
-            .unwrap_frame_in_place(&mut frame.positions, lengths)
-            .map_err(|e| UnwrapDcdError::Invalid(format!("Unwrapping failed: {}", e)))?;
-        positions.push(frame.positions);
-        box_lengths.push(lengths);
-    }
-
+    let flat = unwrap_dcd_flat(path, range, fragment_indices, topology)?;
+    let positions = if flat.n_atoms == 0 {
+        vec![Vec::new(); flat.n_frames]
+    } else {
+        flat.positions
+            .chunks_exact(flat.n_atoms)
+            .map(<[[f64; 3]]>::to_vec)
+            .collect()
+    };
     Ok(UnwrappedTrajectory {
         positions,
-        box_lengths,
+        box_lengths: flat.box_lengths,
     })
 }
 

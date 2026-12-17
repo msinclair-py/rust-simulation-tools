@@ -55,8 +55,8 @@ pub fn read_atoms(path: &Path) -> Result<Vec<AtomRecord>, String> {
         }
     }
     atoms.retain(|a| {
-        let el = a.element.trim().to_ascii_uppercase();
-        el != "H" && el != "D"
+        let el = a.element.trim();
+        !el.eq_ignore_ascii_case("H") && !el.eq_ignore_ascii_case("D")
     });
 
     if atoms.is_empty() {
@@ -149,10 +149,10 @@ fn parse_pdb_atoms(content: &str) -> Result<Vec<AtomRecord>, String> {
     Ok(rows)
 }
 
-/// Tokenize a single mmCIF data line, handling `'...'` and `"..."` quoted strings
-/// (crucial for nucleotide atom names like `"C1'"`, `"C3'"`, `"C4'"`).
-fn tokenize_cif_line(line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
+/// Tokenize a single mmCIF data line into a reusable `Vec<&str>` buffer, handling
+/// `'...'` and `"..."` quoted strings (crucial for nucleotide atom names like `"C1'"`).
+fn tokenize_cif_line<'a>(line: &'a str, tokens: &mut Vec<&'a str>) {
+    tokens.clear();
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -174,7 +174,7 @@ fn tokenize_cif_line(line: &str) -> Vec<String> {
                 }
                 i += 1;
             }
-            tokens.push(line[start..i].to_string());
+            tokens.push(&line[start..i]);
             if i < len {
                 i += 1;
             }
@@ -183,10 +183,9 @@ fn tokenize_cif_line(line: &str) -> Vec<String> {
             while i < len && !bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            tokens.push(line[start..i].to_string());
+            tokens.push(&line[start..i]);
         }
     }
-    tokens
 }
 
 fn clean_cif_val(s: &str) -> &str {
@@ -198,21 +197,19 @@ fn clean_cif_val(s: &str) -> &str {
 }
 
 fn parse_cif_atoms(content: &str) -> Result<Vec<AtomRecord>, String> {
-    let lines: Vec<&str> = content.lines().collect();
-    let mut i = 0;
-    let mut headers: Vec<String> = Vec::new();
+    let mut lines = content.lines().peekable();
+    let mut headers: Vec<&str> = Vec::new();
     let mut found_atom_site = false;
 
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
         if trimmed == "loop_" {
-            i += 1;
             let mut loop_headers = Vec::new();
-            while i < lines.len() {
-                let h = lines[i].trim();
+            while let Some(&next_line) = lines.peek() {
+                let h = next_line.trim();
                 if h.starts_with('_') {
-                    loop_headers.push(h.to_string());
-                    i += 1;
+                    loop_headers.push(h);
+                    lines.next();
                 } else {
                     break;
                 }
@@ -222,8 +219,6 @@ fn parse_cif_atoms(content: &str) -> Result<Vec<AtomRecord>, String> {
                 found_atom_site = true;
                 break;
             }
-        } else {
-            i += 1;
         }
     }
 
@@ -231,7 +226,7 @@ fn parse_cif_atoms(content: &str) -> Result<Vec<AtomRecord>, String> {
         return Err("mmCIF missing required _atom_site loop".to_string());
     }
 
-    let col = |name: &str| headers.iter().position(|h| h == name);
+    let col = |name: &str| headers.iter().position(|&h| h == name);
     let idx_group = col("_atom_site.group_PDB")
         .ok_or_else(|| "mmCIF missing _atom_site.group_PDB".to_string())?;
     let idx_atom = col("_atom_site.label_atom_id")
@@ -257,68 +252,67 @@ fn parse_cif_atoms(content: &str) -> Result<Vec<AtomRecord>, String> {
 
     let n_cols = headers.len();
     let mut rows = Vec::new();
-    let mut first_model: Option<String> = None;
+    let mut first_model: Option<&str> = None;
+    let mut tokens: Vec<&str> = Vec::with_capacity(n_cols);
 
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
+    for line in lines {
+        let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
-            i += 1;
             continue;
         }
         if trimmed == "loop_" || trimmed.starts_with('_') || trimmed.starts_with("data_") {
             break;
         }
-        let tokens = tokenize_cif_line(trimmed);
-        i += 1;
+        tokenize_cif_line(trimmed, &mut tokens);
         if tokens.len() < n_cols {
             continue;
         }
 
         if let Some(m_idx) = idx_model {
-            let model_num = &tokens[m_idx];
-            match &first_model {
-                None => first_model = Some(model_num.clone()),
+            let model_num = tokens[m_idx];
+            match first_model {
+                None => first_model = Some(model_num),
                 Some(first) if first != model_num => break,
                 _ => {}
             }
         }
 
-        let record = tokens[idx_group].as_str();
-        let resname = clean_cif_val(&tokens[idx_comp]);
+        let record = tokens[idx_group];
+        let resname = clean_cif_val(tokens[idx_comp]);
         if WATER.contains(&resname) {
             continue;
         }
         if let Some(a_idx) = idx_alt {
-            let alt = clean_cif_val(&tokens[a_idx]);
+            let alt = clean_cif_val(tokens[a_idx]);
             if !alt.is_empty() && alt != "A" && alt != "1" {
                 continue;
             }
         }
 
         let seq = idx_label_seq
-            .map(|k| clean_cif_val(&tokens[k]))
+            .map(|k| clean_cif_val(tokens[k]))
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 idx_auth_seq
-                    .map(|k| clean_cif_val(&tokens[k]))
+                    .map(|k| clean_cif_val(tokens[k]))
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or("1");
 
         let chain = {
-            let c = clean_cif_val(&tokens[idx_asym]);
+            let c = clean_cif_val(tokens[idx_asym]);
             if !c.is_empty() {
                 c
             } else {
                 idx_auth_asym
-                    .map(|k| clean_cif_val(&tokens[k]))
+                    .map(|k| clean_cif_val(tokens[k]))
                     .filter(|s| !s.is_empty())
                     .unwrap_or("_")
             }
         };
 
-        let atom_name = clean_cif_val(&tokens[idx_atom]);
-        let element = idx_elem.map(|k| clean_cif_val(&tokens[k])).unwrap_or("");
+        let atom_name = clean_cif_val(tokens[idx_atom]);
+        let element = idx_elem.map(|k| clean_cif_val(tokens[k])).unwrap_or("");
         let x: f64 = tokens[idx_x]
             .parse()
             .map_err(|_| format!("Invalid mmCIF Cartn_x '{}'", tokens[idx_x]))?;

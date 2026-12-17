@@ -6,9 +6,13 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Through
 use rst_core::amber::inpcrd::{parse_inpcrd, parse_inpcrd_str};
 use rst_core::amber::prmtop::{parse_prmtop, parse_prmtop_str};
 use rst_core::fingerprint::Session;
+use rst_core::mmcif::parse_mmcif;
 use rst_core::pdb::parse_pdb;
 use rst_core::selection::{select, select_with_coordinates};
+use rst_core::trajectory::dcd::{DcdReader, FrameRange};
+use std::fmt::Write as _;
 use std::hint::black_box;
+use std::io::Write as _;
 use std::path::Path;
 
 fn fixture_path(rel: &str) -> std::path::PathBuf {
@@ -74,6 +78,130 @@ fn bench_io_parsers(c: &mut Criterion) {
             b.iter(|| parse_inpcrd_str(black_box(text)).unwrap());
         },
     );
+
+    // Synthetic mmCIF (2,000 atoms + unused loop categories)
+    let mut mmcif_text = String::with_capacity(250_000);
+    mmcif_text.push_str("data_bench\nloop_\n_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n");
+    for r in 1..=400 {
+        let _ = writeln!(mmcif_text, "1 {r} ALA");
+    }
+    mmcif_text.push_str("loop_\n");
+    for col in [
+        "_atom_site.group_PDB",
+        "_atom_site.id",
+        "_atom_site.type_symbol",
+        "_atom_site.label_atom_id",
+        "_atom_site.label_alt_id",
+        "_atom_site.label_comp_id",
+        "_atom_site.label_asym_id",
+        "_atom_site.label_seq_id",
+        "_atom_site.auth_seq_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+        "_atom_site.occupancy",
+        "_atom_site.B_iso_or_equiv",
+        "_atom_site.pdbx_PDB_model_num",
+    ] {
+        mmcif_text.push_str(col);
+        mmcif_text.push('\n');
+    }
+    let atom_names = ["N", "CA", "C", "O", "CB"];
+    let elems = ["N", "C", "C", "O", "C"];
+    for idx in 0..2000usize {
+        let res = idx / 5 + 1;
+        let chain = if res <= 200 { "A" } else { "B" };
+        let local_res = if res <= 200 { res } else { res - 200 };
+        let ai = idx % 5;
+        let _ = writeln!(
+            mmcif_text,
+            "ATOM {} {} {} . ALA {} {} {} {} {:.3} {:.3} {:.3} 1.00 85.00 1",
+            idx + 1,
+            elems[ai],
+            atom_names[ai],
+            chain,
+            local_res,
+            local_res,
+            chain,
+            (idx as f64) * 0.1,
+            (idx as f64) * 0.2,
+            (idx as f64) * 0.3
+        );
+    }
+    group.throughput(Throughput::Bytes(mmcif_text.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new("parse_mmcif", "synthetic_2000at"),
+        &mmcif_text,
+        |b, text| {
+            b.iter(|| parse_mmcif(black_box(text)).unwrap());
+        },
+    );
+
+    // Synthetic DCD (100 frames x 2,000 atoms with unit cell)
+    let dir = tempfile::tempdir().unwrap();
+    let dcd_path = dir.path().join("bench_100x2000.dcd");
+    {
+        let n_frames = 100usize;
+        let n_atoms = 2000usize;
+        let mut buf: Vec<u8> = Vec::with_capacity(n_frames * (56 + 3 * (8 + 4 * n_atoms)) + 256);
+        let int = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&v.to_le_bytes());
+        int(&mut buf, 84);
+        buf.extend_from_slice(b"CORD");
+        int(&mut buf, n_frames as i32);
+        int(&mut buf, 0);
+        int(&mut buf, 1);
+        for _ in 0..6 {
+            int(&mut buf, 0);
+        }
+        buf.extend_from_slice(&0.002f32.to_le_bytes());
+        int(&mut buf, 1); // has_unit_cell
+        buf.extend_from_slice(&[0u8; 32]);
+        int(&mut buf, 24);
+        int(&mut buf, 84);
+        int(&mut buf, 84);
+        int(&mut buf, 1);
+        buf.extend_from_slice(&[b' '; 80]);
+        int(&mut buf, 84);
+        int(&mut buf, 4);
+        int(&mut buf, n_atoms as i32);
+        int(&mut buf, 4);
+        for f in 0..n_frames {
+            int(&mut buf, 48);
+            for v in [50.0f64, 90.0, 50.0, 90.0, 90.0, 50.0] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            int(&mut buf, 48);
+            for dim in 0..3 {
+                int(&mut buf, 4 * n_atoms as i32);
+                for a in 0..n_atoms {
+                    let val = (f as f32) * 0.01 + (a as f32) * 0.001 + (dim as f32);
+                    buf.extend_from_slice(&val.to_le_bytes());
+                }
+                int(&mut buf, 4 * n_atoms as i32);
+            }
+        }
+        std::fs::File::create(&dcd_path)
+            .and_then(|mut f| f.write_all(&buf))
+            .unwrap();
+        group.throughput(Throughput::Bytes(buf.len() as u64));
+    }
+    group.bench_function("dcd_stream_stride1_100x2000", |b| {
+        b.iter(|| {
+            let mut reader = DcdReader::open(black_box(&dcd_path)).unwrap();
+            let mut count = 0usize;
+            for frame in reader.frames(FrameRange::default()).unwrap() {
+                count += frame.unwrap().positions.len();
+            }
+            black_box(count)
+        });
+    });
+    group.bench_function("dcd_read_all_100x2000", |b| {
+        b.iter(|| {
+            let mut reader = DcdReader::open(black_box(&dcd_path)).unwrap();
+            black_box(reader.read_all().unwrap())
+        });
+    });
 
     group.finish();
 }

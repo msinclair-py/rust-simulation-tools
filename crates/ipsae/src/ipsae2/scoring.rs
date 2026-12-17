@@ -9,28 +9,56 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::contacts::{contact_units, virtual_molecule_contacts, MoleculeGeometry};
+use rayon::prelude::*;
+
+use super::contacts::{mark_contact_unit_ids, CompactGeometry, MoleculeGeometry};
 use super::native_iptm::NativeConfidences;
 use super::tokens::{TokenRecord, UnitKey};
 use super::{Ipsae2PairScore, Ipsae2Params, IpsaeSource, MolType, PaeCutoffApplied};
-use crate::scoring::{compute_distance_matrix, compute_lis, compute_pdockq};
+use crate::scoring::{compute_lis, compute_pdockq_from_coords};
 
 const DNA_BASES: &[&str] = &["DA", "DC", "DG", "DT", "DI", "DU"];
 const RNA_BASES: &[&str] = &["A", "C", "G", "U", "I"];
+
+/// Minimum work (`possible * scored` or total pair work) before dispatching ipSAE2 to Rayon.
+const IPSAE2_RAYON_WORK_THRESHOLD: usize = 200_000;
+
+/// Compact internal token representation using integer chain and unit identifiers.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompactToken {
+    pub chain_idx: usize,
+    pub unit_id: u32,
+    pub mol_type: MolType,
+    pub frame_valid: bool,
+    pub coords: [f64; 3],
+    pub b_factor: f64,
+}
+
+/// Compact internal representation of chains, tokens, labels, and heavy-atom geometries.
+pub(crate) struct CompactModel<'a> {
+    pub tokens: &'a [CompactToken],
+    pub n_units: usize,
+    pub chain_names: &'a [String],
+    pub chain_mol_types: &'a [MolType],
+    pub chain_mol_labels: &'a [String],
+    pub geometries: &'a [Option<CompactGeometry>],
+}
 
 /// Shared read-only context for scoring all pairs in a model.
 struct ScoringContext<'a> {
     pae: &'a [f64],
     n: usize,
-    tokens: &'a [TokenRecord],
+    tokens: &'a [CompactToken],
+    n_units: usize,
     params: &'a Ipsae2Params,
+    format_token: &'a (dyn Fn(usize, bool) -> String + Sync),
 }
 
 /// Inputs for scoring one direction (align on `aligned_idx`, score `scored_idx`).
 struct DirectionInput<'a> {
     aligned_idx: &'a [usize],
     scored_idx: &'a [usize],
-    scored_contact_units: &'a HashSet<UnitKey>,
+    scored_contact_units: &'a [bool],
     include_chain: bool,
 }
 
@@ -55,8 +83,8 @@ fn compute_direction_d0(has_protein: bool, n_protein: usize, params: &Ipsae2Para
 }
 
 #[inline]
-fn tm_term(pae_val: f64, d0: f64) -> f64 {
-    let ratio = pae_val / d0;
+fn tm_term_inv(pae_val: f64, inv_d0: f64) -> f64 {
+    let ratio = pae_val * inv_d0;
     1.0 / (1.0 + ratio * ratio)
 }
 
@@ -123,17 +151,6 @@ pub struct DirectionResult {
     pub best_token: Option<String>,
 }
 
-#[inline]
-fn passes_pae_filter(val: f64, use_cutoff: bool, pae_cutoff: f64) -> Result<bool, String> {
-    if use_cutoff {
-        Ok(val.is_finite() && val <= pae_cutoff)
-    } else if val.is_finite() {
-        Ok(true)
-    } else {
-        Err("Nonfinite ligand/ion PAE: cannot score the whole molecule".to_string())
-    }
-}
-
 fn score_direction(
     ctx: &ScoringContext<'_>,
     input: &DirectionInput<'_>,
@@ -148,27 +165,217 @@ fn score_direction(
         return Ok(DirectionResult::default());
     }
 
-    let use_cutoff = input.scored_idx.iter().any(|&j| {
-        matches!(
-            ctx.tokens[j].mol_type,
-            MolType::Protein | MolType::NucleicAcid
-        )
-    });
-    let has_protein = input
-        .scored_idx
-        .iter()
-        .any(|&j| ctx.tokens[j].mol_type == MolType::Protein);
+    let mut use_cutoff = false;
+    let mut has_protein = false;
+    let mut all_protein = !input.scored_idx.is_empty();
+    let mut seen_units = vec![false; ctx.n_units];
+    let mut all_unique = true;
 
-    let mut unique_keys = HashSet::with_capacity(input.scored_idx.len());
-    let all_unique = input
-        .scored_idx
-        .iter()
-        .all(|&j| unique_keys.insert(&ctx.tokens[j].unit_key));
+    for &j in input.scored_idx {
+        let tok = &ctx.tokens[j];
+        match tok.mol_type {
+            MolType::Protein => {
+                use_cutoff = true;
+                has_protein = true;
+            }
+            MolType::NucleicAcid => {
+                use_cutoff = true;
+                all_protein = false;
+            }
+            MolType::Ligand | MolType::Ion => {
+                all_protein = false;
+            }
+        }
+        let uid = tok.unit_id as usize;
+        if seen_units[uid] {
+            all_unique = false;
+        } else {
+            seen_units[uid] = true;
+        }
+    }
 
     if all_unique {
-        score_direction_unique(ctx, input, &possible, use_cutoff, has_protein)
+        score_direction_unique(ctx, input, &possible, use_cutoff, has_protein, all_protein)
     } else {
         score_direction_grouped(ctx, input, &possible, use_cutoff, has_protein)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BestRow {
+    score: f64,
+    pos_idx: usize,
+    d0: f64,
+    n0: usize,
+}
+
+impl BestRow {
+    fn better_than(self, other: Self) -> bool {
+        self.score > other.score || (self.score == other.score && self.pos_idx < other.pos_idx)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_unique_row(
+    ctx: &ScoringContext<'_>,
+    scored_idx: &[usize],
+    contiguous_start: Option<usize>,
+    i: usize,
+    use_cutoff: bool,
+    has_protein: bool,
+    all_protein: bool,
+    passing_pae: &mut Vec<f64>,
+) -> Result<(f64, f64, usize), String> {
+    let row_offset = i * ctx.n;
+    let pae_cutoff = ctx.params.pae_cutoff;
+    passing_pae.clear();
+    let mut prot_count = 0usize;
+
+    if use_cutoff {
+        if all_protein {
+            if let Some(start) = contiguous_start {
+                let row_slice = &ctx.pae[row_offset + start..row_offset + start + scored_idx.len()];
+                for &val in row_slice {
+                    if val.is_finite() && val <= pae_cutoff {
+                        passing_pae.push(val);
+                    }
+                }
+            } else {
+                let row = &ctx.pae[row_offset..row_offset + ctx.n];
+                for &j in scored_idx {
+                    let val = row[j];
+                    if val.is_finite() && val <= pae_cutoff {
+                        passing_pae.push(val);
+                    }
+                }
+            }
+            prot_count = passing_pae.len();
+        } else {
+            let row = &ctx.pae[row_offset..row_offset + ctx.n];
+            for &j in scored_idx {
+                let val = row[j];
+                if val.is_finite() && val <= pae_cutoff {
+                    passing_pae.push(val);
+                    if ctx.tokens[j].mol_type == MolType::Protein {
+                        prot_count += 1;
+                    }
+                }
+            }
+        }
+    } else if let Some(start) = contiguous_start {
+        let row_slice = &ctx.pae[row_offset + start..row_offset + start + scored_idx.len()];
+        for (offset, &val) in row_slice.iter().enumerate() {
+            if !val.is_finite() {
+                return Err("Nonfinite ligand/ion PAE: cannot score the whole molecule".to_string());
+            }
+            passing_pae.push(val);
+            if has_protein && ctx.tokens[start + offset].mol_type == MolType::Protein {
+                prot_count += 1;
+            }
+        }
+    } else {
+        let row = &ctx.pae[row_offset..row_offset + ctx.n];
+        for &j in scored_idx {
+            let val = row[j];
+            if !val.is_finite() {
+                return Err("Nonfinite ligand/ion PAE: cannot score the whole molecule".to_string());
+            }
+            passing_pae.push(val);
+            if has_protein && ctx.tokens[j].mol_type == MolType::Protein {
+                prot_count += 1;
+            }
+        }
+    }
+
+    let count = passing_pae.len();
+    let d0 = compute_direction_d0(has_protein, prot_count, ctx.params);
+    let mean = if count > 0 {
+        let inv_d0 = 1.0 / d0;
+        let mut sum = 0.0_f64;
+        for &val in passing_pae.iter() {
+            let ratio = val * inv_d0;
+            sum += 1.0 / (1.0 + ratio * ratio);
+        }
+        sum / (count as f64)
+    } else {
+        0.0
+    };
+
+    Ok((mean, d0, count))
+}
+
+/// Evaluate every alignment token in `possible`, using work-gated Rayon chunking and
+/// deterministic earliest-index tie breaking, returning the winning [`BestRow`].
+fn find_best_row<S, FInit, FEval>(
+    possible: &[usize],
+    scored_len: usize,
+    default_d0: f64,
+    make_scratch: FInit,
+    eval_row: FEval,
+) -> Result<BestRow, String>
+where
+    FInit: Fn() -> S + Sync,
+    FEval: Fn(usize, &mut S) -> Result<(f64, f64, usize), String> + Sync,
+{
+    let work = possible.len().saturating_mul(scored_len);
+    if work >= IPSAE2_RAYON_WORK_THRESHOLD && possible.len() > 1 {
+        let chunk_size = (possible.len() / rayon::current_num_threads().max(1)).max(16);
+        let chunk_results: Result<Vec<BestRow>, String> = possible
+            .par_chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_idx, chunk)| {
+                let base_pos = chunk_idx * chunk_size;
+                let mut scratch = make_scratch();
+                let mut local_best = BestRow {
+                    score: f64::NEG_INFINITY,
+                    pos_idx: usize::MAX,
+                    d0: default_d0,
+                    n0: 0,
+                };
+                for (offset, &i) in chunk.iter().enumerate() {
+                    let pos_idx = base_pos + offset;
+                    let (score, d0, n0) = eval_row(i, &mut scratch)?;
+                    let cand = BestRow {
+                        score,
+                        pos_idx,
+                        d0,
+                        n0,
+                    };
+                    if offset == 0 || cand.better_than(local_best) {
+                        local_best = cand;
+                    }
+                }
+                Ok(local_best)
+            })
+            .collect();
+        let results = chunk_results?;
+        let mut overall = results[0];
+        for cand in results.into_iter().skip(1) {
+            if cand.better_than(overall) {
+                overall = cand;
+            }
+        }
+        Ok(overall)
+    } else {
+        let mut scratch = make_scratch();
+        let mut best_row = BestRow {
+            score: f64::NEG_INFINITY,
+            pos_idx: 0,
+            d0: default_d0,
+            n0: 0,
+        };
+        for (pos_idx, &i) in possible.iter().enumerate() {
+            let (score, d0, n0) = eval_row(i, &mut scratch)?;
+            if pos_idx == 0 || score > best_row.score {
+                best_row = BestRow {
+                    score,
+                    pos_idx,
+                    d0,
+                    n0,
+                };
+            }
+        }
+        Ok(best_row)
     }
 }
 
@@ -178,75 +385,133 @@ fn score_direction_unique(
     possible: &[usize],
     use_cutoff: bool,
     has_protein: bool,
+    all_protein: bool,
 ) -> Result<DirectionResult, String> {
-    let mut best_score = f64::NEG_INFINITY;
-    let mut best_pos = 0usize;
-    let mut best_d0 = ctx.params.fixed_d0;
-    let mut best_n0 = 0usize;
-
-    for (pos_idx, &i) in possible.iter().enumerate() {
-        let row_offset = i * ctx.n;
-        let mut count = 0usize;
-        let mut prot_count = 0usize;
-
-        for &j in input.scored_idx {
-            if passes_pae_filter(ctx.pae[row_offset + j], use_cutoff, ctx.params.pae_cutoff)? {
-                count += 1;
-                if ctx.tokens[j].mol_type == MolType::Protein {
-                    prot_count += 1;
-                }
-            }
-        }
-
-        let d0 = compute_direction_d0(has_protein, prot_count, ctx.params);
-        let mean = if count > 0 {
-            let mut sum = 0.0;
-            for &j in input.scored_idx {
-                let val = ctx.pae[row_offset + j];
-                if !use_cutoff || (val.is_finite() && val <= ctx.params.pae_cutoff) {
-                    sum += tm_term(val, d0);
-                }
-            }
-            sum / (count as f64)
+    let contiguous_start =
+        if !input.scored_idx.is_empty() && input.scored_idx.windows(2).all(|w| w[1] == w[0] + 1) {
+            Some(input.scored_idx[0])
         } else {
-            0.0
+            None
         };
 
-        if pos_idx == 0 || mean > best_score {
-            best_score = mean;
-            best_pos = pos_idx;
-            best_d0 = d0;
-            best_n0 = count;
-        }
-    }
+    let best = find_best_row(
+        possible,
+        input.scored_idx.len(),
+        ctx.params.fixed_d0,
+        || Vec::with_capacity(input.scored_idx.len()),
+        |i, passing_pae| {
+            score_unique_row(
+                ctx,
+                input.scored_idx,
+                contiguous_start,
+                i,
+                use_cutoff,
+                has_protein,
+                all_protein,
+                passing_pae,
+            )
+        },
+    )?;
 
-    let best_i = possible[best_pos];
-    let row_offset = best_i * ctx.n;
+    let best_i = possible[best.pos_idx];
+    let row = &ctx.pae[best_i * ctx.n..(best_i + 1) * ctx.n];
     let mut ipae_sum = 0.0;
     let mut ncontacts = 0usize;
+    let pae_cutoff = ctx.params.pae_cutoff;
     for &j in input.scored_idx {
-        let val = ctx.pae[row_offset + j];
-        if !use_cutoff || (val.is_finite() && val <= ctx.params.pae_cutoff) {
+        let val = row[j];
+        if !use_cutoff || (val.is_finite() && val <= pae_cutoff) {
             ipae_sum += val;
-            if input.scored_contact_units.contains(&ctx.tokens[j].unit_key) {
+            if input.scored_contact_units[ctx.tokens[j].unit_id as usize] {
                 ncontacts += 1;
             }
         }
     }
-    let ipae = if best_n0 > 0 {
-        Some(ipae_sum / (best_n0 as f64))
+    let ipae = if best.n0 > 0 {
+        Some(ipae_sum / (best.n0 as f64))
     } else {
         None
     };
 
     Ok(DirectionResult {
-        score: Some(best_score),
+        score: Some(best.score),
         ipae,
-        n0: Some(best_n0),
-        d0: Some(best_d0),
+        n0: Some(best.n0),
+        d0: Some(best.d0),
         ncontact: Some(ncontacts),
-        best_token: Some(format_align_token(&ctx.tokens[best_i], input.include_chain)),
+        best_token: Some((ctx.format_token)(best_i, input.include_chain)),
     })
+}
+
+struct GroupedRowEval {
+    score: f64,
+    d0: f64,
+    n0: usize,
+}
+
+fn score_grouped_row(
+    ctx: &ScoringContext<'_>,
+    unit_groups: &[(u32, MolType, Vec<usize>)],
+    i: usize,
+    use_cutoff: bool,
+    has_protein: bool,
+    vals_scratch: &mut Vec<f64>,
+    selected_ranges: &mut Vec<(usize, usize)>,
+) -> Result<GroupedRowEval, String> {
+    let row = &ctx.pae[i * ctx.n..(i + 1) * ctx.n];
+    let pae_cutoff = ctx.params.pae_cutoff;
+    vals_scratch.clear();
+    selected_ranges.clear();
+    let mut n_prot = 0usize;
+
+    for &(_, mtype, ref idxs) in unit_groups {
+        let start = vals_scratch.len();
+        if use_cutoff {
+            for &j in idxs {
+                let val = row[j];
+                if val.is_finite() && val <= pae_cutoff {
+                    vals_scratch.push(val);
+                }
+            }
+        } else {
+            for &j in idxs {
+                let val = row[j];
+                if !val.is_finite() {
+                    return Err(
+                        "Nonfinite ligand/ion PAE: cannot score the whole molecule".to_string()
+                    );
+                }
+                vals_scratch.push(val);
+            }
+        }
+        let end = vals_scratch.len();
+        if end > start {
+            selected_ranges.push((start, end));
+            if mtype == MolType::Protein {
+                n_prot += 1;
+            }
+        }
+    }
+
+    let n0 = selected_ranges.len();
+    let d0 = compute_direction_d0(has_protein, n_prot, ctx.params);
+    let score = if n0 > 0 {
+        let inv_d0 = 1.0 / d0;
+        let mut score_sum = 0.0_f64;
+        for &(start, end) in selected_ranges.iter() {
+            let slice = &vals_scratch[start..end];
+            let mut unit_sum = 0.0_f64;
+            for &v in slice {
+                unit_sum += tm_term_inv(v, inv_d0);
+            }
+            score_sum += unit_sum / (slice.len() as f64);
+        }
+        score_sum / (n0 as f64)
+    } else {
+        0.0
+    };
+
+    Ok(GroupedRowEval { score, d0, n0 })
 }
 
 fn score_direction_grouped(
@@ -256,80 +521,82 @@ fn score_direction_grouped(
     use_cutoff: bool,
     has_protein: bool,
 ) -> Result<DirectionResult, String> {
-    let mut unit_order: Vec<&UnitKey> = Vec::new();
-    let mut unit_groups: HashMap<&UnitKey, (MolType, Vec<usize>)> = HashMap::new();
+    let mut unit_to_group = vec![usize::MAX; ctx.n_units];
+    let mut unit_groups: Vec<(u32, MolType, Vec<usize>)> = Vec::new();
     for &j in input.scored_idx {
-        let key = &ctx.tokens[j].unit_key;
-        if !unit_groups.contains_key(key) {
-            unit_order.push(key);
-            unit_groups.insert(key, (ctx.tokens[j].mol_type, Vec::new()));
+        let tok = &ctx.tokens[j];
+        let uid = tok.unit_id;
+        let gidx = unit_to_group[uid as usize];
+        if gidx == usize::MAX {
+            let next = unit_groups.len();
+            unit_to_group[uid as usize] = next;
+            unit_groups.push((uid, tok.mol_type, vec![j]));
+        } else {
+            unit_groups[gidx].2.push(j);
         }
-        unit_groups.get_mut(key).unwrap().1.push(j);
     }
 
-    let mut best: Option<DirectionResult> = None;
+    let best = find_best_row(
+        possible,
+        input.scored_idx.len(),
+        ctx.params.fixed_d0,
+        || {
+            (
+                Vec::with_capacity(input.scored_idx.len()),
+                Vec::with_capacity(unit_groups.len()),
+            )
+        },
+        |i, (vals_scratch, selected_ranges)| {
+            let eval = score_grouped_row(
+                ctx,
+                &unit_groups,
+                i,
+                use_cutoff,
+                has_protein,
+                vals_scratch,
+                selected_ranges,
+            )?;
+            Ok((eval.score, eval.d0, eval.n0))
+        },
+    )?;
 
-    for &i in possible {
-        let row_offset = i * ctx.n;
-        let mut selected: Vec<(&UnitKey, MolType, Vec<f64>)> = Vec::new();
-
-        for &key in &unit_order {
-            let (mtype, idxs) = &unit_groups[key];
-            let mut vals = Vec::with_capacity(idxs.len());
-            for &j in idxs {
-                let val = ctx.pae[row_offset + j];
-                if passes_pae_filter(val, use_cutoff, ctx.params.pae_cutoff)? {
-                    vals.push(val);
-                }
-            }
-            if !vals.is_empty() {
-                selected.push((key, *mtype, vals));
+    // Compute ipae and ncontacts once for the winning alignment token.
+    let best_i = possible[best.pos_idx];
+    let row = &ctx.pae[best_i * ctx.n..(best_i + 1) * ctx.n];
+    let pae_cutoff = ctx.params.pae_cutoff;
+    let mut pae_sum = 0.0_f64;
+    let mut ncontacts = 0usize;
+    for &(uid, _, ref idxs) in &unit_groups {
+        let mut unit_pae_sum = 0.0_f64;
+        let mut unit_count = 0usize;
+        for &j in idxs {
+            let val = row[j];
+            if !use_cutoff || (val.is_finite() && val <= pae_cutoff) {
+                unit_pae_sum += val;
+                unit_count += 1;
             }
         }
-
-        let n0 = selected.len();
-        let n_prot = selected
-            .iter()
-            .filter(|(_, mt, _)| *mt == MolType::Protein)
-            .count();
-        let d0 = compute_direction_d0(has_protein, n_prot, ctx.params);
-
-        let mut score_sum = 0.0;
-        let mut pae_sum = 0.0;
-        let mut ncontacts = 0usize;
-        for (key, _, vals) in &selected {
-            let unit_tm = vals.iter().map(|&v| tm_term(v, d0)).sum::<f64>() / (vals.len() as f64);
-            let unit_pae = vals.iter().sum::<f64>() / (vals.len() as f64);
-            score_sum += unit_tm;
-            pae_sum += unit_pae;
-            if input.scored_contact_units.contains(*key) {
+        if unit_count > 0 {
+            pae_sum += unit_pae_sum / (unit_count as f64);
+            if input.scored_contact_units[uid as usize] {
                 ncontacts += 1;
             }
         }
-
-        let value = if n0 > 0 { score_sum / (n0 as f64) } else { 0.0 };
-        let ipae = if n0 > 0 {
-            Some(pae_sum / (n0 as f64))
-        } else {
-            None
-        };
-        let rec = DirectionResult {
-            score: Some(value),
-            ipae,
-            n0: Some(n0),
-            d0: Some(d0),
-            ncontact: Some(ncontacts),
-            best_token: Some(format_align_token(&ctx.tokens[i], input.include_chain)),
-        };
-        if best
-            .as_ref()
-            .is_none_or(|prev| rec.score.unwrap() > prev.score.unwrap())
-        {
-            best = Some(rec);
-        }
     }
+    let ipae = if best.n0 > 0 {
+        Some(pae_sum / (best.n0 as f64))
+    } else {
+        None
+    };
 
-    Ok(best.unwrap_or_default())
+    Ok(DirectionResult {
+        score: Some(best.score),
+        ipae,
+        n0: Some(best.n0),
+        d0: Some(best.d0),
+        ncontact: Some(ncontacts),
+        best_token: Some((ctx.format_token)(best_i, input.include_chain)),
+    })
 }
 
 fn format_align_token(tok: &TokenRecord, include_chain: bool) -> String {
@@ -343,22 +610,20 @@ fn format_align_token(tok: &TokenRecord, include_chain: bool) -> String {
     }
 }
 
-/// Validate disjoint virtual molecule groups and return `(label, member_chains)` list
+/// Validate disjoint virtual molecule groups and return `(label, member_chain_indices)` list
 /// (requested groups first, followed by ungrouped chains in coordinate order).
-fn resolve_groups(
-    tokens: &[TokenRecord],
+fn resolve_groups_compact(
+    chain_names: &[String],
     groups: &[Vec<String>],
-) -> Result<Vec<(String, Vec<String>)>, String> {
-    let mut chains: Vec<String> = Vec::new();
-    let mut known: HashSet<String> = HashSet::new();
-    for t in tokens {
-        if known.insert(t.chain.clone()) {
-            chains.push(t.chain.clone());
-        }
-    }
+) -> Result<Vec<(String, Vec<usize>)>, String> {
+    let known: HashMap<&str, usize> = chain_names
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.as_str(), i))
+        .collect();
 
-    let mut used: HashSet<String> = HashSet::new();
-    let mut entities: Vec<(String, Vec<String>)> = Vec::new();
+    let mut used = vec![false; chain_names.len()];
+    let mut entities: Vec<(String, Vec<usize>)> = Vec::new();
 
     for members in groups {
         let label = members.join("+");
@@ -377,7 +642,7 @@ fn resolve_groups(
         }
         let mut unknown: Vec<&str> = members
             .iter()
-            .filter(|m| !known.contains(m.as_str()))
+            .filter(|m| !known.contains_key(m.as_str()))
             .map(|s| s.as_str())
             .collect();
         if !unknown.is_empty() {
@@ -386,12 +651,12 @@ fn resolve_groups(
                 "Unknown chain(s) {} in group '{}'. Available chain IDs: {}. mmCIF uses label_asym_id; PDB uses author chain IDs.",
                 unknown.join(", "),
                 label,
-                chains.join(", ")
+                chain_names.join(", ")
             ));
         }
         let mut overlap: Vec<&str> = members
             .iter()
-            .filter(|m| used.contains(m.as_str()))
+            .filter(|m| used[known[m.as_str()]])
             .map(|s| s.as_str())
             .collect();
         if !overlap.is_empty() {
@@ -401,15 +666,18 @@ fn resolve_groups(
                 overlap.join(", ")
             ));
         }
+        let mut member_idxs = Vec::with_capacity(members.len());
         for m in members {
-            used.insert(m.clone());
+            let idx = known[m.as_str()];
+            used[idx] = true;
+            member_idxs.push(idx);
         }
-        entities.push((label, members.clone()));
+        entities.push((label, member_idxs));
     }
 
-    for c in chains {
-        if !used.contains(&c) {
-            entities.push((c.clone(), vec![c]));
+    for (idx, c) in chain_names.iter().enumerate() {
+        if !used[idx] {
+            entities.push((c.clone(), vec![idx]));
         }
     }
 
@@ -430,17 +698,22 @@ pub fn normalize_plddt(raw: &[f64]) -> Vec<f64> {
     }
 }
 
+struct LegacyContext {
+    coords: Vec<[f64; 3]>,
+    plddt: Vec<f64>,
+}
+
 struct EntityPairSpec<'a> {
     chn1: &'a str,
     chn2: &'a str,
     type1: &'a str,
     type2: &'a str,
-    mol1: String,
-    mol2: String,
+    mol1: &'a str,
+    mol2: &'a str,
     idx1: &'a [usize],
     idx2: &'a [usize],
-    contacts1: &'a HashSet<UnitKey>,
-    contacts2: &'a HashSet<UnitKey>,
+    contacts1: &'a [bool],
+    contacts2: &'a [bool],
     include_chain1: bool,
     include_chain2: bool,
     use_max_direction: bool,
@@ -453,7 +726,7 @@ struct EntityPairSpec<'a> {
 fn score_entity_pair(
     ctx: &ScoringContext<'_>,
     spec: &EntityPairSpec<'_>,
-    legacy_ctx: Option<&(Vec<f64>, Vec<f64>)>,
+    legacy_ctx: Option<&LegacyContext>,
 ) -> Result<Ipsae2PairScore, String> {
     let a = score_direction(
         ctx,
@@ -521,8 +794,8 @@ fn score_entity_pair(
         chn2: spec.chn2.to_string(),
         type1: spec.type1.to_string(),
         type2: spec.type2.to_string(),
-        mol1: spec.mol1.clone(),
-        mol2: spec.mol2.clone(),
+        mol1: spec.mol1.to_string(),
+        mol2: spec.mol2.to_string(),
         iptm,
         ipsae,
         ipsae12: a.score,
@@ -567,41 +840,123 @@ pub fn calculate_scores(
         ));
     }
 
+    // Assign compact chain_idx and unit_id once.
+    let mut chain_names: Vec<String> = Vec::new();
+    let mut chain_mol_types: Vec<MolType> = Vec::new();
+    let mut chain_to_idx: HashMap<&str, usize> = HashMap::new();
+    let mut unit_to_id: HashMap<&UnitKey, u32> = HashMap::with_capacity(n);
+    let mut compact_tokens = Vec::with_capacity(n);
+
+    for t in tokens {
+        let chain_idx = *chain_to_idx.entry(t.chain.as_str()).or_insert_with(|| {
+            let next = chain_names.len();
+            chain_names.push(t.chain.clone());
+            chain_mol_types.push(t.mol_type);
+            next
+        });
+        let next_uid = unit_to_id.len() as u32;
+        let unit_id = *unit_to_id.entry(&t.unit_key).or_insert(next_uid);
+        compact_tokens.push(CompactToken {
+            chain_idx,
+            unit_id,
+            mol_type: t.mol_type,
+            frame_valid: t.frame_valid,
+            coords: t.coords,
+            b_factor: t.b_factor,
+        });
+    }
+
+    // Build compact geometries in chain_idx order, mapping any extra unit_keys if present.
+    let mut n_units = unit_to_id.len();
+    let mut compact_geoms: Vec<Option<CompactGeometry>> = Vec::with_capacity(chain_names.len());
+    for chain_name in &chain_names {
+        if let Some(g) = geometries.get(chain_name) {
+            let mut uids = Vec::with_capacity(g.unit_ids.len());
+            for uk in &g.unit_ids {
+                let id = *unit_to_id.entry(uk).or_insert_with(|| {
+                    let next = n_units as u32;
+                    n_units += 1;
+                    next
+                });
+                uids.push(id);
+            }
+            compact_geoms.push(Some(CompactGeometry {
+                coords: g.coords.clone(),
+                unit_ids: uids,
+                lo: g.lo,
+                hi: g.hi,
+            }));
+        } else {
+            compact_geoms.push(None);
+        }
+    }
+
+    // Precompute molecule_label once per chain.
+    let chain_mol_labels: Vec<String> = chain_names
+        .iter()
+        .zip(chain_mol_types.iter())
+        .map(|(c, &mt)| molecule_label(tokens, c, mt))
+        .collect();
+
+    let format_token =
+        |idx: usize, include_chain: bool| format_align_token(&tokens[idx], include_chain);
+
+    let model = CompactModel {
+        tokens: &compact_tokens,
+        n_units,
+        chain_names: &chain_names,
+        chain_mol_types: &chain_mol_types,
+        chain_mol_labels: &chain_mol_labels,
+        geometries: &compact_geoms,
+    };
+
+    calculate_scores_compact(pae, n, &model, native, plddt, params, &format_token)
+}
+
+pub(crate) fn calculate_scores_compact(
+    pae: &[f64],
+    n: usize,
+    model: &CompactModel<'_>,
+    native: &NativeConfidences,
+    plddt: Option<&[f64]>,
+    params: &Ipsae2Params,
+    format_token: &(dyn Fn(usize, bool) -> String + Sync),
+) -> Result<Vec<Ipsae2PairScore>, String> {
+    let tokens = model.tokens;
+    let n_units = model.n_units;
+    let chain_names = model.chain_names;
+    let chain_mol_types = model.chain_mol_types;
+    let chain_mol_labels = model.chain_mol_labels;
+    let geometries = model.geometries;
+    if tokens.len() != n {
+        return Err(format!(
+            "PAE/token count mismatch: {} tokens vs {}x{} PAE",
+            tokens.len(),
+            n,
+            n
+        ));
+    }
+
     let ctx = ScoringContext {
         pae,
         n,
         tokens,
+        n_units,
         params,
+        format_token,
     };
 
-    let mut molecule_order: Vec<String> = Vec::new();
-    let mut molecule_type: HashMap<String, MolType> = HashMap::new();
-    for t in tokens {
-        if !molecule_type.contains_key(&t.chain) {
-            molecule_order.push(t.chain.clone());
-            molecule_type.insert(t.chain.clone(), t.mol_type);
-        }
+    let n_chains = chain_names.len();
+    let mut molecules: Vec<usize> = (0..n_chains).collect();
+    molecules.sort_by_key(|&c| chain_mol_types[c].order_rank());
+
+    let mut token_idxs: Vec<Vec<usize>> = vec![Vec::new(); n_chains];
+    for (i, t) in tokens.iter().enumerate() {
+        token_idxs[t.chain_idx].push(i);
     }
 
-    let mut molecules = molecule_order;
-    molecules.sort_by_key(|c| molecule_type[c].order_rank());
-
-    let token_idxs: HashMap<&str, Vec<usize>> = molecules
-        .iter()
-        .map(|c| {
-            let idxs: Vec<usize> = tokens
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.chain == *c)
-                .map(|(i, _)| i)
-                .collect();
-            (c.as_str(), idxs)
-        })
-        .collect();
-
-    let legacy_ctx: Option<(Vec<f64>, Vec<f64>)> = if params.include_legacy_metrics {
+    let legacy_ctx: Option<LegacyContext> = if params.include_legacy_metrics {
         let coords: Vec<[f64; 3]> = tokens.iter().map(|t| t.coords).collect();
-        let dist = compute_distance_matrix(&coords);
         let plddt_vec = match plddt {
             Some(p) if p.len() == n => normalize_plddt(p),
             _ => {
@@ -609,44 +964,68 @@ pub fn calculate_scores(
                 normalize_plddt(&bfacs)
             }
         };
-        Some((dist, plddt_vec))
+        Some(LegacyContext {
+            coords,
+            plddt: plddt_vec,
+        })
     } else {
         None
     };
 
-    let mut rows: Vec<Ipsae2PairScore> = Vec::new();
-
     // 1. Original single-chain pairs.
+    let mut candidate_pairs: Vec<(usize, usize, Vec<bool>, Vec<bool>)> = Vec::new();
+    let mut total_pair_work = 0usize;
+
     for ai in 0..molecules.len() {
         for bi in (ai + 1)..molecules.len() {
-            let chain1 = &molecules[ai];
-            let chain2 = &molecules[bi];
+            let c1_idx = molecules[ai];
+            let c2_idx = molecules[bi];
 
-            let (c1, c2) = match (geometries.get(chain1), geometries.get(chain2)) {
-                (Some(g1), Some(g2)) => contact_units(g1, g2, params.contact_cutoff),
-                _ => (HashSet::new(), HashSet::new()),
-            };
-            if (c1.is_empty() || c2.is_empty()) && !params.all_pairs {
-                continue;
-            }
-
-            let type1 = molecule_type[chain1];
-            let type2 = molecule_type[chain2];
+            let type1 = chain_mol_types[c1_idx];
+            let type2 = chain_mol_types[c2_idx];
             if type1 == MolType::Ion && type2 == MolType::Ion {
                 continue;
             }
 
+            let mut c1_contacts = vec![false; n_units];
+            let mut c2_contacts = vec![false; n_units];
+            let has_contact = match (&geometries[c1_idx], &geometries[c2_idx]) {
+                (Some(g1), Some(g2)) => mark_contact_unit_ids(
+                    g1,
+                    g2,
+                    params.contact_cutoff,
+                    &mut c1_contacts,
+                    &mut c2_contacts,
+                ),
+                _ => false,
+            };
+            if !has_contact && !params.all_pairs {
+                continue;
+            }
+
+            total_pair_work =
+                total_pair_work.saturating_add(token_idxs[c1_idx].len() * token_idxs[c2_idx].len());
+            candidate_pairs.push((c1_idx, c2_idx, c1_contacts, c2_contacts));
+        }
+    }
+
+    let score_single_pair =
+        |(c1_idx, c2_idx, c1_contacts, c2_contacts): &(usize, usize, Vec<bool>, Vec<bool>)| {
+            let chain1 = &chain_names[*c1_idx];
+            let chain2 = &chain_names[*c2_idx];
+            let type1 = chain_mol_types[*c1_idx];
+            let type2 = chain_mol_types[*c2_idx];
             let spec = EntityPairSpec {
                 chn1: chain1,
                 chn2: chain2,
                 type1: type1.as_str(),
                 type2: type2.as_str(),
-                mol1: molecule_label(tokens, chain1, type1),
-                mol2: molecule_label(tokens, chain2, type2),
-                idx1: &token_idxs[chain1.as_str()],
-                idx2: &token_idxs[chain2.as_str()],
-                contacts1: &c1,
-                contacts2: &c2,
+                mol1: &chain_mol_labels[*c1_idx],
+                mol2: &chain_mol_labels[*c2_idx],
+                idx1: &token_idxs[*c1_idx],
+                idx2: &token_idxs[*c2_idx],
+                contacts1: c1_contacts,
+                contacts2: c2_contacts,
                 include_chain1: false,
                 include_chain2: false,
                 use_max_direction: type1 == type2,
@@ -655,25 +1034,38 @@ pub fn calculate_scores(
                 is_protein_protein: type1 == MolType::Protein && type2 == MolType::Protein,
                 native_scores: native.lookup(chain1, chain2),
             };
-            rows.push(score_entity_pair(&ctx, &spec, legacy_ctx.as_ref())?);
-        }
-    }
+            score_entity_pair(&ctx, &spec, legacy_ctx.as_ref())
+        };
+
+    let mut rows: Vec<Ipsae2PairScore> =
+        if candidate_pairs.len() > 1 && total_pair_work >= IPSAE2_RAYON_WORK_THRESHOLD {
+            candidate_pairs
+                .par_iter()
+                .map(score_single_pair)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            candidate_pairs
+                .iter()
+                .map(score_single_pair)
+                .collect::<Result<Vec<_>, _>>()?
+        };
 
     // 2. Virtual molecule pairs (appended, preserving original single-chain rows).
-    // Matching DunbrackLab/IPSAE2 (scores.py), the no-ion/ion rule applies only to
-    // original single-chain pairs; composite virtual molecules may include any molecule types.
     if !params.groups.is_empty() {
-        let entities = resolve_groups(tokens, &params.groups)?;
+        let entities = resolve_groups_compact(chain_names, &params.groups)?;
         let n_groups = params.groups.len();
 
         let entity_idxs: Vec<Vec<usize>> = entities
             .iter()
             .map(|(_, members)| {
-                let member_set: HashSet<&str> = members.iter().map(|s| s.as_str()).collect();
+                let mut is_member = vec![false; n_chains];
+                for &m in members {
+                    is_member[m] = true;
+                }
                 tokens
                     .iter()
                     .enumerate()
-                    .filter(|(_, t)| member_set.contains(t.chain.as_str()))
+                    .filter(|(_, t)| is_member[t.chain_idx])
                     .map(|(i, _)| i)
                     .collect()
             })
@@ -684,7 +1076,7 @@ pub fn calculate_scores(
             .map(|(_, members)| {
                 members
                     .iter()
-                    .map(|c| molecule_type[c].as_str())
+                    .map(|&c| chain_mol_types[c].as_str())
                     .collect::<Vec<_>>()
                     .join("+")
             })
@@ -695,7 +1087,7 @@ pub fn calculate_scores(
             .map(|(_, members)| {
                 members
                     .iter()
-                    .map(|c| molecule_label(tokens, c, molecule_type[c]))
+                    .map(|&c| chain_mol_labels[c].as_str())
                     .collect::<Vec<_>>()
                     .join("+")
             })
@@ -709,8 +1101,29 @@ pub fn calculate_scores(
                 let (name1, m1) = &entities[ai];
                 let (name2, m2) = &entities[bi];
 
-                let (c1, c2) = virtual_molecule_contacts(geometries, m1, m2, params.contact_cutoff);
-                if (c1.is_empty() || c2.is_empty()) && !params.all_pairs {
+                let mut c1_contacts = vec![false; n_units];
+                let mut c2_contacts = vec![false; n_units];
+                let mut has_contact = false;
+                for &g1_idx in m1 {
+                    let Some(g1) = geometries[g1_idx].as_ref() else {
+                        continue;
+                    };
+                    for &g2_idx in m2 {
+                        let Some(g2) = geometries[g2_idx].as_ref() else {
+                            continue;
+                        };
+                        if mark_contact_unit_ids(
+                            g1,
+                            g2,
+                            params.contact_cutoff,
+                            &mut c1_contacts,
+                            &mut c2_contacts,
+                        ) {
+                            has_contact = true;
+                        }
+                    }
+                }
+                if !has_contact && !params.all_pairs {
                     continue;
                 }
 
@@ -719,23 +1132,23 @@ pub fn calculate_scores(
                     chn2: name2,
                     type1: &entity_type_labels[ai],
                     type2: &entity_type_labels[bi],
-                    mol1: entity_mol_labels[ai].clone(),
-                    mol2: entity_mol_labels[bi].clone(),
+                    mol1: &entity_mol_labels[ai],
+                    mol2: &entity_mol_labels[bi],
                     idx1: &entity_idxs[ai],
                     idx2: &entity_idxs[bi],
-                    contacts1: &c1,
-                    contacts2: &c2,
+                    contacts1: &c1_contacts,
+                    contacts2: &c2_contacts,
                     include_chain1: m1.len() > 1,
                     include_chain2: m2.len() > 1,
                     use_max_direction: true,
-                    t1_has_polymer: m1.iter().any(|c| {
-                        matches!(molecule_type[c], MolType::Protein | MolType::NucleicAcid)
+                    t1_has_polymer: m1.iter().any(|&c| {
+                        matches!(chain_mol_types[c], MolType::Protein | MolType::NucleicAcid)
                     }),
-                    t2_has_polymer: m2.iter().any(|c| {
-                        matches!(molecule_type[c], MolType::Protein | MolType::NucleicAcid)
+                    t2_has_polymer: m2.iter().any(|&c| {
+                        matches!(chain_mol_types[c], MolType::Protein | MolType::NucleicAcid)
                     }),
-                    is_protein_protein: m1.iter().all(|c| molecule_type[c] == MolType::Protein)
-                        && m2.iter().all(|c| molecule_type[c] == MolType::Protein),
+                    is_protein_protein: m1.iter().all(|&c| chain_mol_types[c] == MolType::Protein)
+                        && m2.iter().all(|&c| chain_mol_types[c] == MolType::Protein),
                     native_scores: (None, None, None),
                 };
                 rows.push(score_entity_pair(&ctx, &spec, legacy_ctx.as_ref())?);
@@ -760,9 +1173,9 @@ fn compute_optional_legacy(
     ctx: &ScoringContext<'_>,
     spec: &EntityPairSpec<'_>,
     ipsae_source: IpsaeSource,
-    legacy_ctx: Option<&(Vec<f64>, Vec<f64>)>,
+    legacy_ctx: Option<&LegacyContext>,
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
-    let Some((dist, plddt)) = legacy_ctx else {
+    let Some(legacy) = legacy_ctx else {
         return (None, None, None);
     };
 
@@ -772,11 +1185,11 @@ fn compute_optional_legacy(
     };
 
     let (pdockq, pdockq2) = if spec.is_protein_protein {
-        let (p1, p2) = compute_pdockq(
+        let (p1, p2) = compute_pdockq_from_coords(
             m1,
             m2,
-            dist,
-            plddt,
+            &legacy.coords,
+            &legacy.plddt,
             ctx.pae,
             ctx.n,
             ctx.params.pdockq_cutoff,

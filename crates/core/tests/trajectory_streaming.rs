@@ -250,3 +250,51 @@ fn dcd_read_all_packs_unit_cells_and_rejects_empty_trajectories() {
         ])
     );
 }
+
+#[test]
+fn mdcrd_stride_1_and_stride_gt_1_skip_frames_accurately_with_and_without_box() {
+    let dir = tempfile::tempdir().unwrap();
+    // 4 atoms = 12 values per frame (spans 2 lines: 10 + 2 values), testing line-skipping boundary
+    let frames: Vec<Vec<[f64; 3]>> = (0..7)
+        .map(|f| (0..4).map(|a| [(f * 10 + a) as f64, 1.5, 2.25]).collect())
+        .collect();
+    let boxes: Vec<[f64; 3]> = (0..7).map(|f| [30.0 + f as f64, 31.0, 32.0]).collect();
+
+    for (name, has_box) in [("nobox.mdcrd", false), ("withbox.mdcrd", true)] {
+        let path = dir.path().join(name);
+        common::write_mdcrd(&path, &frames, has_box.then_some(boxes.as_slice()));
+
+        let mut tr = TrajectoryReader::open(&path, TrajectoryFormat::Mdcrd { has_box }, 4).unwrap();
+
+        // stride == 1
+        let all: Vec<_> = tr
+            .frames(FrameRange::default())
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(all.len(), 7);
+        for (i, frame) in all.iter().enumerate() {
+            assert_eq!(frame.index, i);
+            assert_eq!(frame.positions, frames[i]);
+            assert_eq!(frame.box_lengths, has_box.then_some(boxes[i]));
+        }
+
+        // stride > 1 (triggers rewind + skip_frame without float parsing)
+        let strided: Vec<_> = tr
+            .frames(FrameRange {
+                start: 1,
+                end: Some(7),
+                stride: 3,
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(strided.len(), 2);
+        assert_eq!(strided[0].index, 1);
+        assert_eq!(strided[0].positions, frames[1]);
+        assert_eq!(strided[0].box_lengths, has_box.then_some(boxes[1]));
+        assert_eq!(strided[1].index, 4);
+        assert_eq!(strided[1].positions, frames[4]);
+        assert_eq!(strided[1].box_lengths, has_box.then_some(boxes[4]));
+    }
+}

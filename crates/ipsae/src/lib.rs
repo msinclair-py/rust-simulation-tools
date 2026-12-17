@@ -95,11 +95,5 @@ pub fn compute_ipsae_from_arrays(
         .map(|(chain, ty)| Ok((chain.clone(), ty.parse::<ChainType>()?)))
         .collect::<Result<_, String>>()?;
 
-    let structure = Structure {
-        coords: coords.to_vec(),
-        chains: chains.to_vec(),
-        chain_types: parsed_chain_types,
-    };
-
-    scoring::compute_ipsae_scores(&structure, plddt, pae, params)
+    scoring::compute_ipsae_scores_slices(coords, chains, &parsed_chain_types, plddt, pae, params)
 }

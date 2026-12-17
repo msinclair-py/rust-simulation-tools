@@ -8,7 +8,6 @@ mod session;
 pub use session::{FingerprintMode, FrameFingerprint, Session, SessionError};
 
 use rayon::prelude::*;
-use std::cell::RefCell;
 use std::fmt;
 
 use crate::units::COULOMB_KCAL_ANGSTROM;
@@ -19,6 +18,19 @@ const ELEMENTARY_CHARGE: f64 = 1.0; // in e
 const EPSILON_SOLVENT: f64 = 80.0;
 const CUTOFF_DISTANCE: f64 = 10.0; // Å
 const CUTOFF_SQUARED: f64 = CUTOFF_DISTANCE * CUTOFF_DISTANCE;
+
+/// Minimum residue count and pair work (`resmap_atoms * binder_atoms`) before dispatching to Rayon.
+const FINGERPRINT_RAYON_MIN_RESIDUES: usize = 32;
+const FINGERPRINT_RAYON_WORK_THRESHOLD: usize = 50_000;
+/// Maximum flat CSR cell count before falling back to direct scan.
+const MAX_CSR_CELLS: usize = 262_144;
+
+/// Compile-time reaction field electrostatic parameters for `CUTOFF_DISTANCE` and `EPSILON_SOLVENT`.
+const RF_KRF: f64 = (1.0 / (CUTOFF_DISTANCE * CUTOFF_DISTANCE * CUTOFF_DISTANCE))
+    * ((EPSILON_SOLVENT - 1.0) / (2.0 * EPSILON_SOLVENT + 1.0));
+const RF_CRF: f64 =
+    (1.0 / CUTOFF_DISTANCE) * ((3.0 * EPSILON_SOLVENT) / (2.0 * EPSILON_SOLVENT + 1.0));
+const COULOMB_Q_SCALE: f64 = COULOMB_KCAL_ANGSTROM * ELEMENTARY_CHARGE * ELEMENTARY_CHARGE;
 
 /// Why [`compute_fingerprints`] rejected its inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,390 +96,281 @@ impl fmt::Display for FingerprintError {
 
 impl std::error::Error for FingerprintError {}
 
-/// Reaction field parameters for electrostatic calculations.
-#[derive(Debug, Clone, Copy)]
-struct ReactionFieldParams {
-    krf: f64,
-    crf: f64,
-}
-
-impl Default for ReactionFieldParams {
-    fn default() -> Self {
-        Self::new(CUTOFF_DISTANCE, EPSILON_SOLVENT)
-    }
-}
-
-impl ReactionFieldParams {
-    /// Create new reaction field parameters.
-    ///
-    /// # Arguments
-    /// * `cutoff` - Cutoff distance in Å
-    /// * `epsilon_solvent` - Solvent dielectric constant
-    pub fn new(cutoff: f64, epsilon_solvent: f64) -> Self {
-        let cutoff_cubed = cutoff * cutoff * cutoff;
-        let krf = (1.0 / cutoff_cubed) * ((epsilon_solvent - 1.0) / (2.0 * epsilon_solvent + 1.0));
-        let crf = (1.0 / cutoff) * ((3.0 * epsilon_solvent) / (2.0 * epsilon_solvent + 1.0));
-
-        ReactionFieldParams { krf, crf }
-    }
-
-    /// Compute reaction field electrostatic energy between two charges.
-    ///
-    /// # Arguments
-    /// * `qi` - Charge of particle i in elementary charges
-    /// * `qj` - Charge of particle j in elementary charges
-    /// * `r_squared` - Squared distance between particles in Å²
-    ///
-    /// # Returns
-    /// Electrostatic energy in kcal/mol
-    #[inline]
-    pub fn compute_rf_energy(&self, qi: f64, qj: f64, r_squared: f64) -> f64 {
-        if r_squared > CUTOFF_SQUARED {
-            return 0.0;
-        }
-
-        let r = r_squared.sqrt();
-        let charge_product = qi * qj * ELEMENTARY_CHARGE * ELEMENTARY_CHARGE;
-
-        COULOMB_KCAL_ANGSTROM * charge_product * ((1.0 / r) + self.krf * r_squared - self.crf)
-    }
-}
-
-thread_local! {
-    /// Thread-local reaction field parameters.
-    static RF_PARAMS: RefCell<ReactionFieldParams> = RefCell::new(ReactionFieldParams::default());
-
-    /// Thread-local buffer for neighbor searches to avoid allocations.
-    static NEIGHBOR_BUFFER: RefCell<Vec<usize>> = RefCell::new(Vec::with_capacity(256));
-}
-
-/// Cell list data structure for efficient neighbor searching.
-#[derive(Debug)]
-struct CellList {
-    cell_size: f64,
+/// Flat CSR 3D cell list for neighbor searching over partner atoms.
+///
+/// Stores global atom indices directly in a contiguous `entries` buffer with
+/// `offsets[cell..cell+1]` slicing each cell, avoiding per-cell `Vec` allocations.
+/// Supports in-place [`CsrCellList::rebuild`] to reuse backing buffers across frames.
+#[derive(Debug, Default)]
+pub(crate) struct CsrCellList {
+    inv_cell_size: f64,
     nx: usize,
     ny: usize,
     nz: usize,
-    cells: Vec<Vec<usize>>,
     min_coords: [f64; 3],
+    max_coords: [f64; 3],
+    /// `true` when using the CSR grid in `offsets`; `false` when falling back to direct scan of `entries`.
+    use_grid: bool,
+    offsets: Vec<u32>,
+    cursor: Vec<u32>,
+    entries: Vec<usize>,
 }
 
-impl CellList {
-    /// Create a new cell list from positions.
-    ///
-    /// # Arguments
-    /// * `positions` - Particle positions as `[x, y, z]` coordinates in Å
-    /// * `cell_size` - Size of each cell in Å (typically cutoff distance)
-    pub fn new(positions: &[[f64; 3]], cell_size: f64) -> Self {
-        if positions.is_empty() {
-            return Self {
-                cell_size,
-                nx: 1,
-                ny: 1,
-                nz: 1,
-                cells: vec![Vec::new()],
-                min_coords: [0.0; 3],
-            };
+impl CsrCellList {
+    #[cfg(test)]
+    pub(crate) fn build(positions: &[[f64; 3]], partner_indices: &[usize], cell_size: f64) -> Self {
+        let mut list = Self::default();
+        list.rebuild(positions, partner_indices, cell_size);
+        list
+    }
+
+    pub(crate) fn rebuild(
+        &mut self,
+        positions: &[[f64; 3]],
+        partner_indices: &[usize],
+        cell_size: f64,
+    ) {
+        self.inv_cell_size = 1.0 / cell_size;
+        if partner_indices.is_empty() {
+            self.nx = 1;
+            self.ny = 1;
+            self.nz = 1;
+            self.min_coords = [0.0; 3];
+            self.max_coords = [0.0; 3];
+            self.use_grid = true;
+            self.offsets.clear();
+            self.offsets.resize(2, 0);
+            self.entries.clear();
+            return;
         }
 
-        // Find bounding box
-        let mut min_coords = positions[0];
-        let mut max_coords = positions[0];
-
-        for pos in positions.iter() {
+        let first = positions[partner_indices[0]];
+        let mut min_coords = first;
+        let mut max_coords = first;
+        for &idx in &partner_indices[1..] {
+            let pos = positions[idx];
             for dim in 0..3 {
-                min_coords[dim] = min_coords[dim].min(pos[dim]);
-                max_coords[dim] = max_coords[dim].max(pos[dim]);
+                if pos[dim] < min_coords[dim] {
+                    min_coords[dim] = pos[dim];
+                }
+                if pos[dim] > max_coords[dim] {
+                    max_coords[dim] = pos[dim];
+                }
             }
         }
 
-        // Calculate grid dimensions
-        let nx = ((max_coords[0] - min_coords[0]) / cell_size).ceil() as usize + 1;
-        let ny = ((max_coords[1] - min_coords[1]) / cell_size).ceil() as usize + 1;
-        let nz = ((max_coords[2] - min_coords[2]) / cell_size).ceil() as usize + 1;
+        let inv_cell_size = self.inv_cell_size;
+        let nx = ((max_coords[0] - min_coords[0]) * inv_cell_size).ceil() as usize + 1;
+        let ny = ((max_coords[1] - min_coords[1]) * inv_cell_size).ceil() as usize + 1;
+        let nz = ((max_coords[2] - min_coords[2]) * inv_cell_size).ceil() as usize + 1;
+        let total_cells = nx.saturating_mul(ny).saturating_mul(nz);
 
-        let total_cells = nx * ny * nz;
-        let mut cells = vec![Vec::new(); total_cells];
+        self.nx = nx;
+        self.ny = ny;
+        self.nz = nz;
+        self.min_coords = min_coords;
+        self.max_coords = max_coords;
 
-        // Assign particles to cells
-        for (idx, pos) in positions.iter().enumerate() {
-            let cell_idx = Self::position_to_cell_index(pos, &min_coords, cell_size, nx, ny, nz);
-            cells[cell_idx].push(idx);
+        if total_cells > MAX_CSR_CELLS {
+            self.use_grid = false;
+            self.entries.clear();
+            self.entries.extend_from_slice(partner_indices);
+            return;
         }
 
-        Self {
-            cell_size,
-            nx,
-            ny,
-            nz,
-            cells,
-            min_coords,
+        self.use_grid = true;
+        self.offsets.clear();
+        self.offsets.resize(total_cells + 1, 0);
+        for &idx in partner_indices {
+            let cell = Self::cell_index(&positions[idx], &min_coords, inv_cell_size, nx, ny, nz);
+            self.offsets[cell + 1] += 1;
+        }
+        for c in 1..=total_cells {
+            self.offsets[c] += self.offsets[c - 1];
+        }
+
+        self.cursor.clear();
+        self.cursor.extend_from_slice(&self.offsets[..total_cells]);
+        self.entries.resize(partner_indices.len(), 0);
+        for &idx in partner_indices {
+            let cell = Self::cell_index(&positions[idx], &min_coords, inv_cell_size, nx, ny, nz);
+            let dst = self.cursor[cell] as usize;
+            self.entries[dst] = idx;
+            self.cursor[cell] += 1;
         }
     }
 
-    /// Convert position to cell index.
     #[inline]
-    fn position_to_cell_index(
+    fn cell_index(
         pos: &[f64; 3],
         min_coords: &[f64; 3],
-        cell_size: f64,
+        inv_cell_size: f64,
         nx: usize,
         ny: usize,
         nz: usize,
     ) -> usize {
-        let ix = ((pos[0] - min_coords[0]) / cell_size) as usize;
-        let iy = ((pos[1] - min_coords[1]) / cell_size) as usize;
-        let iz = ((pos[2] - min_coords[2]) / cell_size) as usize;
+        let ix = (((pos[0] - min_coords[0]) * inv_cell_size) as usize).min(nx - 1);
+        let iy = (((pos[1] - min_coords[1]) * inv_cell_size) as usize).min(ny - 1);
+        let iz = (((pos[2] - min_coords[2]) * inv_cell_size) as usize).min(nz - 1);
+        (iz * ny + iy) * nx + ix
+    }
+}
 
-        let ix = ix.min(nx - 1);
-        let iy = iy.min(ny - 1);
-        let iz = iz.min(nz - 1);
+/// Borrowed per-atom coordinates and force-field parameters for fingerprint evaluation.
+pub(crate) struct AtomParams<'a> {
+    pub positions: &'a [[f64; 3]],
+    pub charges: &'a [f64],
+    pub sigmas: &'a [f64],
+    pub sqrt_eps: &'a [f64],
+}
 
-        ix + iy * nx + iz * nx * ny
+/// Accumulate interaction energy between a single residue's atoms and the partner cell list.
+///
+/// Fuses the 27-cell neighbor traversal directly into the LJ + reaction-field energy loop,
+/// reading `positions`, `charges`, `sigmas`, and precomputed `sqrt_eps` by global atom index.
+fn compute_residue_energy_direct(
+    res_atoms: &[usize],
+    atoms: &AtomParams<'_>,
+    cell_list: &CsrCellList,
+) -> (f64, f64) {
+    if cell_list.entries.is_empty() {
+        return (0.0, 0.0);
     }
 
-    /// Find neighbors within cutoff distance of a position.
-    ///
-    /// # Arguments
-    /// * `pos` - Query position
-    /// * `positions` - All particle positions
-    /// * `cutoff_squared` - Squared cutoff distance
-    /// * `neighbors` - Output buffer for neighbor indices
-    pub fn find_neighbors(
-        &self,
-        pos: &[f64; 3],
-        positions: &[[f64; 3]],
-        cutoff_squared: f64,
-        neighbors: &mut Vec<usize>,
-    ) {
-        neighbors.clear();
+    let positions = atoms.positions;
+    let charges = atoms.charges;
+    let sigmas = atoms.sigmas;
+    let sqrt_eps = atoms.sqrt_eps;
 
-        // Get cell coordinates for query position (clamp to grid bounds for
-        // queries outside the bounding box that may still be within cutoff)
-        let ix = ((pos[0] - self.min_coords[0]) / self.cell_size) as isize;
-        let iy = ((pos[1] - self.min_coords[1]) / self.cell_size) as isize;
-        let iz = ((pos[2] - self.min_coords[2]) / self.cell_size) as isize;
+    let mut total_vdw = 0.0_f64;
+    let mut total_elec = 0.0_f64;
 
-        let ix = ix.clamp(0, self.nx as isize - 1);
-        let iy = iy.clamp(0, self.ny as isize - 1);
-        let iz = iz.clamp(0, self.nz as isize - 1);
+    let min_c = cell_list.min_coords;
+    let max_c = cell_list.max_coords;
+    let inv_cs = cell_list.inv_cell_size;
+    let nx = cell_list.nx;
+    let ny = cell_list.ny;
+    let nz = cell_list.nz;
+    let nxi = nx as isize;
+    let nyi = ny as isize;
+    let nzi = nz as isize;
 
-        // Search neighboring cells
-        for dz in -1..=1 {
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    let cx = ix + dx;
-                    let cy = iy + dy;
-                    let cz = iz + dz;
+    for &i in res_atoms {
+        let pos_i = positions[i];
+        // Quick AABB rejection against partner bounding box expanded by CUTOFF_DISTANCE.
+        if pos_i[0] < min_c[0] - CUTOFF_DISTANCE
+            || pos_i[0] > max_c[0] + CUTOFF_DISTANCE
+            || pos_i[1] < min_c[1] - CUTOFF_DISTANCE
+            || pos_i[1] > max_c[1] + CUTOFF_DISTANCE
+            || pos_i[2] < min_c[2] - CUTOFF_DISTANCE
+            || pos_i[2] > max_c[2] + CUTOFF_DISTANCE
+        {
+            continue;
+        }
 
-                    // Check bounds
-                    if cx < 0 || cy < 0 || cz < 0 {
-                        continue;
-                    }
-                    if cx >= self.nx as isize || cy >= self.ny as isize || cz >= self.nz as isize {
-                        continue;
-                    }
+        let qi_scaled = COULOMB_Q_SCALE * charges[i];
+        let sigma_i = sigmas[i];
+        let sqrt_eps_i = sqrt_eps[i];
 
-                    let cell_idx =
-                        cx as usize + cy as usize * self.nx + cz as usize * self.nx * self.ny;
+        if cell_list.use_grid {
+            let offsets = &cell_list.offsets;
+            let ix = (((pos_i[0] - min_c[0]) * inv_cs).floor() as isize).clamp(0, nxi - 1);
+            let iy = (((pos_i[1] - min_c[1]) * inv_cs).floor() as isize).clamp(0, nyi - 1);
+            let iz = (((pos_i[2] - min_c[2]) * inv_cs).floor() as isize).clamp(0, nzi - 1);
 
-                    // Check all particles in this cell
-                    for &particle_idx in &self.cells[cell_idx] {
-                        let r_sq = distance_squared(pos, &positions[particle_idx]);
-                        if r_sq <= cutoff_squared {
-                            neighbors.push(particle_idx);
+            let x0 = (ix - 1).max(0) as usize;
+            let x1 = (ix + 1).min(nxi - 1) as usize;
+            let y0 = (iy - 1).max(0) as usize;
+            let y1 = (iy + 1).min(nyi - 1) as usize;
+            let z0 = (iz - 1).max(0) as usize;
+            let z1 = (iz + 1).min(nzi - 1) as usize;
+
+            for cz in z0..=z1 {
+                let z_base = cz * ny;
+                for cy in y0..=y1 {
+                    let yz_base = (z_base + cy) * nx;
+                    let start = offsets[yz_base + x0] as usize;
+                    let end = offsets[yz_base + x1 + 1] as usize;
+                    for &j in &cell_list.entries[start..end] {
+                        let r_sq = distance_squared(&pos_i, &positions[j]);
+                        if r_sq > CUTOFF_SQUARED {
+                            continue;
+                        }
+                        let inv_r = 1.0 / r_sq.sqrt();
+                        total_elec += qi_scaled * charges[j] * (inv_r + RF_KRF * r_sq - RF_CRF);
+
+                        let eps_ij = sqrt_eps_i * sqrt_eps[j];
+                        if eps_ij > 0.0 {
+                            let sigma = (sigma_i + sigmas[j]) * 0.5;
+                            let ratio_sq = (sigma * sigma) / r_sq;
+                            let ratio_6 = ratio_sq * ratio_sq * ratio_sq;
+                            total_vdw += 4.0 * eps_ij * (ratio_6 * ratio_6 - ratio_6);
                         }
                     }
                 }
             }
-        }
-    }
-}
+        } else {
+            for &j in &cell_list.entries {
+                let r_sq = distance_squared(&pos_i, &positions[j]);
+                if r_sq > CUTOFF_SQUARED {
+                    continue;
+                }
+                let inv_r = 1.0 / r_sq.sqrt();
+                total_elec += qi_scaled * charges[j] * (inv_r + RF_KRF * r_sq - RF_CRF);
 
-/// Data for partner molecules/residues.
-#[derive(Debug, Clone)]
-struct PartnerData {
-    positions: Vec<[f64; 3]>,
-    charges: Vec<f64>,
-    sigmas: Vec<f64>,
-    epsilons: Vec<f64>,
-}
-
-impl PartnerData {
-    /// Create new partner data from slices.
-    ///
-    /// # Arguments
-    /// * `all_positions` - All particle positions
-    /// * `all_charges` - All particle charges
-    /// * `all_sigmas` - All particle LJ sigma parameters
-    /// * `all_epsilons` - All particle LJ epsilon parameters
-    /// * `partner_indices` - Indices of particles belonging to partner
-    pub fn new(
-        all_positions: &[[f64; 3]],
-        all_charges: &[f64],
-        all_sigmas: &[f64],
-        all_epsilons: &[f64],
-        partner_indices: &[usize],
-    ) -> Self {
-        let positions: Vec<[f64; 3]> = partner_indices
-            .iter()
-            .map(|&idx| all_positions[idx])
-            .collect();
-
-        let charges: Vec<f64> = partner_indices
-            .iter()
-            .map(|&idx| all_charges[idx])
-            .collect();
-
-        let sigmas: Vec<f64> = partner_indices.iter().map(|&idx| all_sigmas[idx]).collect();
-
-        let epsilons: Vec<f64> = partner_indices
-            .iter()
-            .map(|&idx| all_epsilons[idx])
-            .collect();
-
-        Self {
-            positions,
-            charges,
-            sigmas,
-            epsilons,
-        }
-    }
-}
-
-/// Data for a single residue.
-#[derive(Debug, Clone)]
-struct ResidueData {
-    positions: Vec<[f64; 3]>,
-    charges: Vec<f64>,
-    sigmas: Vec<f64>,
-    epsilons: Vec<f64>,
-}
-
-impl ResidueData {
-    /// Create residue data from global atom indices.
-    fn from_global_indices(
-        positions: &[[f64; 3]],
-        charges: &[f64],
-        sigmas: &[f64],
-        epsilons: &[f64],
-        atom_indices: &[usize],
-    ) -> Self {
-        let mut res_positions = Vec::with_capacity(atom_indices.len());
-        let mut res_charges = Vec::with_capacity(atom_indices.len());
-        let mut res_sigmas = Vec::with_capacity(atom_indices.len());
-        let mut res_epsilons = Vec::with_capacity(atom_indices.len());
-
-        for &idx in atom_indices {
-            res_positions.push(positions[idx]);
-            res_charges.push(charges[idx]);
-            res_sigmas.push(sigmas[idx]);
-            res_epsilons.push(epsilons[idx]);
-        }
-
-        Self {
-            positions: res_positions,
-            charges: res_charges,
-            sigmas: res_sigmas,
-            epsilons: res_epsilons,
-        }
-    }
-}
-
-/// Compute interaction energy between a residue and partner.
-///
-/// # Returns
-/// Tuple of `(van_der_waals_energy, electrostatic_energy)` in kcal/mol
-fn compute_residue_energy(
-    residue: &ResidueData,
-    partner: &PartnerData,
-    partner_cell_list: &CellList,
-) -> (f64, f64) {
-    let mut total_vdw = 0.0;
-    let mut total_elec = 0.0;
-
-    RF_PARAMS.with(|params| {
-        let rf_params = params.borrow();
-
-        NEIGHBOR_BUFFER.with(|buffer| {
-            let mut neighbors = buffer.borrow_mut();
-
-            for (i, pos_i) in residue.positions.iter().enumerate() {
-                let qi = residue.charges[i];
-                let sigma_i = residue.sigmas[i];
-                let epsilon_i = residue.epsilons[i];
-
-                // Find neighbors using cell list
-                partner_cell_list.find_neighbors(
-                    pos_i,
-                    &partner.positions,
-                    CUTOFF_SQUARED,
-                    &mut neighbors,
-                );
-
-                for &j in neighbors.iter() {
-                    let qj = partner.charges[j];
-                    let sigma_j = partner.sigmas[j];
-                    let epsilon_j = partner.epsilons[j];
-
-                    let r_sq = distance_squared(pos_i, &partner.positions[j]);
-
-                    if r_sq > CUTOFF_SQUARED {
-                        continue;
-                    }
-
-                    // Electrostatic energy (reaction field)
-                    let elec_energy = rf_params.compute_rf_energy(qi, qj, r_sq);
-                    total_elec += elec_energy;
-
-                    // Van der Waals energy (Lennard-Jones)
-                    if epsilon_i > 0.0 && epsilon_j > 0.0 {
-                        let sigma = (sigma_i + sigma_j) * 0.5;
-                        let epsilon = (epsilon_i * epsilon_j).sqrt();
-
-                        let sigma_sq = sigma * sigma;
-                        let ratio_sq = sigma_sq / r_sq;
-                        let ratio_6 = ratio_sq * ratio_sq * ratio_sq;
-                        let ratio_12 = ratio_6 * ratio_6;
-
-                        let vdw_energy = 4.0 * epsilon * (ratio_12 - ratio_6);
-                        total_vdw += vdw_energy;
-                    }
+                let eps_ij = sqrt_eps_i * sqrt_eps[j];
+                if eps_ij > 0.0 {
+                    let sigma = (sigma_i + sigmas[j]) * 0.5;
+                    let ratio_sq = (sigma * sigma) / r_sq;
+                    let ratio_6 = ratio_sq * ratio_sq * ratio_sq;
+                    total_vdw += 4.0 * eps_ij * (ratio_6 * ratio_6 - ratio_6);
                 }
             }
-        });
-    });
+        }
+    }
 
     (total_vdw, total_elec)
 }
 
-/// Compute fingerprints (per-residue energies) from residue and partner data.
-///
-/// # Returns
-/// Tuple of `(vdw_energies, electrostatic_energies)` vectors in kcal/mol
-fn compute_fingerprints_from_residues(
-    residues: &[ResidueData],
-    partner: &PartnerData,
+/// Internal entry point accepting precomputed `sqrt_eps` and a reusable `CsrCellList`.
+pub(crate) fn compute_fingerprints_precomputed(
+    atoms: &AtomParams<'_>,
+    resmap_indices: &[usize],
+    resmap_offsets: &[usize],
+    binder_indices: &[usize],
+    cell_list: &mut CsrCellList,
 ) -> (Vec<f64>, Vec<f64>) {
-    // Build cell list for partner
-    let partner_cell_list = CellList::new(&partner.positions, CUTOFF_DISTANCE);
+    let n_res = resmap_offsets.len() - 1;
+    cell_list.rebuild(atoms.positions, binder_indices, CUTOFF_DISTANCE);
+    let cell_list: &CsrCellList = cell_list;
+    let work = resmap_indices.len().saturating_mul(binder_indices.len());
 
-    // Compute energies in parallel
-    let results: Vec<(f64, f64)> = residues
-        .par_iter()
-        .map(|residue| compute_residue_energy(residue, partner, &partner_cell_list))
-        .collect();
-
-    // Separate into vdw and electrostatic vectors
-    let mut vdw_energies = Vec::with_capacity(results.len());
-    let mut elec_energies = Vec::with_capacity(results.len());
-
-    for (vdw, elec) in results {
-        vdw_energies.push(vdw);
-        elec_energies.push(elec);
+    if n_res >= FINGERPRINT_RAYON_MIN_RESIDUES && work >= FINGERPRINT_RAYON_WORK_THRESHOLD {
+        let results: Vec<(f64, f64)> = (0..n_res)
+            .into_par_iter()
+            .map(|r| {
+                let res_atoms = &resmap_indices[resmap_offsets[r]..resmap_offsets[r + 1]];
+                compute_residue_energy_direct(res_atoms, atoms, cell_list)
+            })
+            .collect();
+        let mut vdw = Vec::with_capacity(n_res);
+        let mut elec = Vec::with_capacity(n_res);
+        for (v, e) in results {
+            vdw.push(v);
+            elec.push(e);
+        }
+        (vdw, elec)
+    } else {
+        let mut vdw = Vec::with_capacity(n_res);
+        let mut elec = Vec::with_capacity(n_res);
+        for r in 0..n_res {
+            let res_atoms = &resmap_indices[resmap_offsets[r]..resmap_offsets[r + 1]];
+            let (v, e) = compute_residue_energy_direct(res_atoms, atoms, cell_list);
+            vdw.push(v);
+            elec.push(e);
+        }
+        (vdw, elec)
     }
-
-    (vdw_energies, elec_energies)
 }
 
 /// Compute per-residue `(vdw, elec)` interaction fingerprints in kcal/mol.
@@ -547,22 +450,25 @@ pub fn compute_fingerprints(
         }
     }
 
-    let residues: Vec<ResidueData> = resmap_offsets
-        .windows(2)
-        .map(|w| {
-            ResidueData::from_global_indices(
-                positions,
-                charges,
-                sigmas,
-                epsilons,
-                &resmap_indices[w[0]..w[1]],
-            )
-        })
+    let sqrt_eps: Vec<f64> = epsilons
+        .iter()
+        .map(|&e| if e > 0.0 { e.sqrt() } else { 0.0 })
         .collect();
 
-    let partner = PartnerData::new(positions, charges, sigmas, epsilons, binder_indices);
-
-    Ok(compute_fingerprints_from_residues(&residues, &partner))
+    let atoms = AtomParams {
+        positions,
+        charges,
+        sigmas,
+        sqrt_eps: &sqrt_eps,
+    };
+    let mut cell_list = CsrCellList::default();
+    Ok(compute_fingerprints_precomputed(
+        &atoms,
+        resmap_indices,
+        resmap_offsets,
+        binder_indices,
+        &mut cell_list,
+    ))
 }
 
 #[cfg(test)]
@@ -570,117 +476,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_reaction_field_params() {
-        let rf = ReactionFieldParams::new(10.0, 80.0);
-        assert!(rf.krf > 0.0);
-        assert!(rf.crf > 0.0);
+    fn test_reaction_field_constants() {
+        const { assert!(RF_KRF > 0.0) };
+        const { assert!(RF_CRF > 0.0) };
     }
 
     #[test]
-    fn test_rf_energy_beyond_cutoff() {
-        let rf = ReactionFieldParams::default();
-        let energy = rf.compute_rf_energy(1.0, 1.0, CUTOFF_SQUARED + 1.0);
-        assert_eq!(energy, 0.0);
-    }
-
-    #[test]
-    fn test_cell_list_creation() {
+    fn test_csr_cell_list_creation() {
         let positions = vec![[0.0, 0.0, 0.0], [5.0, 5.0, 5.0], [10.0, 10.0, 10.0]];
-
-        let cell_list = CellList::new(&positions, 10.0);
+        let indices = [0, 1, 2];
+        let cell_list = CsrCellList::build(&positions, &indices, 10.0);
         assert!(cell_list.nx > 0);
         assert!(cell_list.ny > 0);
         assert!(cell_list.nz > 0);
+        assert_eq!(cell_list.entries.len(), 3);
     }
 
     #[test]
-    #[allow(clippy::len_zero)]
-    fn test_cell_list_find_neighbors() {
-        let positions = vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [20.0, 0.0, 0.0]];
-
-        let cell_list = CellList::new(&positions, 10.0);
-        let mut neighbors = Vec::new();
-
-        cell_list.find_neighbors(&positions[0], &positions, 100.0, &mut neighbors);
-
-        // Should find itself and the particle at 5.0 Å
-        assert_eq!(neighbors.len(), 2);
-    }
-
-    #[test]
-    fn test_partner_data_creation() {
-        let positions = vec![[0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [20.0, 20.0, 20.0]];
-        let charges = vec![1.0, -1.0, 0.5];
+    fn test_compute_fingerprints_direct() {
+        let positions = vec![[0.0, 0.0, 0.0], [50.0, 50.0, 50.0], [5.0, 0.0, 0.0]];
+        let charges = vec![1.0, 1.0, -1.0];
         let sigmas = vec![3.0, 3.0, 3.0];
         let epsilons = vec![0.12, 0.12, 0.12];
-        let indices = vec![0, 2];
+        let resmap_indices = [0, 1];
+        let resmap_offsets = [0, 1, 2];
+        let binder_indices = [2];
 
-        let partner = PartnerData::new(&positions, &charges, &sigmas, &epsilons, &indices);
-
-        assert_eq!(partner.positions.len(), 2);
-        assert_eq!(partner.charges[0], 1.0);
-        assert_eq!(partner.charges[1], 0.5);
-    }
-
-    #[test]
-    fn test_compute_residue_energy() {
-        let residue = ResidueData {
-            positions: vec![[0.0, 0.0, 0.0]],
-            charges: vec![1.0],
-            sigmas: vec![3.0],
-            epsilons: vec![0.12],
-        };
-
-        let partner = PartnerData {
-            positions: vec![[5.0, 0.0, 0.0]],
-            charges: vec![-1.0],
-            sigmas: vec![3.0],
-            epsilons: vec![0.12],
-        };
-
-        let cell_list = CellList::new(&partner.positions, CUTOFF_DISTANCE);
-        let (vdw, elec) = compute_residue_energy(&residue, &partner, &cell_list);
-
-        // Should have negative electrostatic energy (opposite charges)
-        assert!(elec < 0.0);
-        // Should have some vdw interaction
-        assert!(vdw.abs() > 0.0);
-    }
-
-    #[test]
-    fn test_compute_fingerprints() {
-        let residues = vec![
-            ResidueData {
-                positions: vec![[0.0, 0.0, 0.0]],
-                charges: vec![1.0],
-                sigmas: vec![3.0],
-                epsilons: vec![0.12],
-            },
-            ResidueData {
-                positions: vec![[50.0, 50.0, 50.0]], // Far away (> 10 Å), no interaction
-                charges: vec![1.0],
-                sigmas: vec![3.0],
-                epsilons: vec![0.12],
-            },
-        ];
-
-        let partner = PartnerData {
-            positions: vec![[5.0, 0.0, 0.0]],
-            charges: vec![-1.0],
-            sigmas: vec![3.0],
-            epsilons: vec![0.12],
-        };
-
-        let (vdw, elec) = compute_fingerprints_from_residues(&residues, &partner);
+        let (vdw, elec) = compute_fingerprints(
+            &positions,
+            &charges,
+            &sigmas,
+            &epsilons,
+            &resmap_indices,
+            &resmap_offsets,
+            &binder_indices,
+        )
+        .unwrap();
 
         assert_eq!(vdw.len(), 2);
         assert_eq!(elec.len(), 2);
-
-        // First residue should have interactions
         assert!(vdw[0].abs() > 0.0);
-        assert!(elec[0].abs() > 0.0);
-
-        // Second residue should have no interactions (too far)
+        assert!(elec[0] < 0.0);
         assert_eq!(vdw[1], 0.0);
         assert_eq!(elec[1], 0.0);
     }
@@ -688,10 +524,11 @@ mod tests {
     #[test]
     fn test_empty_cell_list() {
         let positions: Vec<[f64; 3]> = vec![];
-        let cell_list = CellList::new(&positions, 10.0);
+        let cell_list = CsrCellList::build(&positions, &[], 10.0);
 
         assert_eq!(cell_list.nx, 1);
         assert_eq!(cell_list.ny, 1);
         assert_eq!(cell_list.nz, 1);
+        assert!(cell_list.entries.is_empty());
     }
 }

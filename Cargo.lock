@@ -1547,6 +1547,7 @@ dependencies = [
  "flate2",
  "rayon",
  "rst-core",
+ "serde",
  "serde_json",
  "tempfile",
  "zip",

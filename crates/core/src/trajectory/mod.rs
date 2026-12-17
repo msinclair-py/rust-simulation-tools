@@ -232,9 +232,9 @@ impl Iterator for TrajectoryFrames<'_> {
                     }
                 }
                 while reader.current_frame() < *next_target {
-                    match reader.read_frame() {
-                        Ok(Some(_)) => {}
-                        Ok(None) => return None,
+                    match reader.skip_frame() {
+                        Ok(true) => {}
+                        Ok(false) => return None,
                         Err(e) => return Some(Err(e)),
                     }
                 }

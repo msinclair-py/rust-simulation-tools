@@ -4,7 +4,8 @@
 //! little- and big-endian encodings, including IEEE-754 `float16` (`f2`).
 
 use std::collections::HashMap;
-use std::io::{Cursor, Read};
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 
 use zip::ZipArchive;
@@ -39,6 +40,15 @@ impl NpyArray {
     pub fn as_f64_vec(&self) -> Result<Vec<f64>, String> {
         match &self.data {
             NpyData::Float(v) => Ok(v.clone()),
+            NpyData::Bool(v) => Ok(v.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect()),
+            NpyData::Strings(_) => Err("Expected numeric NPY array, got string array".to_string()),
+        }
+    }
+
+    /// Consume this array and extract elements as `f64` without cloning `NpyData::Float`.
+    pub fn into_f64_vec(self) -> Result<Vec<f64>, String> {
+        match self.data {
+            NpyData::Float(v) => Ok(v),
             NpyData::Bool(v) => Ok(v.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect()),
             NpyData::Strings(_) => Err("Expected numeric NPY array, got string array".to_string()),
         }
@@ -86,9 +96,56 @@ pub fn read_npy_file(path: &Path) -> Result<NpyArray, String> {
 
 /// Read all `.npy` entries from a `.npz` archive (keys have trailing `.npy` stripped).
 pub fn read_npz_file(path: &Path) -> Result<HashMap<String, NpyArray>, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("Failed to read NPZ file '{}': {}", path.display(), e))?;
-    parse_npz(&bytes)
+    let file = File::open(path)
+        .map_err(|e| format!("Failed to open NPZ file '{}': {}", path.display(), e))?;
+    let mut archive = ZipArchive::new(BufReader::new(file))
+        .map_err(|e| format!("Invalid NPZ (ZIP) archive '{}': {}", path.display(), e))?;
+    let (arrays, _) = read_npz_archive(&mut archive, None)?;
+    Ok(arrays)
+}
+
+/// Read only `.npy` entries whose stripped key is in `wanted` (also returning all archive keys).
+pub(crate) fn read_npz_selected(
+    path: &Path,
+    wanted: &[&str],
+) -> Result<(HashMap<String, NpyArray>, Vec<String>), String> {
+    let file = File::open(path)
+        .map_err(|e| format!("Failed to open NPZ file '{}': {}", path.display(), e))?;
+    let mut archive = ZipArchive::new(BufReader::new(file))
+        .map_err(|e| format!("Invalid NPZ (ZIP) archive '{}': {}", path.display(), e))?;
+    read_npz_archive(&mut archive, Some(wanted))
+}
+
+fn read_npz_archive<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    filter: Option<&[&str]>,
+) -> Result<(HashMap<String, NpyArray>, Vec<String>), String> {
+    let mut all_keys = Vec::with_capacity(archive.len());
+    let mut arrays = HashMap::new();
+    let mut buf = Vec::new();
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed to read NPZ entry {}: {}", i, e))?;
+        let name = entry.name().to_string();
+        let Some(key) = name.strip_suffix(".npy") else {
+            continue;
+        };
+        all_keys.push(key.to_string());
+        if let Some(wanted) = filter {
+            if !wanted.contains(&key) {
+                continue;
+            }
+        }
+        buf.clear();
+        buf.reserve(entry.size() as usize);
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed to decompress NPZ entry '{}': {}", name, e))?;
+        let arr = parse_npy(&buf).map_err(|e| format!("In NPZ entry '{}': {}", name, e))?;
+        arrays.insert(key.to_string(), arr);
+    }
+    Ok((arrays, all_keys))
 }
 
 /// Parse a `.npz` archive from raw bytes.
@@ -96,24 +153,7 @@ pub fn parse_npz(bytes: &[u8]) -> Result<HashMap<String, NpyArray>, String> {
     let cursor = Cursor::new(bytes);
     let mut archive =
         ZipArchive::new(cursor).map_err(|e| format!("Invalid NPZ (ZIP) archive: {}", e))?;
-
-    let mut arrays = HashMap::new();
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| format!("Failed to read NPZ entry {}: {}", i, e))?;
-        let name = entry.name().to_string();
-        if !name.ends_with(".npy") {
-            continue;
-        }
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("Failed to decompress NPZ entry '{}': {}", name, e))?;
-        let arr = parse_npy(&buf).map_err(|e| format!("In NPZ entry '{}': {}", name, e))?;
-        let key = name.trim_end_matches(".npy").to_string();
-        arrays.insert(key, arr);
-    }
+    let (arrays, _) = read_npz_archive(&mut archive, None)?;
     Ok(arrays)
 }
 
@@ -313,81 +353,122 @@ fn decode_elements(payload: &[u8], dtype: DType, n_elem: usize) -> Result<NpyDat
         DType::Bool => Ok(NpyData::Bool(payload.iter().map(|&b| b != 0).collect())),
         DType::Float(endian, width) => {
             let mut out = Vec::with_capacity(n_elem);
-            for chunk in payload.chunks_exact(width) {
-                let val = match (endian, width) {
-                    (Endian::Little, 2) => f16_to_f64(u16::from_le_bytes([chunk[0], chunk[1]])),
-                    (Endian::Big, 2) => f16_to_f64(u16::from_be_bytes([chunk[0], chunk[1]])),
-                    (Endian::Little, 4) => {
-                        f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64
+            match (endian, width) {
+                (Endian::Little, 8) => {
+                    for &c in payload.as_chunks::<8>().0 {
+                        out.push(f64::from_le_bytes(c));
                     }
-                    (Endian::Big, 4) => {
-                        f32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64
+                }
+                (Endian::Big, 8) => {
+                    for &c in payload.as_chunks::<8>().0 {
+                        out.push(f64::from_be_bytes(c));
                     }
-                    (Endian::Little, 8) => f64::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                        chunk[7],
-                    ]),
-                    (Endian::Big, 8) => f64::from_be_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                        chunk[7],
-                    ]),
-                    _ => unreachable!(),
-                };
-                out.push(val);
+                }
+                (Endian::Little, 4) => {
+                    for &c in payload.as_chunks::<4>().0 {
+                        out.push(f32::from_le_bytes(c) as f64);
+                    }
+                }
+                (Endian::Big, 4) => {
+                    for &c in payload.as_chunks::<4>().0 {
+                        out.push(f32::from_be_bytes(c) as f64);
+                    }
+                }
+                (Endian::Little, 2) => {
+                    for &c in payload.as_chunks::<2>().0 {
+                        out.push(f16_to_f64(u16::from_le_bytes(c)));
+                    }
+                }
+                (Endian::Big, 2) => {
+                    for &c in payload.as_chunks::<2>().0 {
+                        out.push(f16_to_f64(u16::from_be_bytes(c)));
+                    }
+                }
+                _ => unreachable!(),
             }
             Ok(NpyData::Float(out))
         }
         DType::Int(endian, width) => {
             let mut out = Vec::with_capacity(n_elem);
-            for chunk in payload.chunks_exact(width) {
-                let val = match (endian, width) {
-                    (_, 1) => (chunk[0] as i8) as f64,
-                    (Endian::Little, 2) => i16::from_le_bytes([chunk[0], chunk[1]]) as f64,
-                    (Endian::Big, 2) => i16::from_be_bytes([chunk[0], chunk[1]]) as f64,
-                    (Endian::Little, 4) => {
-                        i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64
+            match (endian, width) {
+                (_, 1) => {
+                    for &b in payload {
+                        out.push((b as i8) as f64);
                     }
-                    (Endian::Big, 4) => {
-                        i32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64
+                }
+                (Endian::Little, 2) => {
+                    for &c in payload.as_chunks::<2>().0 {
+                        out.push(i16::from_le_bytes(c) as f64);
                     }
-                    (Endian::Little, 8) => i64::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                        chunk[7],
-                    ]) as f64,
-                    (Endian::Big, 8) => i64::from_be_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                        chunk[7],
-                    ]) as f64,
-                    _ => unreachable!(),
-                };
-                out.push(val);
+                }
+                (Endian::Big, 2) => {
+                    for &c in payload.as_chunks::<2>().0 {
+                        out.push(i16::from_be_bytes(c) as f64);
+                    }
+                }
+                (Endian::Little, 4) => {
+                    for &c in payload.as_chunks::<4>().0 {
+                        out.push(i32::from_le_bytes(c) as f64);
+                    }
+                }
+                (Endian::Big, 4) => {
+                    for &c in payload.as_chunks::<4>().0 {
+                        out.push(i32::from_be_bytes(c) as f64);
+                    }
+                }
+                (Endian::Little, 8) => {
+                    for &c in payload.as_chunks::<8>().0 {
+                        out.push(i64::from_le_bytes(c) as f64);
+                    }
+                }
+                (Endian::Big, 8) => {
+                    for &c in payload.as_chunks::<8>().0 {
+                        out.push(i64::from_be_bytes(c) as f64);
+                    }
+                }
+                _ => unreachable!(),
             }
             Ok(NpyData::Float(out))
         }
         DType::Uint(endian, width) => {
             let mut out = Vec::with_capacity(n_elem);
-            for chunk in payload.chunks_exact(width) {
-                let val = match (endian, width) {
-                    (_, 1) => chunk[0] as f64,
-                    (Endian::Little, 2) => u16::from_le_bytes([chunk[0], chunk[1]]) as f64,
-                    (Endian::Big, 2) => u16::from_be_bytes([chunk[0], chunk[1]]) as f64,
-                    (Endian::Little, 4) => {
-                        u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64
+            match (endian, width) {
+                (_, 1) => {
+                    for &b in payload {
+                        out.push(b as f64);
                     }
-                    (Endian::Big, 4) => {
-                        u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64
+                }
+                (Endian::Little, 2) => {
+                    for &c in payload.as_chunks::<2>().0 {
+                        out.push(u16::from_le_bytes(c) as f64);
                     }
-                    (Endian::Little, 8) => u64::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                        chunk[7],
-                    ]) as f64,
-                    (Endian::Big, 8) => u64::from_be_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                        chunk[7],
-                    ]) as f64,
-                    _ => unreachable!(),
-                };
-                out.push(val);
+                }
+                (Endian::Big, 2) => {
+                    for &c in payload.as_chunks::<2>().0 {
+                        out.push(u16::from_be_bytes(c) as f64);
+                    }
+                }
+                (Endian::Little, 4) => {
+                    for &c in payload.as_chunks::<4>().0 {
+                        out.push(u32::from_le_bytes(c) as f64);
+                    }
+                }
+                (Endian::Big, 4) => {
+                    for &c in payload.as_chunks::<4>().0 {
+                        out.push(u32::from_be_bytes(c) as f64);
+                    }
+                }
+                (Endian::Little, 8) => {
+                    for &c in payload.as_chunks::<8>().0 {
+                        out.push(u64::from_le_bytes(c) as f64);
+                    }
+                }
+                (Endian::Big, 8) => {
+                    for &c in payload.as_chunks::<8>().0 {
+                        out.push(u64::from_be_bytes(c) as f64);
+                    }
+                }
+                _ => unreachable!(),
             }
             Ok(NpyData::Float(out))
         }
@@ -404,21 +485,38 @@ fn decode_elements(payload: &[u8], dtype: DType, n_elem: usize) -> Result<NpyDat
         }
         DType::Unicode(endian, n_chars) => {
             let mut out = Vec::with_capacity(n_elem);
-            for chunk in payload.chunks_exact(n_chars * 4) {
-                let mut s = String::new();
-                for &cp in chunk.as_chunks::<4>().0 {
-                    let code = match endian {
-                        Endian::Little => u32::from_le_bytes(cp),
-                        Endian::Big => u32::from_be_bytes(cp),
-                    };
-                    if code == 0 {
-                        break;
-                    }
-                    if let Some(ch) = char::from_u32(code) {
-                        s.push(ch);
+            let stride = n_chars * 4;
+            match endian {
+                Endian::Little => {
+                    for chunk in payload.chunks_exact(stride) {
+                        let mut s = String::new();
+                        for &cp in chunk.as_chunks::<4>().0 {
+                            let code = u32::from_le_bytes(cp);
+                            if code == 0 {
+                                break;
+                            }
+                            if let Some(ch) = char::from_u32(code) {
+                                s.push(ch);
+                            }
+                        }
+                        out.push(s);
                     }
                 }
-                out.push(s);
+                Endian::Big => {
+                    for chunk in payload.chunks_exact(stride) {
+                        let mut s = String::new();
+                        for &cp in chunk.as_chunks::<4>().0 {
+                            let code = u32::from_be_bytes(cp);
+                            if code == 0 {
+                                break;
+                            }
+                            if let Some(ch) = char::from_u32(code) {
+                                s.push(ch);
+                            }
+                        }
+                        out.push(s);
+                    }
+                }
             }
             Ok(NpyData::Strings(out))
         }

@@ -12,7 +12,6 @@ mod born;
 mod builder;
 mod hmr;
 
-use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::forcefield::CmapGrid;
@@ -596,32 +595,38 @@ impl Topology {
     /// dropped atom are no longer excluded: subset whole molecules or
     /// residues to keep the original physics.
     pub fn subset(&self, atoms: &[usize]) -> Result<Topology, String> {
-        if let Some(&bad) = atoms.iter().find(|&&a| a >= self.n_atoms()) {
-            return Err(format!("subset atom {bad} out of range"));
+        let mut old_to_new = vec![usize::MAX; self.n_atoms()];
+        for (n, &o) in atoms.iter().enumerate() {
+            if o >= self.n_atoms() {
+                return Err(format!("subset atom {o} out of range"));
+            }
+            if old_to_new[o] != usize::MAX {
+                return Err("subset atoms must be distinct".into());
+            }
+            old_to_new[o] = n;
         }
-        let new: HashMap<usize, usize> = atoms.iter().enumerate().map(|(n, &o)| (o, n)).collect();
-        if new.len() != atoms.len() {
-            return Err("subset atoms must be distinct".into());
-        }
-        let map = |old: usize| new.get(&old).copied();
+        let map = |old: usize| {
+            let v = old_to_new[old];
+            (v != usize::MAX).then_some(v)
+        };
 
         let mut b = TopologyBuilder::new(&self.title);
         b.set_lj_table(self.lj.clone());
         b.set_radius_set_label(self.radius_set_label.clone());
         let residue_of = self.atom_residue_indices_slice();
         let mut last_residue = None;
-        let mut closed_residues = std::collections::HashSet::new();
+        let mut closed_residues = vec![false; self.n_residues()];
         for &old in atoms {
             let r = residue_of[old];
             if last_residue != Some(r) {
-                if closed_residues.contains(&r) {
+                if closed_residues[r] {
                     return Err(format!(
                         "subset atoms of residue {r} ({}) must be contiguous",
                         self.residue_labels[r]
                     ));
                 }
                 if let Some(prev) = last_residue {
-                    closed_residues.insert(prev);
+                    closed_residues[prev] = true;
                 }
                 b.add_residue(&self.residue_labels[r]);
                 last_residue = Some(r);
