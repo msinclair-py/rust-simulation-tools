@@ -1,8 +1,9 @@
 //! Solvent-accessible surface area (SASA) via the Shrake-Rupley algorithm.
 //!
-//! [`SasaModel`] owns per-atom radii, residue assignments, and precomputed
-//! Fibonacci sphere sample points so single-frame and multi-frame evaluations
-//! share setup and build only the per-frame spatial KD-tree.
+//! [`SasaModel`] owns per-atom radii, precomputed extended radii, residue
+//! assignments, and Fibonacci sphere sample points so single-frame and
+//! multi-frame evaluations share setup and rebuild only the flat CSR 3D cell
+//! grid per frame.
 //!
 //! Units: Å and Å².
 
@@ -14,7 +15,6 @@ use rst_core::element::{self, Element};
 use rst_core::residues::is_solute_residue;
 use rst_core::selection::{SubsetSelection, SubsetSelectionError};
 use rst_core::topology::Topology;
-use rst_core::util::distance_squared;
 
 /// Why configuring or evaluating SASA failed.
 #[derive(Debug, Clone)]
@@ -209,111 +209,177 @@ impl FrameSasa {
     }
 }
 
-/// KD-tree node for 3D spatial neighbor queries.
-#[derive(Debug, Clone)]
-struct KDNode {
-    point_idx: usize,
-    split_dim: usize,
-    split_value: f64,
-    left: Option<Box<KDNode>>,
-    right: Option<Box<KDNode>>,
+/// Minimum `n_target_atoms * n_sphere_points` work before dispatching intra-frame Rayon.
+const INTRA_FRAME_RAYON_WORK_THRESHOLD: usize = 40_000;
+
+/// Upper bound on 3D cell grid allocation to guard against extreme sparse bounding boxes.
+const MAX_GRID_CELLS: usize = 2_000_000;
+
+/// Flat CSR 3D spatial cell list rebuilt in O(N) per coordinate frame.
+struct CsrCellList {
+    min: [f64; 3],
+    inv_cell: f64,
+    dims: [usize; 3],
+    offsets: Vec<u32>,
+    atoms: Vec<u32>,
+    cell_of: Vec<u32>,
 }
 
-/// Borrowed 3D KD-tree built per coordinate frame.
-struct KDTree<'a> {
-    root: Option<Box<KDNode>>,
-    coords: &'a [[f64; 3]],
-}
-
-impl<'a> KDTree<'a> {
-    fn from_indices(coords: &'a [[f64; 3]], atom_indices: &[usize]) -> Self {
-        let mut indices = atom_indices.to_vec();
-        let root = Self::build_tree(coords, &mut indices, 0);
-        Self { root, coords }
-    }
-
-    fn build_tree(coords: &[[f64; 3]], indices: &mut [usize], depth: usize) -> Option<Box<KDNode>> {
-        if indices.is_empty() {
-            return None;
-        }
-        let split_dim = depth % 3;
-        if indices.len() == 1 {
-            let idx = indices[0];
-            return Some(Box::new(KDNode {
-                point_idx: idx,
-                split_dim,
-                split_value: coords[idx][split_dim],
-                left: None,
-                right: None,
-            }));
-        }
-
-        indices.sort_unstable_by(|&a, &b| {
-            coords[a][split_dim]
-                .partial_cmp(&coords[b][split_dim])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        let median = indices.len() / 2;
-        let median_idx = indices[median];
-        let split_value = coords[median_idx][split_dim];
-
-        let (left_indices, right_and_median) = indices.split_at_mut(median);
-        let right_indices = &mut right_and_median[1..];
-
-        Some(Box::new(KDNode {
-            point_idx: median_idx,
-            split_dim,
-            split_value,
-            left: Self::build_tree(coords, left_indices, depth + 1),
-            right: Self::build_tree(coords, right_indices, depth + 1),
-        }))
-    }
-
-    #[inline]
-    fn query_radius_into(&self, target: &[f64; 3], radius: f64, result: &mut Vec<usize>) {
-        result.clear();
-        if let Some(ref root) = self.root {
-            self.query_radius_recursive(root, target, radius * radius, result);
+impl CsrCellList {
+    fn new() -> Self {
+        Self {
+            min: [0.0; 3],
+            inv_cell: 0.0,
+            dims: [1, 1, 1],
+            offsets: vec![0, 0],
+            atoms: Vec::new(),
+            cell_of: Vec::new(),
         }
     }
 
-    #[inline]
-    fn query_radius_recursive(
-        &self,
-        node: &KDNode,
-        target: &[f64; 3],
-        radius_sq: f64,
-        result: &mut Vec<usize>,
-    ) {
-        let point = &self.coords[node.point_idx];
-        if distance_squared(point, target) <= radius_sq {
-            result.push(node.point_idx);
+    fn rebuild(&mut self, coords: &[[f64; 3]], occluder_atoms: &[usize], base_cell_size: f64) {
+        let n = occluder_atoms.len();
+        if n == 0 {
+            self.min = [0.0; 3];
+            self.inv_cell = 0.0;
+            self.dims = [1, 1, 1];
+            self.offsets.clear();
+            self.offsets.extend_from_slice(&[0, 0]);
+            self.atoms.clear();
+            return;
         }
 
-        let diff = target[node.split_dim] - node.split_value;
-        let diff_sq = diff * diff;
-
-        if diff < 0.0 {
-            if let Some(ref left) = node.left {
-                self.query_radius_recursive(left, target, radius_sq, result);
-            }
-            if diff_sq <= radius_sq {
-                if let Some(ref right) = node.right {
-                    self.query_radius_recursive(right, target, radius_sq, result);
+        let first = coords[occluder_atoms[0]];
+        let mut min = first;
+        let mut max = first;
+        for &idx in occluder_atoms.iter().skip(1) {
+            let c = coords[idx];
+            for d in 0..3 {
+                if c[d] < min[d] {
+                    min[d] = c[d];
+                }
+                if c[d] > max[d] {
+                    max[d] = c[d];
                 }
             }
+        }
+
+        let span = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+        let valid_extents = base_cell_size.is_finite()
+            && base_cell_size > 0.0
+            && min.iter().all(|v| v.is_finite())
+            && span.iter().all(|v| v.is_finite());
+
+        let (dims, inv_cell) = if !valid_extents {
+            ([1, 1, 1], 0.0)
         } else {
-            if let Some(ref right) = node.right {
-                self.query_radius_recursive(right, target, radius_sq, result);
+            let max_cells = (n.saturating_mul(64)).clamp(4096, MAX_GRID_CELLS) as f64;
+            let mut cell_size = base_cell_size;
+            let mut inv_c = 1.0 / cell_size;
+            loop {
+                let dx = (span[0] * inv_c).floor() + 1.0;
+                let dy = (span[1] * inv_c).floor() + 1.0;
+                let dz = (span[2] * inv_c).floor() + 1.0;
+                let prod = dx * dy * dz;
+                if prod.is_finite() && prod <= max_cells {
+                    break (
+                        [
+                            (dx as usize).max(1),
+                            (dy as usize).max(1),
+                            (dz as usize).max(1),
+                        ],
+                        inv_c,
+                    );
+                }
+                cell_size *= 2.0;
+                if !cell_size.is_finite() {
+                    break ([1, 1, 1], 0.0);
+                }
+                inv_c = 1.0 / cell_size;
             }
-            if diff_sq <= radius_sq {
-                if let Some(ref left) = node.left {
-                    self.query_radius_recursive(left, target, radius_sq, result);
+        };
+
+        let n_cells = dims[0] * dims[1] * dims[2];
+        self.min = min;
+        self.inv_cell = inv_cell;
+        self.dims = dims;
+        self.offsets.clear();
+        self.offsets.resize(n_cells + 1, 0);
+        self.cell_of.clear();
+        self.cell_of.reserve(n);
+
+        for &atom_idx in occluder_atoms {
+            let [ix, iy, iz] = self.cell_coords(&coords[atom_idx]);
+            let cid = (iz * dims[1] + iy) * dims[0] + ix;
+            self.cell_of.push(cid as u32);
+            self.offsets[cid + 1] += 1;
+        }
+        for i in 1..=n_cells {
+            self.offsets[i] += self.offsets[i - 1];
+        }
+
+        self.atoms.resize(n, 0);
+        for (&atom_idx, &cid) in occluder_atoms.iter().zip(self.cell_of.iter()) {
+            let c = cid as usize;
+            let pos = self.offsets[c] as usize;
+            self.atoms[pos] = atom_idx as u32;
+            self.offsets[c] = (pos + 1) as u32;
+        }
+        self.offsets.copy_within(0..n_cells, 1);
+        self.offsets[0] = 0;
+    }
+
+    #[inline]
+    fn cell_coords(&self, c: &[f64; 3]) -> [usize; 3] {
+        [
+            (((c[0] - self.min[0]) * self.inv_cell).max(0.0) as usize).min(self.dims[0] - 1),
+            (((c[1] - self.min[1]) * self.inv_cell).max(0.0) as usize).min(self.dims[1] - 1),
+            (((c[2] - self.min[2]) * self.inv_cell).max(0.0) as usize).min(self.dims[2] - 1),
+        ]
+    }
+
+    /// Visit every atom index stored in the 3×3×3 cell neighborhood around `coord`,
+    /// stopping early if `visit` returns `ControlFlow::Break(())`.
+    #[inline]
+    fn try_for_each_neighbor(
+        &self,
+        coord: &[f64; 3],
+        mut visit: impl FnMut(usize) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
+        let [cx, cy, cz] = self.cell_coords(coord);
+        let x0 = cx.saturating_sub(1);
+        let x1 = (cx + 1).min(self.dims[0] - 1);
+        let y0 = cy.saturating_sub(1);
+        let y1 = (cy + 1).min(self.dims[1] - 1);
+        let z0 = cz.saturating_sub(1);
+        let z1 = (cz + 1).min(self.dims[2] - 1);
+
+        for kz in z0..=z1 {
+            let z_off = kz * self.dims[1];
+            for ky in y0..=y1 {
+                let y_off = (z_off + ky) * self.dims[0];
+                for kx in x0..=x1 {
+                    let cid = y_off + kx;
+                    let start = self.offsets[cid] as usize;
+                    let end = self.offsets[cid + 1] as usize;
+                    for &j_u32 in &self.atoms[start..end] {
+                        visit(j_u32 as usize)?;
+                    }
                 }
             }
         }
+        std::ops::ControlFlow::Continue(())
     }
+}
+
+/// Pre-filtered overlapping neighbor for dot-product sphere-point occlusion (`u . d >= thresh`).
+#[derive(Clone, Copy)]
+struct Neighbor {
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    thresh: f64,
+    dist_sq: f64,
 }
 
 /// Generate Fibonacci sphere points for uniform sampling on the unit sphere.
@@ -341,33 +407,46 @@ pub fn generate_fibonacci_sphere(n_points: usize) -> Vec<[f64; 3]> {
 #[derive(Debug, Clone)]
 pub struct SasaModel {
     radii: Vec<f64>,
+    extended_radii: Vec<f64>,
+    extended_radii_sq: Vec<f64>,
     residue_indices: Vec<usize>,
+    target_residues: Vec<usize>,
     n_residues: usize,
     default_context_atoms: Option<Vec<usize>>,
     target_atoms: Vec<usize>,
     occluder_atoms: Vec<usize>,
-    probe_radius: f64,
     sphere_points: Vec<[f64; 3]>,
     n_sphere_points: usize,
     max_extended_radius: f64,
+}
+
+fn unique_target_residues(target_atoms: &[usize], residue_indices: &[usize]) -> Vec<usize> {
+    let mut residues: Vec<usize> = target_atoms.iter().map(|&a| residue_indices[a]).collect();
+    residues.sort_unstable();
+    residues.dedup();
+    residues
 }
 
 impl SasaModel {
     /// Create a SASA evaluator from explicit atomic radii and 0-based residue indices.
     pub fn new(radii: &[f64], residue_indices: &[usize], config: SasaConfig) -> Self {
         let sphere_points = generate_fibonacci_sphere(config.n_sphere_points);
-        let max_extended_radius =
-            radii.iter().copied().fold(0.0_f64, f64::max) + config.probe_radius;
+        let extended_radii: Vec<f64> = radii.iter().map(|&r| r + config.probe_radius).collect();
+        let extended_radii_sq: Vec<f64> = extended_radii.iter().map(|&r| r * r).collect();
+        let max_extended_radius = extended_radii.iter().copied().fold(0.0_f64, f64::max);
         let n_residues = residue_indices.iter().copied().max().map_or(0, |m| m + 1);
         let all_atoms: Vec<usize> = (0..radii.len()).collect();
+        let target_residues = unique_target_residues(&all_atoms, residue_indices);
         Self {
             radii: radii.to_vec(),
+            extended_radii,
+            extended_radii_sq,
             residue_indices: residue_indices.to_vec(),
+            target_residues,
             n_residues,
             default_context_atoms: None,
             occluder_atoms: all_atoms.clone(),
             target_atoms: all_atoms,
-            probe_radius: config.probe_radius,
             sphere_points,
             n_sphere_points: config.n_sphere_points,
             max_extended_radius,
@@ -482,9 +561,9 @@ impl SasaModel {
 
         self.max_extended_radius = occluders
             .iter()
-            .map(|&i| self.radii[i])
-            .fold(0.0_f64, f64::max)
-            + self.probe_radius;
+            .map(|&i| self.extended_radii[i])
+            .fold(0.0_f64, f64::max);
+        self.target_residues = unique_target_residues(&canonical_targets, &self.residue_indices);
         self.target_atoms = canonical_targets;
         self.occluder_atoms = occluders;
         Ok(self)
@@ -510,61 +589,187 @@ impl SasaModel {
     }
 
     #[inline]
-    fn atom_sasa(
+    fn use_intra_frame_parallelism(&self) -> bool {
+        self.target_atoms.len().saturating_mul(self.n_sphere_points)
+            >= INTRA_FRAME_RAYON_WORK_THRESHOLD
+    }
+
+    /// Gather overlapping neighbors from the 27 cells around `atom_idx`, sorted by ascending
+    /// distance. Returns `true` if `atom_idx` is completely engulfed by a neighbor (SASA = 0).
+    #[inline]
+    fn gather_neighbors(
         &self,
-        kdtree: &KDTree<'_>,
+        grid: &CsrCellList,
         coords: &[[f64; 3]],
         atom_idx: usize,
-        neighbors: &mut Vec<usize>,
-    ) -> f64 {
-        let atom_coord = &coords[atom_idx];
-        let extended_radius = self.radii[atom_idx] + self.probe_radius;
-        let extended_radius_sq = extended_radius * extended_radius;
-        let search_radius = extended_radius + self.max_extended_radius;
+        nbrs: &mut Vec<Neighbor>,
+    ) -> bool {
+        nbrs.clear();
+        let ci = coords[atom_idx];
+        let ri = self.extended_radii[atom_idx];
+        let ri_sq = self.extended_radii_sq[atom_idx];
+        let inv_2ri = 0.5 / ri;
 
-        kdtree.query_radius_into(atom_coord, search_radius, neighbors);
+        let engulfed = grid
+            .try_for_each_neighbor(&ci, |j| {
+                if j == atom_idx {
+                    return std::ops::ControlFlow::Continue(());
+                }
+                let cj = coords[j];
+                let dx = cj[0] - ci[0];
+                let dy = cj[1] - ci[1];
+                let dz = cj[2] - ci[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                let rj = self.extended_radii[j];
+                let r_sum = ri + rj;
+                if d2 >= r_sum * r_sum {
+                    return std::ops::ControlFlow::Continue(());
+                }
+                let r_diff = rj - ri;
+                let r_diff_sq = r_diff * r_diff;
+                if r_diff >= 0.0 && d2 <= r_diff_sq {
+                    return std::ops::ControlFlow::Break(());
+                }
+                if r_diff < 0.0 && d2 < r_diff_sq {
+                    return std::ops::ControlFlow::Continue(());
+                }
+                let thresh = (ri_sq + d2 - self.extended_radii_sq[j]) * inv_2ri;
+                nbrs.push(Neighbor {
+                    dx,
+                    dy,
+                    dz,
+                    thresh,
+                    dist_sq: d2,
+                });
+                std::ops::ControlFlow::Continue(())
+            })
+            .is_break();
+        if engulfed {
+            return true;
+        }
+        nbrs.sort_unstable_by(|a, b| a.dist_sq.total_cmp(&b.dist_sq));
+        false
+    }
+
+    #[inline]
+    fn atom_sasa(
+        &self,
+        grid: &CsrCellList,
+        coords: &[[f64; 3]],
+        atom_idx: usize,
+        nbrs: &mut Vec<Neighbor>,
+    ) -> f64 {
+        let ri = self.extended_radii[atom_idx];
+        if ri <= 0.0 || self.n_sphere_points == 0 {
+            return 0.0;
+        }
+        if self.gather_neighbors(grid, coords, atom_idx, nbrs) {
+            return 0.0;
+        }
+        let ri_sq = self.extended_radii_sq[atom_idx];
+        let full_area = 4.0 * std::f64::consts::PI * ri_sq;
+        if nbrs.is_empty() {
+            return full_area;
+        }
 
         let mut accessible_points = 0usize;
-        for point in &self.sphere_points {
-            let test_point = [
-                atom_coord[0] + point[0] * extended_radius,
-                atom_coord[1] + point[1] * extended_radius,
-                atom_coord[2] + point[2] * extended_radius,
-            ];
-
-            let is_accessible = neighbors.iter().all(|&j| {
-                if j == atom_idx {
-                    return true;
+        let mut last_occ = 0usize;
+        for u in &self.sphere_points {
+            let ux = u[0];
+            let uy = u[1];
+            let uz = u[2];
+            let hint = &nbrs[last_occ];
+            if ux * hint.dx + uy * hint.dy + uz * hint.dz >= hint.thresh {
+                continue;
+            }
+            let mut occluded = false;
+            for (k, nb) in nbrs.iter().enumerate() {
+                if k == last_occ {
+                    continue;
                 }
-                let other_extended_radius = self.radii[j] + self.probe_radius;
-                distance_squared(&test_point, &coords[j])
-                    > other_extended_radius * other_extended_radius
-            });
-
-            if is_accessible {
+                if ux * nb.dx + uy * nb.dy + uz * nb.dz >= nb.thresh {
+                    last_occ = k;
+                    occluded = true;
+                    break;
+                }
+            }
+            if !occluded {
                 accessible_points += 1;
             }
         }
 
-        let fraction_accessible = accessible_points as f64 / self.n_sphere_points as f64;
-        fraction_accessible * (4.0 * std::f64::consts::PI * extended_radius_sq)
+        (accessible_points as f64 / self.n_sphere_points as f64) * full_area
+    }
+
+    fn per_atom_serial(
+        &self,
+        coords: &[[f64; 3]],
+        grid: &mut CsrCellList,
+        nbrs: &mut Vec<Neighbor>,
+    ) -> Vec<f64> {
+        grid.rebuild(coords, &self.occluder_atoms, 2.0 * self.max_extended_radius);
+        self.target_atoms
+            .iter()
+            .map(|&atom_idx| self.atom_sasa(grid, coords, atom_idx, nbrs))
+            .collect()
+    }
+
+    fn per_atom_with_grid(&self, coords: &[[f64; 3]], grid: &mut CsrCellList) -> Vec<f64> {
+        grid.rebuild(coords, &self.occluder_atoms, 2.0 * self.max_extended_radius);
+        if self.use_intra_frame_parallelism() {
+            self.target_atoms
+                .par_iter()
+                .map_init(
+                    || Vec::with_capacity(64),
+                    |nbrs, &atom_idx| self.atom_sasa(grid, coords, atom_idx, nbrs),
+                )
+                .collect()
+        } else {
+            let mut nbrs = Vec::with_capacity(64);
+            self.target_atoms
+                .iter()
+                .map(|&atom_idx| self.atom_sasa(grid, coords, atom_idx, &mut nbrs))
+                .collect()
+        }
+    }
+
+    fn accumulate_per_residue(&self, per_atom: &[f64]) -> Vec<f64> {
+        let mut dense = vec![0.0; self.n_residues];
+        for (&atom_idx, &sasa) in self.target_atoms.iter().zip(per_atom.iter()) {
+            let res = self.residue_indices[atom_idx];
+            if res >= dense.len() {
+                dense.resize(res + 1, 0.0);
+            }
+            dense[res] += sasa;
+        }
+        dense
+    }
+
+    fn frame_from_per_atom(&self, per_atom: Vec<f64>) -> FrameSasa {
+        let dense = self.accumulate_per_residue(&per_atom);
+        let mut per_residue = HashMap::with_capacity(self.target_residues.len());
+        for &res in &self.target_residues {
+            per_residue.insert(res, dense[res]);
+        }
+        let total = per_atom.iter().sum();
+        FrameSasa {
+            per_atom,
+            per_residue,
+            total,
+            n_residues: self.n_residues,
+        }
     }
 
     /// Per-atom SASA in Å² for one coordinate frame.
     pub fn per_atom(&self, coords: &[[f64; 3]]) -> Vec<f64> {
-        let kdtree = KDTree::from_indices(coords, &self.occluder_atoms);
-        self.target_atoms
-            .par_iter()
-            .map_init(
-                || Vec::with_capacity(100),
-                |neighbors, &atom_idx| self.atom_sasa(&kdtree, coords, atom_idx, neighbors),
-            )
-            .collect()
+        let mut grid = CsrCellList::new();
+        self.per_atom_with_grid(coords, &mut grid)
     }
 
     /// Dense per-residue SASA (`0..n_residues`) in Å² for one coordinate frame.
     pub fn per_residue(&self, coords: &[[f64; 3]]) -> Vec<f64> {
-        self.evaluate(coords).dense_per_residue()
+        let per_atom = self.per_atom(coords);
+        self.accumulate_per_residue(&per_atom)
     }
 
     /// Total SASA in Å² for one coordinate frame.
@@ -575,19 +780,7 @@ impl SasaModel {
     /// Evaluate per-atom, per-residue, and total SASA for a single coordinate frame.
     pub fn evaluate(&self, coords: &[[f64; 3]]) -> FrameSasa {
         let per_atom = self.per_atom(coords);
-        let mut per_residue = HashMap::new();
-        for (&atom_idx, &sasa) in self.target_atoms.iter().zip(per_atom.iter()) {
-            *per_residue
-                .entry(self.residue_indices[atom_idx])
-                .or_insert(0.0) += sasa;
-        }
-        let total = per_atom.iter().sum();
-        FrameSasa {
-            per_atom,
-            per_residue,
-            total,
-            n_residues: self.n_residues,
-        }
+        self.frame_from_per_atom(per_atom)
     }
 
     fn validate_coords(&self, coords: &[[f64; 3]], frame: Option<usize>) -> Result<(), SasaError> {
@@ -609,6 +802,24 @@ impl SasaModel {
         Ok(self.evaluate(coords))
     }
 
+    /// Validated per-atom SASA in Å² returning an error on coordinate count mismatch.
+    pub fn try_per_atom(&self, coords: &[[f64; 3]]) -> Result<Vec<f64>, SasaError> {
+        self.validate_coords(coords, None)?;
+        Ok(self.per_atom(coords))
+    }
+
+    /// Validated dense per-residue SASA in Å² returning an error on coordinate count mismatch.
+    pub fn try_per_residue(&self, coords: &[[f64; 3]]) -> Result<Vec<f64>, SasaError> {
+        self.validate_coords(coords, None)?;
+        Ok(self.per_residue(coords))
+    }
+
+    /// Validated total SASA in Å² returning an error on coordinate count mismatch.
+    pub fn try_total(&self, coords: &[[f64; 3]]) -> Result<f64, SasaError> {
+        self.validate_coords(coords, None)?;
+        Ok(self.total(coords))
+    }
+
     /// Validated trajectory evaluation returning an error on coordinate count mismatch.
     pub fn try_evaluate_trajectory(
         &self,
@@ -622,10 +833,121 @@ impl SasaModel {
 
     /// Evaluate per-atom, per-residue, and total SASA over a trajectory of frames.
     pub fn evaluate_trajectory(&self, trajectory: &[Vec<[f64; 3]>]) -> Vec<FrameSasa> {
-        trajectory
-            .iter()
-            .map(|frame| self.evaluate(frame))
-            .collect()
+        if !self.use_intra_frame_parallelism() && trajectory.len() > 1 {
+            trajectory
+                .par_iter()
+                .map_init(
+                    || (CsrCellList::new(), Vec::with_capacity(64)),
+                    |(grid, nbrs), frame| {
+                        let per_atom = self.per_atom_serial(frame, grid, nbrs);
+                        self.frame_from_per_atom(per_atom)
+                    },
+                )
+                .collect()
+        } else {
+            let mut grid = CsrCellList::new();
+            trajectory
+                .iter()
+                .map(|frame| {
+                    let per_atom = self.per_atom_with_grid(frame, &mut grid);
+                    self.frame_from_per_atom(per_atom)
+                })
+                .collect()
+        }
+    }
+
+    fn validate_flat_trajectory(
+        &self,
+        coords: &[[f64; 3]],
+        n_atoms: usize,
+    ) -> Result<usize, SasaError> {
+        validate_flat_coords(coords, n_atoms, self.radii.len())
+    }
+
+    /// Validated trajectory evaluation over a flat `(n_frames * n_atoms, 3)` coordinate slice.
+    pub fn try_evaluate_flat_trajectory(
+        &self,
+        coords: &[[f64; 3]],
+        n_atoms: usize,
+    ) -> Result<Vec<FrameSasa>, SasaError> {
+        let n_frames = self.validate_flat_trajectory(coords, n_atoms)?;
+        if n_frames == 0 {
+            return Ok(Vec::new());
+        }
+        let frames = if !self.use_intra_frame_parallelism() && n_frames > 1 {
+            coords
+                .par_chunks_exact(n_atoms)
+                .map_init(
+                    || (CsrCellList::new(), Vec::with_capacity(64)),
+                    |(grid, nbrs), frame| {
+                        let per_atom = self.per_atom_serial(frame, grid, nbrs);
+                        self.frame_from_per_atom(per_atom)
+                    },
+                )
+                .collect()
+        } else {
+            let mut grid = CsrCellList::new();
+            coords
+                .chunks_exact(n_atoms)
+                .map(|frame| {
+                    let per_atom = self.per_atom_with_grid(frame, &mut grid);
+                    self.frame_from_per_atom(per_atom)
+                })
+                .collect()
+        };
+        Ok(frames)
+    }
+
+    /// Validated per-frame total SASA over a flat `(n_frames * n_atoms, 3)` coordinate slice.
+    pub fn try_totals_flat_trajectory(
+        &self,
+        coords: &[[f64; 3]],
+        n_atoms: usize,
+    ) -> Result<Vec<f64>, SasaError> {
+        let n_frames = self.validate_flat_trajectory(coords, n_atoms)?;
+        if n_frames == 0 {
+            return Ok(Vec::new());
+        }
+        let totals = if !self.use_intra_frame_parallelism() && n_frames > 1 {
+            coords
+                .par_chunks_exact(n_atoms)
+                .map_init(
+                    || (CsrCellList::new(), Vec::with_capacity(64)),
+                    |(grid, nbrs), frame| {
+                        grid.rebuild(frame, &self.occluder_atoms, 2.0 * self.max_extended_radius);
+                        self.target_atoms
+                            .iter()
+                            .map(|&atom_idx| self.atom_sasa(grid, frame, atom_idx, nbrs))
+                            .sum()
+                    },
+                )
+                .collect()
+        } else {
+            let mut grid = CsrCellList::new();
+            let use_par = self.use_intra_frame_parallelism();
+            let mut nbrs = Vec::with_capacity(64);
+            coords
+                .chunks_exact(n_atoms)
+                .map(|frame| {
+                    grid.rebuild(frame, &self.occluder_atoms, 2.0 * self.max_extended_radius);
+                    if use_par {
+                        self.target_atoms
+                            .par_iter()
+                            .map_init(
+                                || Vec::with_capacity(64),
+                                |n, &atom_idx| self.atom_sasa(&grid, frame, atom_idx, n),
+                            )
+                            .sum()
+                    } else {
+                        self.target_atoms
+                            .iter()
+                            .map(|&atom_idx| self.atom_sasa(&grid, frame, atom_idx, &mut nbrs))
+                            .sum()
+                    }
+                })
+                .collect()
+        };
+        Ok(totals)
     }
 }
 
@@ -681,6 +1003,19 @@ pub fn evaluate_sasa_trajectory(
         .try_evaluate_trajectory(trajectory)
 }
 
+/// Evaluate multi-frame SASA from a flat `(n_frames * n_atoms, 3)` coordinate slice.
+pub fn evaluate_sasa_flat_trajectory(
+    coords: &[[f64; 3]],
+    n_atoms: usize,
+    radii: &[f64],
+    residue_indices: &[usize],
+    config: SasaConfig,
+    options: ArraySasaOptions,
+) -> Result<Vec<FrameSasa>, SasaError> {
+    build_array_model(radii, Some(residue_indices), config, options)?
+        .try_evaluate_flat_trajectory(coords, n_atoms)
+}
+
 /// Evaluate single-frame SASA from a [`Topology`] with optional subset selection and mode.
 pub fn compute_sasa_from_topology(
     topology: &Topology,
@@ -720,6 +1055,54 @@ pub fn compute_sasa_trajectory_from_topology(
     let ref_coords = trajectory.first().map(|f| f.as_slice());
     SasaModel::from_topology_selection(topology, selection, mode, ref_coords, config)?
         .try_evaluate_trajectory(trajectory)
+}
+
+fn validate_flat_coords(
+    coords: &[[f64; 3]],
+    n_atoms: usize,
+    expected_atoms: usize,
+) -> Result<usize, SasaError> {
+    if coords.is_empty() {
+        return Ok(0);
+    }
+    if n_atoms != expected_atoms {
+        return Err(SasaError::CoordinateCountMismatch {
+            frame: Some(0),
+            got: n_atoms,
+            expected: expected_atoms,
+        });
+    }
+    if n_atoms == 0 {
+        return Err(SasaError::CoordinateCountMismatch {
+            frame: Some(0),
+            got: coords.len(),
+            expected: expected_atoms,
+        });
+    }
+    let rem = coords.len() % n_atoms;
+    if rem != 0 {
+        return Err(SasaError::CoordinateCountMismatch {
+            frame: Some(coords.len() / n_atoms),
+            got: rem,
+            expected: n_atoms,
+        });
+    }
+    Ok(coords.len() / n_atoms)
+}
+
+/// Evaluate trajectory SASA from a [`Topology`] over a flat `(n_frames * n_atoms, 3)` slice.
+pub fn compute_sasa_flat_trajectory_from_topology(
+    topology: &Topology,
+    coords: &[[f64; 3]],
+    n_atoms: usize,
+    config: SasaConfig,
+    selection: Option<&SubsetSelection>,
+    mode: TopologySasaMode,
+) -> Result<Vec<FrameSasa>, SasaError> {
+    let n_frames = validate_flat_coords(coords, n_atoms, topology.n_atoms())?;
+    let ref_coords = (n_frames > 0).then(|| &coords[..n_atoms]);
+    SasaModel::from_topology_selection(topology, selection, mode, ref_coords, config)?
+        .try_evaluate_flat_trajectory(coords, n_atoms)
 }
 
 /// Default van der Waals radius in Å (carbon, 1.70 Å) used when an element has no tabulated entry.
@@ -766,6 +1149,7 @@ pub fn vdw_radius_from_symbol(symbol: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rst_core::util::distance_squared;
 
     #[test]
     fn single_frame_evaluate_computes_atom_residue_and_total_sasa() {
@@ -1018,5 +1402,368 @@ mod tests {
         assert!((iso.total - full_sphere).abs() / full_sphere < 0.015);
         assert!((in_solute_ctx.total - one_cap_occluded).abs() / one_cap_occluded < 0.015);
         assert!(in_all_ctx[0].total < one_cap_occluded * 0.7);
+    }
+
+    /// Independent O(N^2) brute-force Shrake-Rupley reference for machine-epsilon parity checks.
+    fn brute_force_per_atom_sasa(
+        coords: &[[f64; 3]],
+        radii: &[f64],
+        target_atoms: &[usize],
+        occluder_atoms: &[usize],
+        config: SasaConfig,
+    ) -> Vec<f64> {
+        let sphere_points = generate_fibonacci_sphere(config.n_sphere_points);
+        target_atoms
+            .iter()
+            .map(|&i| {
+                let ci = coords[i];
+                let ri = radii[i] + config.probe_radius;
+                if ri <= 0.0 || sphere_points.is_empty() {
+                    return 0.0;
+                }
+                let mut accessible = 0usize;
+                for u in &sphere_points {
+                    let pt = [ci[0] + u[0] * ri, ci[1] + u[1] * ri, ci[2] + u[2] * ri];
+                    let ok = occluder_atoms.iter().all(|&j| {
+                        if j == i {
+                            return true;
+                        }
+                        let rj = radii[j] + config.probe_radius;
+                        distance_squared(&pt, &coords[j]) > rj * rj
+                    });
+                    if ok {
+                        accessible += 1;
+                    }
+                }
+                (accessible as f64 / sphere_points.len() as f64)
+                    * (4.0 * std::f64::consts::PI * ri * ri)
+            })
+            .collect()
+    }
+
+    fn make_dense_packing(n_atoms: usize, seed: u64) -> (Vec<[f64; 3]>, Vec<f64>, Vec<usize>) {
+        let side = (n_atoms as f64).cbrt().ceil() as usize;
+        let spacing = 2.23;
+        let mut coords = Vec::with_capacity(n_atoms);
+        let mut state = seed;
+        let mut next_jitter = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((state >> 33) as f64) / (u32::MAX as f64) - 0.5;
+            u * 0.6
+        };
+        'outer: for iz in 0..side {
+            for iy in 0..side {
+                for ix in 0..side {
+                    coords.push([
+                        ix as f64 * spacing + next_jitter(),
+                        iy as f64 * spacing + next_jitter(),
+                        iz as f64 * spacing + next_jitter(),
+                    ]);
+                    if coords.len() == n_atoms {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let radii: Vec<f64> = (0..n_atoms)
+            .map(|i| match i % 4 {
+                0 => 1.70,
+                1 => 1.55,
+                2 => 1.52,
+                _ => 1.20,
+            })
+            .collect();
+        let residue_indices: Vec<usize> = (0..n_atoms).map(|i| i / 5).collect();
+        (coords, radii, residue_indices)
+    }
+
+    #[test]
+    fn dense_packing_matches_brute_force_below_and_above_rayon_threshold() {
+        let config = SasaConfig::default(); // 960 sphere points
+                                            // Below threshold: 20 * 960 = 19,200 < 40,000
+                                            // Above threshold: 80 * 960 = 76,800 >= 40,000
+        for &n_atoms in &[20usize, 80usize] {
+            let (coords, radii, res_idx) = make_dense_packing(n_atoms, 0x1234_5678_9abc_def0);
+            let all_atoms: Vec<usize> = (0..n_atoms).collect();
+            let expected =
+                brute_force_per_atom_sasa(&coords, &radii, &all_atoms, &all_atoms, config);
+
+            let model = SasaModel::new(&radii, &res_idx, config);
+            let got_atom = model.per_atom(&coords);
+            let got_res = model.per_residue(&coords);
+            let got_frame = model.evaluate(&coords);
+            let got_total = model.total(&coords);
+
+            assert_eq!(got_atom.len(), n_atoms);
+            for (i, (&g, &e)) in got_atom.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    (g - e).abs() <= 1e-12,
+                    "n_atoms={n_atoms} atom {i}: got {g}, expected {e}, diff={}",
+                    (g - e).abs()
+                );
+            }
+            assert_eq!(got_res.len(), got_frame.dense_per_residue().len());
+            for (r, (&a, &b)) in got_res
+                .iter()
+                .zip(got_frame.dense_per_residue().iter())
+                .enumerate()
+            {
+                assert!(
+                    (a - b).abs() <= 1e-12,
+                    "n_atoms={n_atoms} residue {r}: per_residue={a} vs evaluate={b}"
+                );
+            }
+            let expected_total: f64 = expected.iter().sum();
+            assert!((got_total - expected_total).abs() <= 1e-11);
+            assert!((got_frame.total - expected_total).abs() <= 1e-11);
+        }
+    }
+
+    #[test]
+    fn engulfed_engulfing_and_coincident_atoms_match_brute_force() {
+        let config = SasaConfig::new(1.4, 960);
+        // Atom 0: small (r=1.0 -> ext=2.4) at origin, completely inside Atom 1 (r=3.0 -> ext=4.4) at (0.5, 0, 0)
+        // Atom 2 & 3: coincident identical spheres at (20, 0, 0) -> both 0.0
+        // Atom 4: isolated atom at (40, 0, 0)
+        let coords = [
+            [0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [20.0, 0.0, 0.0],
+            [20.0, 0.0, 0.0],
+            [40.0, 0.0, 0.0],
+        ];
+        let radii = [1.0, 3.0, 1.7, 1.7, 1.5];
+        let res_idx = [0, 1, 2, 2, 4];
+        let all_atoms: Vec<usize> = (0..5).collect();
+
+        let expected = brute_force_per_atom_sasa(&coords, &radii, &all_atoms, &all_atoms, config);
+        let model = SasaModel::new(&radii, &res_idx, config);
+        let frame = model.evaluate(&coords);
+
+        assert_eq!(frame.per_atom[0], 0.0, "engulfed atom must have 0.0 SASA");
+        assert_eq!(
+            frame.per_atom[2], 0.0,
+            "coincident atom 2 must have 0.0 SASA"
+        );
+        assert_eq!(
+            frame.per_atom[3], 0.0,
+            "coincident atom 3 must have 0.0 SASA"
+        );
+        // Residue 0 is occupied (by buried atom 0) so its key must remain in FrameSasa::per_residue.
+        assert_eq!(frame.per_residue.get(&0), Some(&0.0));
+        assert!(!frame.per_residue.contains_key(&3));
+
+        for &i in &[0usize, 1, 4] {
+            let g = frame.per_atom[i];
+            let e = expected[i];
+            assert!(
+                (g - e).abs() <= 1e-12,
+                "atom {i}: got {g}, expected {e}, diff={}",
+                (g - e).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn fully_buried_central_atom_has_zero_sasa() {
+        let config = SasaConfig::new(1.4, 960);
+        // Central atom at origin surrounded closely on all 6 cardinal axes
+        let coords = [
+            [0.0, 0.0, 0.0],
+            [1.5, 0.0, 0.0],
+            [-1.5, 0.0, 0.0],
+            [0.0, 1.5, 0.0],
+            [0.0, -1.5, 0.0],
+            [0.0, 0.0, 1.5],
+            [0.0, 0.0, -1.5],
+        ];
+        let radii = [1.7; 7];
+        let res_idx = [0, 1, 1, 1, 1, 1, 1];
+        let all_atoms: Vec<usize> = (0..7).collect();
+        let expected = brute_force_per_atom_sasa(&coords, &radii, &all_atoms, &all_atoms, config);
+        let model = SasaModel::new(&radii, &res_idx, config);
+        let frame = model.evaluate(&coords);
+
+        assert_eq!(frame.per_atom[0], 0.0);
+        assert_eq!(frame.per_residue.get(&0), Some(&0.0));
+        for (i, (&g, &e)) in frame.per_atom.iter().zip(expected.iter()).enumerate() {
+            assert!((g - e).abs() <= 1e-12, "buried shell atom {i}: {g} vs {e}");
+        }
+    }
+
+    #[test]
+    fn flat_trajectory_methods_match_nested_and_validate_lengths() {
+        let config = SasaConfig::new(1.4, 480);
+        for &n_atoms in &[12usize, 100usize] {
+            let (base_coords, radii, res_idx) = make_dense_packing(n_atoms, 0xabcd_1234_5678_ef01);
+            let nested: Vec<Vec<[f64; 3]>> = (0..5)
+                .map(|f| {
+                    let shift = f as f64 * 0.2;
+                    base_coords
+                        .iter()
+                        .map(|c| [c[0] + shift, c[1], c[2]])
+                        .collect()
+                })
+                .collect();
+            let flat: Vec<[f64; 3]> = nested.iter().flatten().copied().collect();
+
+            let model = SasaModel::new(&radii, &res_idx, config);
+            let expected = model.try_evaluate_trajectory(&nested).unwrap();
+            let got_frames = model.try_evaluate_flat_trajectory(&flat, n_atoms).unwrap();
+            let got_totals = model.try_totals_flat_trajectory(&flat, n_atoms).unwrap();
+            let got_free = evaluate_sasa_flat_trajectory(
+                &flat,
+                n_atoms,
+                &radii,
+                &res_idx,
+                config,
+                ArraySasaOptions::default(),
+            )
+            .unwrap();
+
+            assert_eq!(got_frames, expected);
+            assert_eq!(got_free, expected);
+            assert_eq!(got_totals.len(), expected.len());
+            for (t, f) in got_totals.iter().zip(expected.iter()) {
+                assert!((t - f.total).abs() <= 1e-12);
+            }
+        }
+
+        // Validation: empty trajectory returns empty Vec; mismatched atom count or ragged slice returns Err.
+        let model = SasaModel::new(&[1.7, 1.5], &[0, 1], config);
+        assert!(model
+            .try_evaluate_flat_trajectory(&[], 2)
+            .unwrap()
+            .is_empty());
+        assert!(model.try_totals_flat_trajectory(&[], 2).unwrap().is_empty());
+        assert!(model
+            .try_evaluate_flat_trajectory(&[[0.0; 3]; 3], 3)
+            .is_err());
+        assert!(model
+            .try_evaluate_flat_trajectory(&[[0.0; 3]; 3], 2)
+            .is_err());
+        assert!(model.try_totals_flat_trajectory(&[[0.0; 3]; 3], 2).is_err());
+    }
+
+    #[test]
+    fn compute_sasa_flat_trajectory_from_topology_matches_nested() {
+        use rst_core::topology::{Atom, LjTable, TopologyBuilder};
+
+        let mut b = TopologyBuilder::new("flat_traj_topo");
+        b.set_lj_table(LjTable::new(1, vec![0], vec![0.0], vec![0.0]));
+        let mk_atom = |name: &str, radius: f64| Atom {
+            name: name.to_string(),
+            amber_type: "C".to_string(),
+            lj_type: 0,
+            charge: 0.0,
+            atomic_number: 6,
+            mass: 12.0,
+            radius,
+            screen: 0.72,
+        };
+        b.add_residue("ALA");
+        b.add_atom(mk_atom("CA", 1.7));
+        b.add_residue("GLY");
+        b.add_atom(mk_atom("CA", 1.5));
+        let topo = b.build().unwrap();
+
+        let nested = vec![
+            vec![[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
+            vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+        ];
+        let flat: Vec<[f64; 3]> = nested.iter().flatten().copied().collect();
+        let cfg = SasaConfig::new(1.4, 480);
+
+        let expected = compute_sasa_trajectory_from_topology(
+            &topo,
+            &nested,
+            cfg,
+            Some(&SubsetSelection::Residues(vec![0])),
+            TopologySasaMode::InContext { context: None },
+        )
+        .unwrap();
+        let got = compute_sasa_flat_trajectory_from_topology(
+            &topo,
+            &flat,
+            2,
+            cfg,
+            Some(&SubsetSelection::Residues(vec![0])),
+            TopologySasaMode::InContext { context: None },
+        )
+        .unwrap();
+
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn sparse_extreme_bounding_box_handles_far_apart_atoms_without_oom() {
+        let config = SasaConfig::new(1.4, 480);
+        // Cluster of 3 atoms near origin + 1 extreme outlier 1e7 Å away
+        let coords = [
+            [0.0, 0.0, 0.0],
+            [2.5, 0.0, 0.0],
+            [1.2, 2.0, 0.0],
+            [1.0e7, -1.0e7, 1.0e7],
+        ];
+        let radii = [1.7, 1.5, 1.6, 1.7];
+        let res_idx = [0, 0, 1, 2];
+        let all_atoms = [0, 1, 2, 3];
+
+        let expected = brute_force_per_atom_sasa(&coords, &radii, &all_atoms, &all_atoms, config);
+        let model = SasaModel::new(&radii, &res_idx, config);
+        let got = model.per_atom(&coords);
+
+        for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (g - e).abs() <= 1e-12,
+                "sparse atom {i}: got {g}, expected {e}"
+            );
+        }
+        let isolated_expected = 4.0 * std::f64::consts::PI * (1.7 + 1.4_f64).powi(2);
+        assert!((got[3] - isolated_expected).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn evaluate_trajectory_frame_parallel_and_intra_frame_parallel_match_single_frame() {
+        let config = SasaConfig::new(1.4, 480);
+        // 12 atoms * 480 = 5,760 < 40,000 (frame-parallel path)
+        // 100 atoms * 480 = 48,000 >= 40,000 (intra-frame-parallel path)
+        for &n_atoms in &[12usize, 100usize] {
+            let (base_coords, radii, res_idx) = make_dense_packing(n_atoms, 0xfeed_face_cafe_beef);
+            let frames: Vec<Vec<[f64; 3]>> = (0..6)
+                .map(|f| {
+                    let shift = f as f64 * 0.25;
+                    base_coords
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let s = if i % 2 == 0 { shift } else { -shift * 0.5 };
+                            [c[0] + s, c[1], c[2]]
+                        })
+                        .collect()
+                })
+                .collect();
+
+            let model = SasaModel::new(&radii, &res_idx, config);
+            let traj = model.evaluate_trajectory(&frames);
+            assert_eq!(traj.len(), frames.len());
+            for (f, (got, frame_coords)) in traj.iter().zip(frames.iter()).enumerate() {
+                let single = model.evaluate(frame_coords);
+                assert_eq!(got.per_atom.len(), single.per_atom.len());
+                for (i, (&a, &b)) in got.per_atom.iter().zip(single.per_atom.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 1e-12,
+                        "n_atoms={n_atoms} frame {f} atom {i}: {a} vs {b}"
+                    );
+                }
+                assert!((got.total - single.total).abs() <= 1e-11);
+                assert_eq!(got.per_residue.len(), single.per_residue.len());
+                for (&k, &v) in &single.per_residue {
+                    assert!((got.per_residue[&k] - v).abs() <= 1e-11);
+                }
+            }
+        }
     }
 }

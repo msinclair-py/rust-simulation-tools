@@ -58,6 +58,10 @@ const B0: [f64; 15] = [
 // Auxiliary A and B integrals (Mulliken formulation)
 // ============================================================================
 
+/// Maximum size for stack-allocated auxiliary A/B integral arrays.
+/// For AM1 elements up to I (n=5) or even n=6, `ntotal + 2 <= 15 < 16`.
+const MAX_AUX_INTEGRALS: usize = 16;
+
 /// Compute auxiliary A integrals: A_n(p) = integral from 1 to infinity of t^n * exp(-p*t) dt
 ///
 /// Uses the recurrence: A(1) = exp(-p)/p, A(n+1) = (n*A(n) + exp(-p))/p
@@ -65,8 +69,9 @@ const B0: [f64; 15] = [
 /// Returns an array of A(1)..A(ntotal+1), 1-indexed to match the Fortran convention.
 /// a_out[i] corresponds to A_{i-1}(p) in mathematical notation, but we follow
 /// the SQM convention where A(1) = A_0(p), A(2) = A_1(p), etc.
-fn compute_a_integrals(ntotal: usize, alpha: f64) -> Vec<f64> {
-    let mut a = vec![0.0; ntotal + 2]; // indices 0..=ntotal+1, but 0 is unused
+fn compute_a_integrals(ntotal: usize, alpha: f64) -> [f64; MAX_AUX_INTEGRALS] {
+    debug_assert!(ntotal + 1 < MAX_AUX_INTEGRALS);
+    let mut a = [0.0; MAX_AUX_INTEGRALS]; // indices 0..=ntotal+1, 0 is unused
 
     let c = (-alpha).exp();
     let ralpha = 1.0 / alpha;
@@ -86,8 +91,9 @@ fn compute_a_integrals(ntotal: usize, alpha: f64) -> Vec<f64> {
 ///
 /// Returns array B[1]..B[ntotal+1], 1-indexed (SQM convention).
 #[allow(clippy::manual_memcpy)]
-fn compute_b_integrals(ntotal: usize, beta: f64) -> Vec<f64> {
-    let mut b = vec![0.0; ntotal + 2];
+fn compute_b_integrals(ntotal: usize, beta: f64) -> [f64; MAX_AUX_INTEGRALS] {
+    debug_assert!(ntotal + 1 < MAX_AUX_INTEGRALS);
+    let mut b = [0.0; MAX_AUX_INTEGRALS];
     let absx = beta.abs();
 
     // Zero argument
@@ -128,8 +134,8 @@ fn compute_b_integrals(ntotal: usize, beta: f64) -> Vec<f64> {
         15
     };
 
-    // betpow[m] = (-beta)^m
-    let mut betpow = vec![0.0; last + 2];
+    // betpow[m] = (-beta)^m (last <= 15, so 16 elements suffice)
+    let mut betpow = [0.0; 16];
     betpow[0] = 1.0; // (-beta)^0 = 1 (0-indexed for computation)
     for m in 1..=last {
         betpow[m] = -beta * betpow[m - 1];
@@ -384,8 +390,8 @@ pub fn compute_overlap_matrix(mol: &Am1Molecule) -> DMatrix<f64> {
                 for mj in 0..nj {
                     let gi = ai.basis_offset + mi;
                     let gj = aj.basis_offset + mj;
-                    s[(gi, gj)] = rotated[(mi, mj)];
-                    s[(gj, gi)] = rotated[(mi, mj)];
+                    s[(gi, gj)] = rotated[mi][mj];
+                    s[(gj, gi)] = rotated[mi][mj];
                 }
             }
         }
@@ -528,8 +534,8 @@ fn overlap_val_and_deriv_bohr(
     let a = compute_a_integrals(ntotal + 1, p);
     let b = compute_b_integrals(ntotal + 1, q);
 
-    let mut da = vec![0.0; ntotal + 2];
-    let mut db = vec![0.0; ntotal + 2];
+    let mut da = [0.0; MAX_AUX_INTEGRALS];
+    let mut db = [0.0; MAX_AUX_INTEGRALS];
     for k in 1..=(ntotal + 1) {
         da[k] = -dp_dr * a[k + 1];
         db[k] = -dq_dr * b[k + 1];
@@ -629,15 +635,15 @@ fn rotate_overlap_block(
     ni: usize,
     nj: usize,
     dc: &[f64; 3],
-) -> DMatrix<f64> {
-    let mut global = DMatrix::zeros(ni, nj);
+) -> [[f64; 4]; 4] {
+    let mut global = [[0.0; 4]; 4];
 
     let ca = dc[0]; // direction cosine along x
     let cb = dc[1]; // direction cosine along y
     let cc = dc[2]; // direction cosine along z
 
     // s(A)-s(B): no rotation
-    global[(0, 0)] = local.ss;
+    global[0][0] = local.ss;
 
     // s(A)-p(B): project sigma overlap onto cartesian directions
     if nj >= 4 {
@@ -645,18 +651,18 @@ fn rotate_overlap_block(
         // The sigma direction is along the bond (dc).
         // S_global(s_A, p_x_B) = dc[0] * S_local(s_A, p_sigma_B)
         // etc.
-        global[(0, 1)] = ca * local.sp;
-        global[(0, 2)] = cb * local.sp;
-        global[(0, 3)] = cc * local.sp;
+        global[0][1] = ca * local.sp;
+        global[0][2] = cb * local.sp;
+        global[0][3] = cc * local.sp;
     }
 
     // p(A)-s(B): project sigma overlap onto cartesian directions
     if ni >= 4 {
         // S_global(p_x_A, s_B) = dc[0] * S_local(p_sigma_A, s_B)
         // etc.
-        global[(1, 0)] = ca * local.ps;
-        global[(2, 0)] = cb * local.ps;
-        global[(3, 0)] = cc * local.ps;
+        global[1][0] = ca * local.ps;
+        global[2][0] = cb * local.ps;
+        global[3][0] = cc * local.ps;
     }
 
     // p(A)-p(B): rotate using local coordinate frame
@@ -681,7 +687,7 @@ fn rotate_overlap_block(
             //   = ex[mu]*ex[nu]*S_pi + ey[mu]*ey[nu]*S_pi + ez[mu]*ez[nu]*S_sigma
             for mu in 0..3usize {
                 for nu in 0..3usize {
-                    global[(mu + 1, nu + 1)] =
+                    global[mu + 1][nu + 1] =
                         ex[mu] * ex[nu] * s_pi + ey[mu] * ey[nu] * s_pi + ez[mu] * ez[nu] * s_sigma;
                 }
             }
@@ -694,9 +700,9 @@ fn rotate_overlap_block(
             // If cc < 0: sigma along -z, pi along x and y
             //   S(px,px) = S_pi, S(py,py) = S_pi, S(pz,pz) = S_sigma
             // Off-diagonals are zero.
-            global[(1, 1)] = s_pi;
-            global[(2, 2)] = s_pi;
-            global[(3, 3)] = s_sigma;
+            global[1][1] = s_pi;
+            global[2][2] = s_pi;
+            global[3][3] = s_sigma;
         }
     }
 

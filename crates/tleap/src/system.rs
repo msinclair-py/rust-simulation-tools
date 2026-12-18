@@ -5,8 +5,6 @@
 //! (PDB, mol2, mmCIF), modified during solvation and ion placement, and ultimately
 //! serialized to AMBER prmtop/inpcrd files.
 
-use std::collections::HashMap;
-
 // ---------------------------------------------------------------------------
 // Atom
 // ---------------------------------------------------------------------------
@@ -422,22 +420,28 @@ impl System {
             self.residues.len(),
             "order must cover every residue"
         );
-        let mut old_to_new_atom = vec![usize::MAX; self.atoms.len()];
-        let mut atoms = Vec::with_capacity(self.atoms.len());
-        let mut residues = Vec::with_capacity(self.residues.len());
+        let n_atoms = self.atoms.len();
+        let n_res = self.residues.len();
+        let mut old_atoms: Vec<Option<Atom>> = self.atoms.drain(..).map(Some).collect();
+        let mut old_residues: Vec<Option<Residue>> = self.residues.drain(..).map(Some).collect();
+        let mut old_to_new_atom = vec![usize::MAX; n_atoms];
+        let mut atoms = Vec::with_capacity(n_atoms);
+        let mut residues = Vec::with_capacity(n_res);
         for (new_res, &old_res) in order.iter().enumerate() {
-            let res = &self.residues[old_res];
+            let mut res = old_residues[old_res]
+                .take()
+                .expect("order must be a permutation of the residues");
             let start = atoms.len();
             for old_atom in res.atom_range.clone() {
                 old_to_new_atom[old_atom] = atoms.len();
-                let mut atom = self.atoms[old_atom].clone();
+                let mut atom = old_atoms[old_atom]
+                    .take()
+                    .expect("order must be a permutation of the residues");
                 atom.residue_idx = new_res;
                 atoms.push(atom);
             }
-            residues.push(Residue {
-                atom_range: start..atoms.len(),
-                ..res.clone()
-            });
+            res.atom_range = start..atoms.len();
+            residues.push(res);
         }
         assert!(
             old_to_new_atom.iter().all(|&i| i != usize::MAX),
@@ -470,25 +474,25 @@ impl System {
             uf.union(bond.atom1, bond.atom2);
         }
 
-        // Group atom indices by their root representative.
-        let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
+        // Group atom indices by their root representative using a flat index table.
+        // Iterating i in 0..n guarantees each molecule's atom_indices are ascending
+        // and molecules are ordered by their smallest atom index without sorting.
+        let mut root_to_mol: Vec<usize> = vec![usize::MAX; n];
+        let mut molecules: Vec<Molecule> = Vec::new();
         for i in 0..n {
             let root = uf.find(i);
-            components.entry(root).or_default().push(i);
+            let mol_idx = root_to_mol[root];
+            if mol_idx == usize::MAX {
+                let idx = molecules.len();
+                root_to_mol[root] = idx;
+                molecules.push(Molecule {
+                    atom_indices: vec![i],
+                });
+            } else {
+                molecules[mol_idx].atom_indices.push(i);
+            }
         }
 
-        // Build molecule list, sorted by first atom index.
-        let mut molecules: Vec<Molecule> = components
-            .into_values()
-            .map(|mut indices| {
-                indices.sort_unstable();
-                Molecule {
-                    atom_indices: indices,
-                }
-            })
-            .collect();
-
-        molecules.sort_by_key(|m| m.atom_indices[0]);
         molecules
     }
 

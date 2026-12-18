@@ -12,7 +12,6 @@ mod born;
 mod builder;
 mod hmr;
 
-use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::forcefield::CmapGrid;
@@ -275,7 +274,9 @@ pub struct Topology {
     box_info: Option<BoxInfo>,
 
     // Derived by the builder.
-    exclusions: Vec<Vec<usize>>,
+    atom_residue_indices: Vec<usize>,
+    exclusion_offsets: Vec<usize>,
+    exclusion_partners: Vec<usize>,
     pairs_14: Vec<Pair14>,
 }
 
@@ -360,11 +361,12 @@ impl Topology {
 
     /// The residue index of each atom.
     pub fn atom_residue_indices(&self) -> Vec<usize> {
-        let mut result = vec![0; self.n_atoms()];
-        for r in 0..self.n_residues() {
-            result[self.residue_range(r)].fill(r);
-        }
-        result
+        self.atom_residue_indices.clone()
+    }
+
+    /// Cached slice mapping each atom index to its 0-based residue index.
+    pub fn atom_residue_indices_slice(&self) -> &[usize] {
+        &self.atom_residue_indices
     }
 
     // ---- nonbonded ----
@@ -401,16 +403,17 @@ impl Topology {
     /// Atoms excluded from the regular nonbonded interaction with atom `i`
     /// that have a higher index: every atom within three bonds, so 1-4
     /// pairs are excluded here and handled by [`Self::pairs_14`].
+    #[inline]
     pub fn excluded_partners(&self, i: usize) -> &[usize] {
-        &self.exclusions[i]
+        let start = self.exclusion_offsets[i];
+        let end = self.exclusion_offsets[i + 1];
+        &self.exclusion_partners[start..end]
     }
 
     /// Every excluded pair `(i, j)` with `i < j`.
     pub fn excluded_pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.exclusions
-            .iter()
-            .enumerate()
-            .flat_map(|(i, js)| js.iter().map(move |&j| (i, j)))
+        (0..self.n_atoms())
+            .flat_map(move |i| self.excluded_partners(i).iter().map(move |&j| (i, j)))
     }
 
     /// Scaled 1-4 pairs, each once, with the scaling of the dihedral term
@@ -524,7 +527,7 @@ impl Topology {
     }
 
     pub(crate) fn group_canonical_atoms(&self, canonical_atoms: Vec<usize>) -> AtomSelection {
-        let atom_res = self.atom_residue_indices();
+        let atom_res = self.atom_residue_indices_slice();
         let mut residue_offsets = Vec::new();
         let mut residue_indices = Vec::new();
         let mut residue_labels = Vec::new();
@@ -592,32 +595,38 @@ impl Topology {
     /// dropped atom are no longer excluded: subset whole molecules or
     /// residues to keep the original physics.
     pub fn subset(&self, atoms: &[usize]) -> Result<Topology, String> {
-        if let Some(&bad) = atoms.iter().find(|&&a| a >= self.n_atoms()) {
-            return Err(format!("subset atom {bad} out of range"));
+        let mut old_to_new = vec![usize::MAX; self.n_atoms()];
+        for (n, &o) in atoms.iter().enumerate() {
+            if o >= self.n_atoms() {
+                return Err(format!("subset atom {o} out of range"));
+            }
+            if old_to_new[o] != usize::MAX {
+                return Err("subset atoms must be distinct".into());
+            }
+            old_to_new[o] = n;
         }
-        let new: HashMap<usize, usize> = atoms.iter().enumerate().map(|(n, &o)| (o, n)).collect();
-        if new.len() != atoms.len() {
-            return Err("subset atoms must be distinct".into());
-        }
-        let map = |old: usize| new.get(&old).copied();
+        let map = |old: usize| {
+            let v = old_to_new[old];
+            (v != usize::MAX).then_some(v)
+        };
 
         let mut b = TopologyBuilder::new(&self.title);
         b.set_lj_table(self.lj.clone());
         b.set_radius_set_label(self.radius_set_label.clone());
-        let residue_of = self.atom_residue_indices();
+        let residue_of = self.atom_residue_indices_slice();
         let mut last_residue = None;
-        let mut closed_residues = std::collections::HashSet::new();
+        let mut closed_residues = vec![false; self.n_residues()];
         for &old in atoms {
             let r = residue_of[old];
             if last_residue != Some(r) {
-                if closed_residues.contains(&r) {
+                if closed_residues[r] {
                     return Err(format!(
                         "subset atoms of residue {r} ({}) must be contiguous",
                         self.residue_labels[r]
                     ));
                 }
                 if let Some(prev) = last_residue {
-                    closed_residues.insert(prev);
+                    closed_residues[prev] = true;
                 }
                 b.add_residue(&self.residue_labels[r]);
                 last_residue = Some(r);
@@ -660,7 +669,7 @@ impl Topology {
                 });
             }
         }
-        b.build()
+        b.into_topology()
     }
 
     /// Write this topology to an AMBER7-format prmtop file.

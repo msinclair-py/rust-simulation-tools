@@ -102,6 +102,8 @@ pub fn parse_prmtop_str(text: &str) -> Result<Topology, String> {
         }
     }
 
+    let mut names_iter = names.into_iter();
+    let mut amber_types_iter = amber_types.into_iter();
     let mut next_residue = 0;
     for i in 0..n_atoms {
         while next_residue < n_residues && res_ptr[next_residue] - 1 == i as i64 {
@@ -113,8 +115,8 @@ pub fn parse_prmtop_str(text: &str) -> Result<Topology, String> {
             return Err(format!("Invalid ATOM_TYPE_INDEX at atom {i}: {t}"));
         }
         b.add_atom(Atom {
-            name: names[i].clone(),
-            amber_type: amber_types.get(i).cloned().unwrap_or_default(),
+            name: names_iter.next().unwrap(),
+            amber_type: amber_types_iter.next().unwrap_or_default(),
             lj_type: (t - 1) as usize,
             charge: charges[i] / AMBER_CHARGE_FACTOR,
             atomic_number: atomic_numbers.get(i).copied().unwrap_or(0),
@@ -243,7 +245,7 @@ fn read_box(p: &Sections, num_extra_points: i64) -> Result<BoxInfo, String> {
 }
 
 /// Read the AMBER `CMAP_*` sections, if present.
-fn read_cmap(p: &Sections, b: &mut TopologyBuilder) -> Result<(), String> {
+fn read_cmap(p: &Sections<'_>, b: &mut TopologyBuilder) -> Result<(), String> {
     let Ok(count) = p.integers("CMAP_COUNT") else {
         return Ok(());
     };
@@ -258,7 +260,12 @@ fn read_cmap(p: &Sections, b: &mut TopologyBuilder) -> Result<(), String> {
     for (i, &res) in resolutions.iter().enumerate() {
         let flag = format!("CMAP_PARAMETER_{:02}", i + 1);
         b.add_cmap_grid(CmapGrid {
-            title: p.comments.get(&flag).cloned().unwrap_or_default(),
+            title: p
+                .comments
+                .get(flag.as_str())
+                .copied()
+                .unwrap_or_default()
+                .to_string(),
             resolution: res as usize,
             values: p.floats(&flag)?,
         });
@@ -303,34 +310,32 @@ fn element_from_mass(mass: f64) -> i32 {
 // FLAG/FORMAT sections
 // ============================================================================
 
-/// The raw data lines of each `%FLAG` section.
-struct Sections {
-    sections: HashMap<String, Vec<String>>,
+/// The raw data lines of each `%FLAG` section (borrowing directly from input text).
+struct Sections<'a> {
+    sections: HashMap<&'a str, Vec<&'a str>>,
     /// First `%COMMENT` line of each section, without the prefix.
-    comments: HashMap<String, String>,
+    comments: HashMap<&'a str, &'a str>,
 }
 
-impl Sections {
-    fn parse(text: &str) -> Self {
-        let mut sections = HashMap::new();
+impl<'a> Sections<'a> {
+    fn parse(text: &'a str) -> Self {
+        let mut sections = HashMap::with_capacity(48);
         let mut comments = HashMap::new();
-        let mut current: Option<(String, Vec<String>)> = None;
+        let mut current: Option<(&'a str, Vec<&'a str>)> = None;
         for line in text.lines() {
             if let Some(flag) = line.strip_prefix("%FLAG") {
                 if let Some((f, data)) = current.take() {
                     sections.insert(f, data);
                 }
-                current = Some((flag.trim().to_string(), Vec::new()));
+                current = Some((flag.trim(), Vec::new()));
             } else if let Some(comment) = line.strip_prefix("%COMMENT") {
                 if let Some((f, _)) = &current {
-                    comments
-                        .entry(f.clone())
-                        .or_insert_with(|| comment.trim().to_string());
+                    comments.entry(*f).or_insert_with(|| comment.trim());
                 }
             } else if line.starts_with("%FORMAT") || line.starts_with("%VERSION") {
                 continue;
             } else if let Some((_, data)) = &mut current {
-                data.push(line.to_string());
+                data.push(line);
             }
         }
         if let Some((f, data)) = current {
@@ -339,39 +344,46 @@ impl Sections {
         Self { sections, comments }
     }
 
-    fn lines(&self, flag: &str) -> Result<&Vec<String>, String> {
+    fn lines(&self, flag: &str) -> Result<&[&'a str], String> {
         self.sections
             .get(flag)
+            .map(|v| v.as_slice())
             .ok_or_else(|| format!("Missing section: {}", flag))
     }
 
-    fn title(&self) -> String {
+    fn title(&self) -> &'a str {
         self.lines("TITLE")
             .ok()
-            .and_then(|l| l.first().cloned())
-            .unwrap_or_default()
+            .and_then(|l| l.first().copied())
+            .unwrap_or("")
     }
 
     fn integers(&self, flag: &str) -> Result<Vec<i64>, String> {
-        self.lines(flag)?
-            .iter()
-            .flat_map(|l| l.split_whitespace())
-            .map(|w| {
-                w.parse()
-                    .map_err(|e| format!("Failed to parse integer in {}: {}", flag, e))
-            })
-            .collect()
+        let lines = self.lines(flag)?;
+        let mut out = Vec::with_capacity(lines.len().saturating_mul(10));
+        for line in lines {
+            for w in line.split_whitespace() {
+                out.push(
+                    w.parse()
+                        .map_err(|e| format!("Failed to parse integer in {}: {}", flag, e))?,
+                );
+            }
+        }
+        Ok(out)
     }
 
     fn floats(&self, flag: &str) -> Result<Vec<f64>, String> {
-        self.lines(flag)?
-            .iter()
-            .flat_map(|l| l.split_whitespace())
-            .map(|w| {
-                w.parse()
-                    .map_err(|e| format!("Failed to parse float in {}: {}", flag, e))
-            })
-            .collect()
+        let lines = self.lines(flag)?;
+        let mut out = Vec::with_capacity(lines.len().saturating_mul(5));
+        for line in lines {
+            for w in line.split_whitespace() {
+                out.push(
+                    w.parse()
+                        .map_err(|e| format!("Failed to parse float in {}: {}", flag, e))?,
+                );
+            }
+        }
+        Ok(out)
     }
 
     /// Integer records of `N` values; an absent section has none.
@@ -389,8 +401,10 @@ impl Sections {
 
     /// Fixed-width strings (atom names, residue labels).
     fn strings(&self, flag: &str, width: usize) -> Result<Vec<String>, String> {
-        let mut values = Vec::new();
-        for line in self.lines(flag)? {
+        let lines = self.lines(flag)?;
+        let per_line = 80 / width.max(1);
+        let mut values = Vec::with_capacity(lines.len().saturating_mul(per_line));
+        for line in lines {
             let mut pos = 0;
             while pos + width <= line.len() {
                 values.push(line[pos..pos + width].trim().to_string());

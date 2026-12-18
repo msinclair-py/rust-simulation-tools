@@ -7,3 +7,10 @@ edition = "2021"
 rst-core = { path = "../core" }
 rst-am1 = { path = "../am1" }
 log = "0.4"
+
+[dev-dependencies]
+criterion = "0.8"
+
+[[bench]]
+name = "antechamber_bench"
+harness = false

@@ -253,6 +253,68 @@ fn lbfgs_optimizes_distorted_formaldehyde_and_handles_single_atom() {
     assert!(opt_cl.rms_gradient_kcal.abs() < 1e-12);
 }
 
+#[test]
+fn large_ligand_over_100_atoms_uses_lbfgs_fallback_and_lowers_energy() {
+    // Linear alkane C34H70: 104 atoms (3N = 312 > 300), exercising the L-BFGS (m=25) fallback.
+    let n_carbons = 34usize;
+    let mut z = Vec::with_capacity(3 * n_carbons + 2);
+    let mut coords = Vec::with_capacity(3 * n_carbons + 2);
+    // Slightly stretched C-C (1.60 A) and C-H (1.14 A) bonds so there is a clear initial force
+    let cc = 1.60_f64;
+    let ch = 1.14_f64;
+    let half_angle = (109.47_f64 / 2.0).to_radians();
+    let dx = cc * half_angle.sin();
+    let dy = cc * half_angle.cos();
+
+    for i in 0..n_carbons {
+        let x = i as f64 * dx;
+        let y = if i % 2 == 0 { 0.0 } else { dy };
+        z.push(6);
+        coords.push([x, y, 0.0]);
+        let sign = if i % 2 == 0 { -1.0 } else { 1.0 };
+        z.push(1);
+        coords.push([x, y + sign * ch * 0.577, ch * 0.816]);
+        z.push(1);
+        coords.push([x, y + sign * ch * 0.577, -ch * 0.816]);
+    }
+    z.push(1);
+    coords.push([-ch * 0.816, dy * 0.5, 0.0]);
+    let last_x = (n_carbons - 1) as f64 * dx;
+    let last_even = (n_carbons - 1).is_multiple_of(2);
+    let last_y = if last_even { 0.0 } else { dy };
+    let end_sign = if last_even { 1.0 } else { -1.0 };
+    z.push(1);
+    coords.push([last_x + ch * 0.816, last_y + end_sign * ch * 0.577, 0.0]);
+
+    assert_eq!(z.len(), 104);
+    assert!(z.len() * 3 > 300);
+
+    let init_scf = compute_am1(&z, &coords, 0, None).unwrap();
+
+    let cfg = Am1OptConfig {
+        max_steps: 3,
+        ..Default::default()
+    };
+    let opt = optimize_am1_geometry(&z, &coords, 0, Some(cfg.clone())).unwrap();
+    assert!(
+        opt.n_steps >= 2,
+        "expected multiple L-BFGS steps, got {}",
+        opt.n_steps
+    );
+    assert!(opt.scf.converged, "final polished SCF should converge");
+    assert!(
+        opt.scf.rms_density_change < cfg.scf_config.convergence,
+        "final SCF should be polished to tight tolerance: {:.3e}",
+        opt.scf.rms_density_change
+    );
+    assert!(
+        opt.scf.total_energy < init_scf.total_energy - 0.5,
+        "L-BFGS fallback should substantially lower total energy: init={:.4}, opt={:.4}",
+        init_scf.total_energy,
+        opt.scf.total_energy
+    );
+}
+
 fn find_on_path(bin: &str) -> Option<std::path::PathBuf> {
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)

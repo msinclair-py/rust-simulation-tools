@@ -101,13 +101,12 @@ fn mark_delocalized_bonds(mol: &mut AcMolecule) {
         let mut has_single = false;
         let mut has_double = false;
 
-        for (bi, bond) in mol.bonds.iter().enumerate() {
+        for &bi in &center.incident_bonds {
+            let bond = &mol.bonds[bi];
             let other = if bond.atom1 == center_idx {
                 bond.atom2
-            } else if bond.atom2 == center_idx {
-                bond.atom1
             } else {
-                continue;
+                bond.atom1
             };
             let nbr = &mol.atoms[other];
             if nbr.atomic_number == 8 && nbr.degree == 1 {

@@ -314,3 +314,57 @@ def test_compute_ipsae2_d0_scaling_and_overrides():
     )
     assert small_rows[0]["d0_12"] == pytest.approx(1.0)
     assert small_rows[0]["ipsae12"] == pytest.approx(0.2, abs=1e-6)
+
+
+def test_compute_ipsae_non_contiguous_and_strided_arrays():
+    """F-contiguous and strided coords/PAE/pLDDT match C-contiguous inputs."""
+    coords = np.array(
+        [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+        dtype=np.float64,
+    )
+    chains = ["A", "A", "B", "B"]
+    types = ["prot", "prot", "prot", "prot"]
+    pae_2d = np.array(
+        [
+            [0.0, 1.0, 2.0, 5.0],
+            [1.0, 0.0, 3.0, 4.0],
+            [2.5, 3.5, 0.0, 1.0],
+            [6.0, 4.5, 1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    plddt = np.array([90.0, 85.0, 80.0, 75.0], dtype=np.float64)
+
+    expected = compute_ipsae2_from_arrays(coords, chains, types, pae_2d, plddt=plddt)
+
+    # F-contiguous coords & PAE + strided plddt
+    got_f = compute_ipsae2_from_arrays(
+        np.asfortranarray(coords),
+        chains,
+        types,
+        np.asfortranarray(pae_2d),
+        plddt=np.repeat(plddt, 2)[::2],
+    )
+    assert got_f[0]["ipsae12"] == pytest.approx(expected[0]["ipsae12"], abs=1e-12)
+    assert got_f[0]["ipsae21"] == pytest.approx(expected[0]["ipsae21"], abs=1e-12)
+
+    # Strided 1D PAE
+    pae_1d_strided = np.repeat(pae_2d.ravel(), 2)[::2]
+    got_1d = compute_ipsae2_from_arrays(coords, chains, types, pae_1d_strided, plddt=plddt)
+    assert got_1d[0]["ipsae12"] == pytest.approx(expected[0]["ipsae12"], abs=1e-12)
+    assert got_1d[0]["ipsae21"] == pytest.approx(expected[0]["ipsae21"], abs=1e-12)
+
+    # compute_ipsae_from_arrays with strided 1D plddt and pae
+    expected_v1 = compute_ipsae_from_arrays(
+        coords, chains, {"A": "protein", "B": "protein"}, plddt, pae_2d.ravel()
+    )
+    got_v1 = compute_ipsae_from_arrays(
+        np.asfortranarray(coords),
+        chains,
+        {"A": "protein", "B": "protein"},
+        np.repeat(plddt, 2)[::2],
+        pae_1d_strided,
+    )
+    assert got_v1["max_pairs"][0]["ipSAE"] == pytest.approx(
+        expected_v1["max_pairs"][0]["ipSAE"], abs=1e-12
+    )

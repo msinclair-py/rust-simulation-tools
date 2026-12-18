@@ -76,3 +76,50 @@ fn empty_range_and_zero_stride_are_rejected() {
     };
     assert!(reader.frames(zero_stride).is_err());
 }
+
+#[test]
+fn read_all_flat_and_unwrap_dcd_flat_match_legacy_and_strides() {
+    use rst_core::wrapping::{unwrap_dcd, unwrap_dcd_flat};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flat.dcd");
+    let frames: Vec<Vec<[f64; 3]>> = (0..6)
+        .map(|f| {
+            vec![
+                [(f as f64) * 3.0, 1.0, 2.0],
+                [(f as f64) * 3.0 + 1.0, 1.5, 2.5],
+            ]
+        })
+        .collect();
+    let boxes = [[20.0, 20.0, 20.0]; 6];
+    common::write_dcd(&path, &frames, Some(&boxes));
+
+    // read_all_flat parity with read_all
+    let mut r1 = DcdReader::open(&path).unwrap();
+    let legacy = r1.read_all().unwrap();
+    let mut r2 = DcdReader::open(&path).unwrap();
+    let flat = r2.read_all_flat().unwrap();
+    assert_eq!(flat.n_frames, 6);
+    assert_eq!(flat.n_atoms, 2);
+    assert_eq!(flat.unit_cells, legacy.unit_cells);
+    let expected_flat: Vec<[f64; 3]> = legacy.positions.into_iter().flatten().collect();
+    assert_eq!(flat.positions, expected_flat);
+
+    // unwrap_dcd_flat parity for stride == 1 and stride > 1
+    for range in [
+        FrameRange::default(),
+        FrameRange {
+            start: 1,
+            end: Some(6),
+            stride: 2,
+        },
+    ] {
+        let u_legacy = unwrap_dcd(&path, range, None, None).unwrap();
+        let u_flat = unwrap_dcd_flat(&path, range, None, None).unwrap();
+        assert_eq!(u_flat.n_frames, u_legacy.positions.len());
+        assert_eq!(u_flat.n_atoms, 2);
+        assert_eq!(u_flat.box_lengths, u_legacy.box_lengths);
+        let expected: Vec<[f64; 3]> = u_legacy.positions.into_iter().flatten().collect();
+        assert_eq!(u_flat.positions, expected);
+    }
+}

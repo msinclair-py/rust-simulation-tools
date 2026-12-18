@@ -2,9 +2,13 @@
 
 mod common;
 
+use rst_core::kabsch::{kabsch_align, kabsch_align_in_place, kabsch_align_into};
 use rst_core::topology::{Atom, Bond, BondType, LjTable, Topology, TopologyBuilder};
 use rst_core::trajectory::FrameRange;
-use rst_core::wrapping::{unwrap_dcd, unwrap_system, UnwrapDcdError};
+use rst_core::wrapping::{
+    unwrap_dcd, unwrap_system, unwrap_system_in_place, unwrap_system_into, FragmentUnwrapper,
+    UnwrapDcdError,
+};
 
 #[test]
 fn atom_crossing_the_box_edge_is_unwrapped() {
@@ -128,4 +132,60 @@ fn unwrap_dcd_reconstructs_broken_fragments_and_matches_unwrap_system() {
     // Mismatched fragment_indices length -> Invalid error
     let err = unwrap_dcd(&path, FrameRange::default(), Some(&[0]), None).unwrap_err();
     assert!(matches!(err, UnwrapDcdError::Invalid(_)), "{err}");
+
+    // Flat _into, _in_place, and streaming FragmentUnwrapper match unwrap_system and unwrap_dcd.
+    let n_atoms = 3;
+    let flat_raw: Vec<[f64; 3]> = f32_frames.iter().flatten().copied().collect();
+    let mut flat_into = vec![[0.0; 3]; flat_raw.len()];
+    unwrap_system_into(
+        &flat_raw,
+        n_atoms,
+        &boxes,
+        Some(&fragments),
+        Some(&topo),
+        &mut flat_into,
+    )
+    .unwrap();
+
+    let mut flat_in_place = flat_raw.clone();
+    unwrap_system_in_place(
+        &mut flat_in_place,
+        n_atoms,
+        &boxes,
+        Some(&fragments),
+        Some(&topo),
+    )
+    .unwrap();
+
+    let mut flat_streamed = flat_raw.clone();
+    let mut unwrapper = FragmentUnwrapper::new(n_atoms, Some(&fragments), Some(&topo)).unwrap();
+    for (frame, &box_dims) in flat_streamed.chunks_exact_mut(n_atoms).zip(boxes.iter()) {
+        unwrapper.unwrap_frame_in_place(frame, box_dims).unwrap();
+    }
+
+    let expected_flat: Vec<[f64; 3]> = expected_both.iter().flatten().copied().collect();
+    assert_eq!(flat_into, expected_flat);
+    assert_eq!(flat_in_place, expected_flat);
+    assert_eq!(flat_streamed, expected_flat);
+
+    // Kabsch flat _into and _in_place match legacy kabsch_align on the unwrapped frames.
+    let reference = &got_both.positions[0];
+    let align_indices = [0usize, 1, 2];
+    let legacy_aligned = kabsch_align(&got_both.positions, reference, &align_indices);
+    let legacy_flat: Vec<[f64; 3]> = legacy_aligned.iter().flatten().copied().collect();
+
+    let mut kabsch_out = vec![[0.0; 3]; flat_into.len()];
+    kabsch_align_into(
+        &flat_into,
+        n_atoms,
+        reference,
+        &align_indices,
+        &mut kabsch_out,
+    )
+    .unwrap();
+    assert_eq!(kabsch_out, legacy_flat);
+
+    let mut kabsch_in_place = flat_into.clone();
+    kabsch_align_in_place(&mut kabsch_in_place, n_atoms, reference, &align_indices).unwrap();
+    assert_eq!(kabsch_in_place, legacy_flat);
 }

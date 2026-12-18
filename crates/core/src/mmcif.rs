@@ -9,6 +9,7 @@
 //! by keeping the conformer with the highest occupancy (falling back to the first
 //! encountered on tie).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::read_to_string;
 use std::path::Path;
@@ -98,8 +99,9 @@ pub struct CifStructure {
 ///
 /// Single-quoted tokens have their surrounding quotes stripped.  The special
 /// values `'.'` and `'?'` are returned verbatim (without quotes).
-fn tokenize_cif_line(line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
+/// Tokenize a single mmCIF line into borrowed `&str` slices appended to `tokens`.
+fn tokenize_cif_line_into<'a>(line: &'a str, tokens: &mut Vec<&'a str>) {
+    tokens.clear();
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -124,7 +126,7 @@ fn tokenize_cif_line(line: &str) -> Vec<String> {
                 }
                 i += 1;
             }
-            tokens.push(line[start..i].to_string());
+            tokens.push(&line[start..i]);
             if i < len {
                 i += 1; // skip closing quote
             }
@@ -143,7 +145,7 @@ fn tokenize_cif_line(line: &str) -> Vec<String> {
                 }
                 i += 1;
             }
-            tokens.push(line[start..i].to_string());
+            tokens.push(&line[start..i]);
             if i < len {
                 i += 1; // skip closing quote
             }
@@ -155,10 +157,8 @@ fn tokenize_cif_line(line: &str) -> Vec<String> {
         while i < len && bytes[i] != b' ' && bytes[i] != b'\t' {
             i += 1;
         }
-        tokens.push(line[start..i].to_string());
+        tokens.push(&line[start..i]);
     }
-
-    tokens
 }
 
 /// Return the empty string for mmCIF missing-value sentinels (`"."` and `"?"`),
@@ -193,42 +193,65 @@ fn cif_int(s: &str) -> Result<i32, String> {
 // Loop Block Parser
 // ============================================================================
 
-/// A parsed `loop_` block with column names and rows of tokenized values.
-struct LoopBlock {
+/// A parsed `loop_` block with column names and flat row-major borrowed tokens.
+struct LoopBlock<'a> {
     /// Column names with the full `_category.item` form (lowercased).
     columns: Vec<String>,
-    /// Each row is a vector of token strings aligned with `columns`.
-    rows: Vec<Vec<String>>,
+    /// Flat row-major token buffer (`n_rows * columns.len()`).
+    data: Vec<Cow<'a, str>>,
 }
 
-impl LoopBlock {
-    /// Look up the column index for `col_name` (matched case-insensitively).
-    fn col_index(&self, col_name: &str) -> Option<usize> {
-        let lower = col_name.to_ascii_lowercase();
-        self.columns.iter().position(|c| c == &lower)
+impl<'a> LoopBlock<'a> {
+    #[inline]
+    fn n_rows(&self) -> usize {
+        if self.columns.is_empty() {
+            0
+        } else {
+            self.data.len() / self.columns.len()
+        }
     }
 
-    /// Retrieve a value from a row by column name.  Returns `""` if the column
-    /// is absent.
-    fn get<'a>(&self, row: &'a [String], col_name: &str) -> &'a str {
-        match self.col_index(col_name) {
-            Some(idx) if idx < row.len() => &row[idx],
+    #[inline]
+    fn rows(&self) -> std::slice::ChunksExact<'_, Cow<'a, str>> {
+        self.data.chunks_exact(self.columns.len())
+    }
+
+    /// Look up the column index for `col_name` (matched case-insensitively).
+    fn col_index(&self, col_name: &str) -> Option<usize> {
+        self.columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(col_name))
+    }
+
+    /// Retrieve a value from a row by pre-resolved column index.
+    #[inline]
+    fn get_idx<'b>(row: &'b [Cow<'a, str>], idx: Option<usize>) -> &'b str {
+        match idx {
+            Some(i) if i < row.len() => row[i].as_ref(),
             _ => "",
         }
     }
+
+    /// Retrieve a value from a row by column name. Returns `""` if the column is absent.
+    fn get<'b>(&self, row: &'b [Cow<'a, str>], col_name: &str) -> &'b str {
+        Self::get_idx(row, self.col_index(col_name))
+    }
 }
 
-/// Parse all `loop_` blocks whose columns start with `prefix` from the mmCIF
-/// content lines.  Returns a map from category prefix (lowercased, e.g.
-/// `"_atom_site"`) to the parsed `LoopBlock`.
-///
-/// This is a simplified parser sufficient for the categories we need.  It does
-/// not handle multi-line semicolon-delimited values (which are not used in the
-/// categories we target).
-fn parse_loop_blocks(lines: &[&str]) -> HashMap<String, LoopBlock> {
-    let mut blocks: HashMap<String, LoopBlock> = HashMap::new();
+fn is_used_cif_category(category: &str) -> bool {
+    matches!(
+        category,
+        "_atom_site" | "_cell" | "_pdbx_struct_assembly_gen" | "_pdbx_struct_oper_list"
+    )
+}
+
+/// Parse only the needed `loop_` blocks from mmCIF content lines, skipping unused categories
+/// without tokenizing their rows.
+fn parse_loop_blocks<'a>(lines: &[&'a str]) -> HashMap<String, LoopBlock<'a>> {
+    let mut blocks: HashMap<String, LoopBlock<'a>> = HashMap::new();
     let n = lines.len();
     let mut i = 0;
+    let mut line_tokens: Vec<&'a str> = Vec::with_capacity(32);
 
     while i < n {
         let trimmed = lines[i].trim();
@@ -240,7 +263,7 @@ fn parse_loop_blocks(lines: &[&str]) -> HashMap<String, LoopBlock> {
             while i < n {
                 let t = lines[i].trim();
                 if t.starts_with('_') {
-                    columns.push(t.to_ascii_lowercase().to_string());
+                    columns.push(t.to_ascii_lowercase());
                     i += 1;
                 } else {
                     break;
@@ -257,23 +280,40 @@ fn parse_loop_blocks(lines: &[&str]) -> HashMap<String, LoopBlock> {
                 None => columns[0].clone(),
             };
 
-            let num_cols = columns.len();
+            if !is_used_cif_category(&category) {
+                // Skip unused loop category without tokenizing any rows.
+                while i < n {
+                    let t = lines[i].trim();
+                    if t.starts_with('_')
+                        || t.eq_ignore_ascii_case("loop_")
+                        || t.starts_with("data_")
+                    {
+                        break;
+                    }
+                    if t.starts_with(';') {
+                        i += 1;
+                        while i < n && !lines[i].starts_with(';') {
+                            i += 1;
+                        }
+                        if i < n {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
 
-            // Collect data rows.  We accumulate tokens across lines until we
-            // hit a line that starts a new category, a new loop_, or the data_
-            // header of another block.
-            let mut rows: Vec<Vec<String>> = Vec::new();
-            let mut current_tokens: Vec<String> = Vec::new();
+            let num_cols = columns.len();
+            let mut data: Vec<Cow<'a, str>> = Vec::new();
+            let mut in_row_count = 0usize;
 
             while i < n {
                 let t = lines[i].trim();
                 if t.is_empty() {
                     i += 1;
-                    // An empty line inside a loop can mean the loop is done,
-                    // but only if we have no partial row pending.
-                    if current_tokens.is_empty() {
-                        // Peek ahead: if the next non-empty line starts with _
-                        // or loop_ or data_ or #, the block is over.
+                    if in_row_count == 0 {
                         let mut j = i;
                         while j < n && lines[j].trim().is_empty() {
                             j += 1;
@@ -299,7 +339,6 @@ fn parse_loop_blocks(lines: &[&str]) -> HashMap<String, LoopBlock> {
 
                 // Handle semicolon-delimited multi-line text fields.
                 if let Some(stripped) = t.strip_prefix(';') {
-                    // The value starts after the semicolon on this line.
                     let mut text_value = stripped.to_string();
                     i += 1;
                     while i < n {
@@ -312,12 +351,12 @@ fn parse_loop_blocks(lines: &[&str]) -> HashMap<String, LoopBlock> {
                         i += 1;
                     }
                     if i < n {
-                        i += 1; // skip closing semicolon line
+                        i += 1;
                     }
-                    current_tokens.push(text_value);
-                    if current_tokens.len() == num_cols {
-                        rows.push(current_tokens);
-                        current_tokens = Vec::new();
+                    data.push(Cow::Owned(text_value));
+                    in_row_count += 1;
+                    if in_row_count == num_cols {
+                        in_row_count = 0;
                     }
                     continue;
                 }
@@ -328,20 +367,24 @@ fn parse_loop_blocks(lines: &[&str]) -> HashMap<String, LoopBlock> {
                     continue;
                 }
 
-                let line_tokens = tokenize_cif_line(t);
-                for tok in line_tokens {
-                    current_tokens.push(tok);
-                    if current_tokens.len() == num_cols {
-                        rows.push(current_tokens);
-                        current_tokens = Vec::new();
+                tokenize_cif_line_into(t, &mut line_tokens);
+                for &tok in &line_tokens {
+                    data.push(Cow::Borrowed(tok));
+                    in_row_count += 1;
+                    if in_row_count == num_cols {
+                        in_row_count = 0;
                     }
                 }
                 i += 1;
             }
 
-            // If there are leftover tokens that don't fill a complete row,
-            // discard them (malformed data).
-            blocks.insert(category, LoopBlock { columns, rows });
+            // Discard trailing incomplete row tokens if malformed.
+            if in_row_count != 0 {
+                let keep = data.len() - in_row_count;
+                data.truncate(keep);
+            }
+
+            blocks.insert(category, LoopBlock { columns, data });
         } else {
             i += 1;
         }
@@ -355,12 +398,31 @@ fn parse_loop_blocks(lines: &[&str]) -> HashMap<String, LoopBlock> {
 // ============================================================================
 
 /// Parse all model-1 atoms from the `_atom_site` loop block.
-fn parse_atom_site(block: &LoopBlock) -> Result<Vec<CifAtom>, String> {
-    let mut atoms = Vec::with_capacity(block.rows.len());
+fn parse_atom_site(block: &LoopBlock<'_>) -> Result<Vec<CifAtom>, String> {
+    let mut atoms = Vec::with_capacity(block.n_rows());
 
-    for (row_idx, row) in block.rows.iter().enumerate() {
+    // Resolve all column indices once before the row loop.
+    let idx_model = block.col_index("_atom_site.pdbx_pdb_model_num");
+    let idx_id = block.col_index("_atom_site.id");
+    let idx_atom = block.col_index("_atom_site.label_atom_id");
+    let idx_alt = block.col_index("_atom_site.label_alt_id");
+    let idx_comp = block.col_index("_atom_site.label_comp_id");
+    let idx_asym = block.col_index("_atom_site.label_asym_id");
+    let idx_auth_asym = block.col_index("_atom_site.auth_asym_id");
+    let idx_label_seq = block.col_index("_atom_site.label_seq_id");
+    let idx_auth_seq = block.col_index("_atom_site.auth_seq_id");
+    let idx_ins_code = block.col_index("_atom_site.pdbx_pdb_ins_code");
+    let idx_x = block.col_index("_atom_site.cartn_x");
+    let idx_y = block.col_index("_atom_site.cartn_y");
+    let idx_z = block.col_index("_atom_site.cartn_z");
+    let idx_occ = block.col_index("_atom_site.occupancy");
+    let idx_bfac = block.col_index("_atom_site.b_iso_or_equiv");
+    let idx_elem = block.col_index("_atom_site.type_symbol");
+    let idx_group = block.col_index("_atom_site.group_pdb");
+
+    for (row_idx, row) in block.rows().enumerate() {
         // Model number filter: only keep model 1.
-        let model_str = block.get(row, "_atom_site.pdbx_pdb_model_num");
+        let model_str = LoopBlock::get_idx(row, idx_model);
         let model_num = if model_str.is_empty() {
             1
         } else {
@@ -370,7 +432,7 @@ fn parse_atom_site(block: &LoopBlock) -> Result<Vec<CifAtom>, String> {
             continue;
         }
 
-        let id_str = block.get(row, "_atom_site.id");
+        let id_str = LoopBlock::get_idx(row, idx_id);
         let id: usize = id_str.parse().map_err(|e| {
             format!(
                 "_atom_site row {}: bad atom id '{}': {}",
@@ -380,14 +442,14 @@ fn parse_atom_site(block: &LoopBlock) -> Result<Vec<CifAtom>, String> {
             )
         })?;
 
-        let name = cif_value(block.get(row, "_atom_site.label_atom_id"));
-        let alt_id = cif_value(block.get(row, "_atom_site.label_alt_id"));
-        let residue_name = cif_value(block.get(row, "_atom_site.label_comp_id"));
-        let chain_id = cif_value(block.get(row, "_atom_site.label_asym_id"));
-        let auth_chain_id = cif_value(block.get(row, "_atom_site.auth_asym_id"));
+        let name = cif_value(LoopBlock::get_idx(row, idx_atom));
+        let alt_id = cif_value(LoopBlock::get_idx(row, idx_alt));
+        let residue_name = cif_value(LoopBlock::get_idx(row, idx_comp));
+        let chain_id = cif_value(LoopBlock::get_idx(row, idx_asym));
+        let auth_chain_id = cif_value(LoopBlock::get_idx(row, idx_auth_asym));
 
         let label_seq_id = {
-            let v = block.get(row, "_atom_site.label_seq_id");
+            let v = LoopBlock::get_idx(row, idx_label_seq);
             if v.is_empty() || v == "." || v == "?" {
                 None
             } else {
@@ -402,7 +464,7 @@ fn parse_atom_site(block: &LoopBlock) -> Result<Vec<CifAtom>, String> {
             }
         };
 
-        let res_seq_str = block.get(row, "_atom_site.auth_seq_id");
+        let res_seq_str = LoopBlock::get_idx(row, idx_auth_seq);
         let res_seq = if res_seq_str.is_empty() {
             label_seq_id.unwrap_or(0)
         } else {
@@ -411,7 +473,7 @@ fn parse_atom_site(block: &LoopBlock) -> Result<Vec<CifAtom>, String> {
         };
 
         let ins_code = {
-            let v = block.get(row, "_atom_site.pdbx_pdb_ins_code");
+            let v = LoopBlock::get_idx(row, idx_ins_code);
             if v == "?" || v == "." {
                 String::new()
             } else {
@@ -419,28 +481,28 @@ fn parse_atom_site(block: &LoopBlock) -> Result<Vec<CifAtom>, String> {
             }
         };
 
-        let x = cif_float(block.get(row, "_atom_site.cartn_x"))
+        let x = cif_float(LoopBlock::get_idx(row, idx_x))
             .map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?;
-        let y = cif_float(block.get(row, "_atom_site.cartn_y"))
+        let y = cif_float(LoopBlock::get_idx(row, idx_y))
             .map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?;
-        let z = cif_float(block.get(row, "_atom_site.cartn_z"))
+        let z = cif_float(LoopBlock::get_idx(row, idx_z))
             .map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?;
 
-        let occ_str = block.get(row, "_atom_site.occupancy");
+        let occ_str = LoopBlock::get_idx(row, idx_occ);
         let occupancy = if occ_str.is_empty() {
             1.0
         } else {
             cif_float(occ_str).map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?
         };
-        let b_str = block.get(row, "_atom_site.b_iso_or_equiv");
+        let b_str = LoopBlock::get_idx(row, idx_bfac);
         let b_factor = if b_str.is_empty() {
             0.0
         } else {
             cif_float(b_str).map_err(|e| format!("_atom_site row {}: {}", row_idx + 1, e))?
         };
 
-        let element = cif_value(block.get(row, "_atom_site.type_symbol"));
-        let group = cif_value(block.get(row, "_atom_site.group_pdb"));
+        let element = cif_value(LoopBlock::get_idx(row, idx_elem));
+        let group = cif_value(LoopBlock::get_idx(row, idx_group));
 
         atoms.push(CifAtom {
             id,
@@ -474,6 +536,9 @@ fn parse_atom_site(block: &LoopBlock) -> Result<Vec<CifAtom>, String> {
 ///
 /// A "site" is identified by the tuple (chain_id, res_seq, ins_code, name).
 fn filter_alt_locs(atoms: Vec<CifAtom>) -> Vec<CifAtom> {
+    if !atoms.iter().any(|a| !a.alt_id.is_empty()) {
+        return atoms;
+    }
     // First pass: for each site with alt locs, determine the winning alt_id.
     // Key: (chain_id, res_seq, ins_code, atom_name) -> best (alt_id, occupancy).
     let mut best_alt: HashMap<(String, i32, String, String), (String, f64)> = HashMap::new();
@@ -523,10 +588,10 @@ fn filter_alt_locs(atoms: Vec<CifAtom>) -> Vec<CifAtom> {
 // ============================================================================
 
 /// Parse symmetry operations from the `_pdbx_struct_oper_list` loop block.
-fn parse_oper_list(block: &LoopBlock) -> Result<Vec<SymOp>, String> {
-    let mut ops = Vec::with_capacity(block.rows.len());
+fn parse_oper_list(block: &LoopBlock<'_>) -> Result<Vec<SymOp>, String> {
+    let mut ops = Vec::with_capacity(block.n_rows());
 
-    for (row_idx, row) in block.rows.iter().enumerate() {
+    for (row_idx, row) in block.rows().enumerate() {
         let id = cif_value(block.get(row, "_pdbx_struct_oper_list.id"));
         if id.is_empty() {
             return Err(format!(
@@ -583,10 +648,10 @@ fn parse_oper_list(block: &LoopBlock) -> Result<Vec<SymOp>, String> {
 
 /// Parse assembly generation entries from the `_pdbx_struct_assembly_gen`
 /// loop block, keeping only those matching `assembly_id`.
-fn parse_assembly_gen(block: &LoopBlock, assembly_id: &str) -> Vec<AssemblyGen> {
+fn parse_assembly_gen(block: &LoopBlock<'_>, assembly_id: &str) -> Vec<AssemblyGen> {
     let mut gens = Vec::new();
 
-    for row in &block.rows {
+    for row in block.rows() {
         let aid = cif_value(block.get(row, "_pdbx_struct_assembly_gen.assembly_id"));
         if aid != assembly_id {
             continue;
@@ -949,7 +1014,7 @@ fn renumber_atoms(atoms: &mut [CifAtom]) {
 
 /// Parse crystallographic unit cell dimensions and angles from `_cell.*`
 /// key-value tags or a `_cell` loop block.
-fn parse_unit_cell(lines: &[&str], blocks: &HashMap<String, LoopBlock>) -> Option<UnitCell> {
+fn parse_unit_cell(lines: &[&str], blocks: &HashMap<String, LoopBlock<'_>>) -> Option<UnitCell> {
     let mut a: Option<f64> = None;
     let mut b: Option<f64> = None;
     let mut c: Option<f64> = None;
@@ -972,7 +1037,7 @@ fn parse_unit_cell(lines: &[&str], blocks: &HashMap<String, LoopBlock>) -> Optio
     };
 
     if let Some(cell_block) = blocks.get("_cell") {
-        if let Some(row) = cell_block.rows.first() {
+        if let Some(row) = cell_block.rows().next() {
             a = parse_positive_f64(cell_block.get(row, "_cell.length_a"));
             b = parse_positive_f64(cell_block.get(row, "_cell.length_b"));
             c = parse_positive_f64(cell_block.get(row, "_cell.length_c"));
@@ -982,6 +1047,7 @@ fn parse_unit_cell(lines: &[&str], blocks: &HashMap<String, LoopBlock>) -> Optio
         }
     }
 
+    let mut tokens: Vec<&str> = Vec::with_capacity(4);
     for &line in lines {
         let trimmed = line.trim();
         if trimmed.len() < 6
@@ -990,20 +1056,23 @@ fn parse_unit_cell(lines: &[&str], blocks: &HashMap<String, LoopBlock>) -> Optio
         {
             continue;
         }
-        let tokens = tokenize_cif_line(trimmed);
+        tokenize_cif_line_into(trimmed, &mut tokens);
         if tokens.len() < 2 {
             continue;
         }
-        let key = tokens[0].to_ascii_lowercase();
-        let val = parse_positive_f64(&tokens[1]);
-        match key.as_str() {
-            "_cell.length_a" => a = val,
-            "_cell.length_b" => b = val,
-            "_cell.length_c" => c = val,
-            "_cell.angle_alpha" => alpha = val,
-            "_cell.angle_beta" => beta = val,
-            "_cell.angle_gamma" => gamma = val,
-            _ => {}
+        let val = parse_positive_f64(tokens[1]);
+        if tokens[0].eq_ignore_ascii_case("_cell.length_a") {
+            a = val;
+        } else if tokens[0].eq_ignore_ascii_case("_cell.length_b") {
+            b = val;
+        } else if tokens[0].eq_ignore_ascii_case("_cell.length_c") {
+            c = val;
+        } else if tokens[0].eq_ignore_ascii_case("_cell.angle_alpha") {
+            alpha = val;
+        } else if tokens[0].eq_ignore_ascii_case("_cell.angle_beta") {
+            beta = val;
+        } else if tokens[0].eq_ignore_ascii_case("_cell.angle_gamma") {
+            gamma = val;
         }
     }
 

@@ -10,4 +10,9 @@ thiserror = "2"
 log = "0.4"
 
 [dev-dependencies]
+criterion = "0.8"
 rst-minimize = { path = "../minimize" }
+
+[[bench]]
+name = "tleap_bench"
+harness = false

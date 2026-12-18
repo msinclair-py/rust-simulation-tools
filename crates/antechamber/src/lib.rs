@@ -86,6 +86,8 @@ pub fn run_antechamber(
     mut mol: AcMolecule,
     config: &AntechamberConfig,
 ) -> Result<AntechamberResult, String> {
+    mol.ensure_incident_bonds();
+
     // Step 1: Ring detection
     let graph = rst_core::graph::MolGraph::new(
         mol.atoms.len(),
@@ -105,11 +107,8 @@ pub fn run_antechamber(
         for i in 0..ring.atoms.len() {
             let a1 = ring.atoms[i];
             let a2 = ring.atoms[(i + 1) % ring.atoms.len()];
-            for bond in &mut mol.bonds {
-                if (bond.atom1 == a1 && bond.atom2 == a2) || (bond.atom1 == a2 && bond.atom2 == a1)
-                {
-                    bond.in_ring = true;
-                }
+            if let Some(bi) = mol.get_bond_idx(a1, a2) {
+                mol.bonds[bi].in_ring = true;
             }
         }
     }
@@ -124,12 +123,10 @@ pub fn run_antechamber(
     // Step 4: GAFF2 atom typing
     atomtype::assign_gaff2_types(&mut mol)?;
 
-    // Step 5: BCC atom typing
-    atomtype::assign_bcc_types(&mut mol)?;
-
-    // Step 6: Charge calculation
+    // Step 5 & 6: Charge calculation (BCC typing is only needed for AM1-BCC)
     match config.charge_method {
         ChargeMethod::Am1Bcc => {
+            atomtype::assign_bcc_types(&mut mol)?;
             bcc::compute_am1bcc_charges(&mut mol, config.net_charge, config.optimize_geometry)?;
         }
         ChargeMethod::Gasteiger => {

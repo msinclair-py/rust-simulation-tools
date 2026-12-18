@@ -9,6 +9,7 @@ use crate::binding::{BindingModel, BindingSpec, SolvationMethod};
 use crate::sa_energy::{SaEnergy, SaParams};
 use crate::subsystem::{CovalentCutWarning, PartnerSubsystem};
 use crate::MmpbsaError;
+use rayon::prelude::*;
 use rst_core::selection::SubsetSelection;
 use rst_core::topology::Topology;
 use rst_mm::{nonbonded, MmModel};
@@ -98,7 +99,7 @@ pub fn decompose_binding_energy_selections(
         solvation_method: solvation.into(),
         sa_params: sa_params.clone(),
     };
-    let model = BindingModel::new(complex_top, &spec, Some(coords))?;
+    let model = BindingModel::new_for_decomposition(complex_top, &spec, Some(coords))?;
     model.decompose_frame(coords)
 }
 
@@ -144,6 +145,7 @@ pub(crate) struct FrameDecompositionInputs<'a> {
     pub ligand_sa: SaEnergy,
     pub receptor: &'a PartnerSubsystem,
     pub ligand: &'a PartnerSubsystem,
+    pub has_partner_covalent_cuts: bool,
     pub source_residue_labels: &'a [String],
     pub sa_params: &'a SaParams,
     pub warnings: &'a [CovalentCutWarning],
@@ -162,6 +164,7 @@ pub(crate) fn decompose_from_inputs(inputs: FrameDecompositionInputs<'_>) -> Dec
         ligand_sa: lig_sa,
         receptor,
         ligand,
+        has_partner_covalent_cuts,
         source_residue_labels,
         sa_params,
         warnings,
@@ -170,33 +173,140 @@ pub(crate) fn decompose_from_inputs(inputs: FrameDecompositionInputs<'_>) -> Dec
     let rec_sel = &receptor.sel;
     let lig_sel = &ligand.sel;
 
-    let atom_res = complex_top.atom_residue_indices();
+    let atom_res = complex_top.atom_residue_indices_slice();
+    let n_res = complex_top.n_residues();
+    let q = mm.scaled_charges();
 
-    let mut rec_terms = vec![ResidueTerms::default(); complex_top.n_residues()];
-    let mut lig_terms = vec![ResidueTerms::default(); complex_top.n_residues()];
+    let rec_atoms = &rec_sel.atom_indices;
+    let lig_atoms = &lig_sel.atom_indices;
 
-    // Accumulate pairwise vdW + elec per partner residue (kept separate so even an
-    // intra-residue covalent split under allow_covalent_cuts=true never double-counts).
-    for &ri in &rec_sel.atom_indices {
-        for &li in &lig_sel.atom_indices {
-            let Some(scaling) = mm.pair_scaling(ri, li) else {
-                continue;
+    #[inline(always)]
+    fn accumulate_row<const HAS_CUTS: bool>(
+        ri: usize,
+        lig_atoms: &[usize],
+        complex_top: &Topology,
+        mm: &MmModel,
+        complex_coords: &[[f64; 3]],
+        q: &[f64],
+        atom_res: &[usize],
+        rec_terms: &mut [ResidueTerms],
+        lig_terms: &mut [ResidueTerms],
+    ) {
+        let res_ri = atom_res[ri];
+        let ci = complex_coords[ri];
+        let qi = q[ri];
+        let mut r_vdw = 0.0;
+        let mut r_elec = 0.0;
+
+        for &li in lig_atoms {
+            let (scee, scnb) = if HAS_CUTS {
+                let Some(s) = mm.pair_scaling(ri, li) else {
+                    continue;
+                };
+                s
+            } else {
+                (1.0, 1.0)
             };
-            let d = nonbonded::delta(&complex_coords[ri], &complex_coords[li], None);
-            let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            let cj = complex_coords[li];
+            let dx = ci[0] - cj[0];
+            let dy = ci[1] - cj[1];
+            let dz = ci[2] - cj[2];
+            let r2 = dx * dx + dy * dy + dz * dz;
             if r2 < nonbonded::MIN_R2 {
                 continue;
             }
-            let (vdw_e, elec_e, _) = nonbonded::pair(complex_top, mm, ri, li, r2, scaling);
+            let (a, b) = complex_top.lj_ab(ri, li);
+            let inv_r2 = 1.0 / r2;
+            let inv_r6 = inv_r2 * inv_r2 * inv_r2;
+            let mut half_vdw = 0.5 * (a * inv_r6 * inv_r6 - b * inv_r6);
+            let mut half_elec = 0.5 * (qi * q[li] / r2.sqrt());
+            if HAS_CUTS {
+                half_vdw /= scnb;
+                half_elec /= scee;
+            }
 
-            let res_ri = atom_res[ri];
             let res_li = atom_res[li];
-            rec_terms[res_ri].vdw += vdw_e * 0.5;
-            lig_terms[res_li].vdw += vdw_e * 0.5;
-            rec_terms[res_ri].elec += elec_e * 0.5;
-            lig_terms[res_li].elec += elec_e * 0.5;
+            r_vdw += half_vdw;
+            r_elec += half_elec;
+            lig_terms[res_li].vdw += half_vdw;
+            lig_terms[res_li].elec += half_elec;
         }
+
+        rec_terms[res_ri].vdw += r_vdw;
+        rec_terms[res_ri].elec += r_elec;
     }
+
+    let accumulate_dispatch =
+        |ri: usize, rec_terms: &mut [ResidueTerms], lig_terms: &mut [ResidueTerms]| {
+            if has_partner_covalent_cuts {
+                accumulate_row::<true>(
+                    ri,
+                    lig_atoms,
+                    complex_top,
+                    mm,
+                    complex_coords,
+                    q,
+                    atom_res,
+                    rec_terms,
+                    lig_terms,
+                );
+            } else {
+                accumulate_row::<false>(
+                    ri,
+                    lig_atoms,
+                    complex_top,
+                    mm,
+                    complex_coords,
+                    q,
+                    atom_res,
+                    rec_terms,
+                    lig_terms,
+                );
+            }
+        };
+
+    const PAR_PAIR_THRESHOLD: usize = 4096;
+    let (mut rec_terms, mut lig_terms) = if rec_atoms.len() * lig_atoms.len() >= PAR_PAIR_THRESHOLD
+    {
+        rec_atoms
+            .par_iter()
+            .fold(
+                || {
+                    (
+                        vec![ResidueTerms::default(); n_res],
+                        vec![ResidueTerms::default(); n_res],
+                    )
+                },
+                |(mut r_acc, mut l_acc), &ri| {
+                    accumulate_dispatch(ri, &mut r_acc, &mut l_acc);
+                    (r_acc, l_acc)
+                },
+            )
+            .reduce(
+                || {
+                    (
+                        vec![ResidueTerms::default(); n_res],
+                        vec![ResidueTerms::default(); n_res],
+                    )
+                },
+                |(mut r_a, mut l_a), (r_b, l_b)| {
+                    for i in 0..n_res {
+                        r_a[i].vdw += r_b[i].vdw;
+                        r_a[i].elec += r_b[i].elec;
+                        l_a[i].vdw += l_b[i].vdw;
+                        l_a[i].elec += l_b[i].elec;
+                    }
+                    (r_a, l_a)
+                },
+            )
+    } else {
+        let mut r_acc = vec![ResidueTerms::default(); n_res];
+        let mut l_acc = vec![ResidueTerms::default(); n_res];
+        for &ri in rec_atoms {
+            accumulate_dispatch(ri, &mut r_acc, &mut l_acc);
+        }
+        (r_acc, l_acc)
+    };
 
     // Exact per-atom polar (GB or PB) decomposition: ΔE_polar(i) = E_polar,complex(i) - E_polar,isolated(i).
     let distribute_polar = |atoms: &[usize], sub_polar: &[f64], terms: &mut [ResidueTerms]| {
@@ -216,11 +326,15 @@ pub(crate) fn decompose_from_inputs(inputs: FrameDecompositionInputs<'_>) -> Dec
         &mut lig_terms,
     );
 
+    let has_disp = !complex_sa.per_atom_dispersion.is_empty();
     let distribute_sa = |atoms: &[usize], sub_sa: &SaEnergy, terms: &mut [ResidueTerms]| {
         for (local_i, &global_i) in atoms.iter().enumerate() {
             let delta_sasa = complex_sa.per_atom_sasa[global_i] - sub_sa.per_atom_sasa[local_i];
-            let delta_disp =
-                complex_sa.per_atom_dispersion[global_i] - sub_sa.per_atom_dispersion[local_i];
+            let delta_disp = if has_disp {
+                complex_sa.per_atom_dispersion[global_i] - sub_sa.per_atom_dispersion[local_i]
+            } else {
+                0.0
+            };
             terms[atom_res[global_i]].sa += sa_params.surface_tension * delta_sasa + delta_disp;
         }
     };

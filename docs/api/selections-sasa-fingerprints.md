@@ -6,7 +6,9 @@ Evaluate VMD-style Subset selection expressions against an `AmberTopology`, comp
 
 ::: rust_simulation_tools.Selection
 
-## SASA Functions
+## SASA
+
+::: rust_simulation_tools.SasaModel
 
 ::: rust_simulation_tools.compute_sasa_from_topology
 

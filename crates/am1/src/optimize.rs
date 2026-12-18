@@ -1,9 +1,11 @@
-//! L-BFGS geometry optimization for AM1.
+//! Quasi-Newton geometry optimization for AM1 (full BFGS / L-BFGS).
 //!
 //! Minimizes the AM1 total energy (equivalently heat of formation, in kcal/mol)
 //! with respect to Cartesian coordinates (in Angstroms) using analytical AM1
-//! gradients, a limited-memory BFGS quasi-Newton approximation, per-atom step
-//! trust clamping, and Armijo backtracking line search.
+//! gradients, dense inverse-Hessian BFGS (for `3 * n_atoms <= 300`) or
+//! limited-memory BFGS (`m = 25` fallback for larger systems), per-atom step
+//! trust clamping, energy-only Armijo backtracking line search, and adaptive
+//! SCF convergence tolerance with a final tight polish.
 
 use std::collections::VecDeque;
 
@@ -65,14 +67,14 @@ pub struct Am1OptResult {
     pub converged: bool,
 }
 
-/// Evaluate AM1 SCF and analytical gradient (in kcal/mol and kcal/(mol*A)).
-fn eval_energy_and_grad(
+/// Evaluate AM1 SCF only (for energy-only line-search trials).
+fn eval_energy_only(
     atomic_numbers: &[u8],
     coords: &[[f64; 3]],
     charge: i32,
     scf_cfg: &ScfConfig,
     density_guess: Option<&DMatrix<f64>>,
-) -> Result<(Am1Result, Vec<f64>), String> {
+) -> Result<(Am1Molecule, Am1Result), String> {
     let mol = Am1Molecule::new(atomic_numbers, coords, charge)?;
     let mut scf = run_scf_with_guess(&mol, scf_cfg, density_guess)?;
     // If warm-start failed to converge, retry from fresh neutral-atom density guess
@@ -85,14 +87,30 @@ fn eval_energy_and_grad(
             scf.n_iterations, scf.rms_density_change
         ));
     }
+    Ok((mol, scf))
+}
 
-    let grad_ev = compute_analytical_gradient(&mol, &scf.density);
-    let mut grad_flat = Vec::with_capacity(coords.len() * 3);
+fn eval_grad_from_scf(mol: &Am1Molecule, density: &DMatrix<f64>) -> Vec<f64> {
+    let grad_ev = compute_analytical_gradient(mol, density);
+    let mut grad_flat = Vec::with_capacity(mol.atoms.len() * 3);
     for g in &grad_ev {
         grad_flat.push(g[0] * EV_TO_KCAL);
         grad_flat.push(g[1] * EV_TO_KCAL);
         grad_flat.push(g[2] * EV_TO_KCAL);
     }
+    grad_flat
+}
+
+/// Evaluate AM1 SCF and analytical gradient (in kcal/mol and kcal/(mol*A)).
+fn eval_energy_and_grad(
+    atomic_numbers: &[u8],
+    coords: &[[f64; 3]],
+    charge: i32,
+    scf_cfg: &ScfConfig,
+    density_guess: Option<&DMatrix<f64>>,
+) -> Result<(Am1Result, Vec<f64>), String> {
+    let (mol, scf) = eval_energy_only(atomic_numbers, coords, charge, scf_cfg, density_guess)?;
+    let grad_flat = eval_grad_from_scf(&mol, &scf.density);
     Ok((scf, grad_flat))
 }
 
@@ -175,7 +193,160 @@ fn lbfgs_direction(
     r
 }
 
-/// Optimize molecular geometry with AM1 using L-BFGS and analytical gradients.
+/// Dimension threshold (`3 * n_atoms`) up to which full dense BFGS is used;
+/// larger molecules fall back to L-BFGS with history at least `LARGE_LBFGS_HISTORY`.
+const FULL_BFGS_MAX_DIM: usize = 300;
+const LARGE_LBFGS_HISTORY: usize = 25;
+
+/// Dense inverse-Hessian BFGS state with Nocedal & Wright initial-step scaling.
+struct FullBfgsState {
+    dim: usize,
+    inv_h: Vec<f64>,
+    initialized: bool,
+}
+
+impl FullBfgsState {
+    fn new(dim: usize) -> Self {
+        let mut state = Self {
+            dim,
+            inv_h: vec![0.0; dim * dim],
+            initialized: false,
+        };
+        state.reset();
+        state
+    }
+
+    fn reset(&mut self) {
+        self.inv_h.fill(0.0);
+        for i in 0..self.dim {
+            self.inv_h[i * self.dim + i] = 1.0 / 250.0;
+        }
+        self.initialized = false;
+    }
+
+    fn matvec(&self, v: &[f64]) -> Vec<f64> {
+        let dim = self.dim;
+        let mut out = vec![0.0; dim];
+        for i in 0..dim {
+            let row = &self.inv_h[i * dim..(i + 1) * dim];
+            let mut sum = 0.0;
+            for j in 0..dim {
+                sum += row[j] * v[j];
+            }
+            out[i] = sum;
+        }
+        out
+    }
+
+    fn direction(&self, g: &[f64]) -> Vec<f64> {
+        if !self.initialized {
+            let g_norm = dot(g, g).sqrt();
+            let sc = if g_norm > 1.0 { 0.05 / g_norm } else { 0.05 };
+            return g.iter().map(|&gi| -sc * gi).collect();
+        }
+        let mut d = self.matvec(g);
+        for v in &mut d {
+            *v = -*v;
+        }
+        d
+    }
+
+    fn update(&mut self, s: &[f64], y: &[f64], sy: f64) {
+        let dim = self.dim;
+        if !self.initialized {
+            let yy = dot(y, y);
+            let gamma = if yy > 1.0e-30 { sy / yy } else { 1.0 / 250.0 };
+            self.inv_h.fill(0.0);
+            for i in 0..dim {
+                self.inv_h[i * dim + i] = gamma;
+            }
+            self.initialized = true;
+        }
+        let rho = 1.0 / sy;
+        let hy = self.matvec(y);
+        let yhy = dot(y, &hy);
+        let c_ss = rho * (1.0 + rho * yhy);
+        for i in 0..dim {
+            let row = &mut self.inv_h[i * dim..(i + 1) * dim];
+            let si = s[i];
+            let hyi = hy[i];
+            for j in 0..dim {
+                row[j] += c_ss * si * s[j] - rho * (hyi * s[j] + si * hy[j]);
+            }
+        }
+    }
+}
+
+/// Quasi-Newton Hessian model: dense BFGS for small/medium molecules (`3N <= 300`),
+/// L-BFGS (`m >= 25`) fallback for larger systems.
+enum QuasiNewton {
+    Full(FullBfgsState),
+    Limited {
+        s_hist: VecDeque<Vec<f64>>,
+        y_hist: VecDeque<Vec<f64>>,
+        cap: usize,
+    },
+}
+
+impl QuasiNewton {
+    fn new(dim: usize, lbfgs_history: usize) -> Self {
+        if dim <= FULL_BFGS_MAX_DIM {
+            Self::Full(FullBfgsState::new(dim))
+        } else {
+            let cap = lbfgs_history.max(LARGE_LBFGS_HISTORY);
+            Self::Limited {
+                s_hist: VecDeque::with_capacity(cap),
+                y_hist: VecDeque::with_capacity(cap),
+                cap,
+            }
+        }
+    }
+
+    fn direction(&self, g: &[f64]) -> Vec<f64> {
+        match self {
+            Self::Full(bfgs) => bfgs.direction(g),
+            Self::Limited { s_hist, y_hist, .. } => lbfgs_direction(g, s_hist, y_hist),
+        }
+    }
+
+    fn has_history(&self) -> bool {
+        match self {
+            Self::Full(bfgs) => bfgs.initialized,
+            Self::Limited { s_hist, .. } => !s_hist.is_empty(),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Full(bfgs) => bfgs.reset(),
+            Self::Limited { s_hist, y_hist, .. } => {
+                s_hist.clear();
+                y_hist.clear();
+            }
+        }
+    }
+
+    fn update(&mut self, s: Vec<f64>, y: Vec<f64>, sy: f64) {
+        match self {
+            Self::Full(bfgs) => bfgs.update(&s, &y, sy),
+            Self::Limited {
+                s_hist,
+                y_hist,
+                cap,
+            } => {
+                if s_hist.len() == *cap {
+                    s_hist.pop_front();
+                    y_hist.pop_front();
+                }
+                s_hist.push_back(s);
+                y_hist.push_back(y);
+            }
+        }
+    }
+}
+
+/// Optimize molecular geometry with AM1 using full BFGS (for `3 * n_atoms <= 300`)
+/// or L-BFGS (`m = 25` fallback for larger molecules) and analytical gradients.
 ///
 /// # Arguments
 /// * `atomic_numbers` - Atomic numbers for each atom.
@@ -210,20 +381,19 @@ pub fn optimize_am1_geometry(
         });
     }
 
-    let mut s_hist: VecDeque<Vec<f64>> = VecDeque::with_capacity(cfg.lbfgs_history);
-    let mut y_hist: VecDeque<Vec<f64>> = VecDeque::with_capacity(cfg.lbfgs_history);
+    let mut qn = QuasiNewton::new(n_atoms * 3, cfg.lbfgs_history);
     let mut n_steps = 0;
     let mut converged = false;
+    let mut last_used_loose_scf = false;
 
     for step in 0..cfg.max_steps {
-        let mut dir = lbfgs_direction(&cur_g, &s_hist, &y_hist);
+        let mut dir = qn.direction(&cur_g);
 
-        // Ensure descent direction; if not, reset L-BFGS history and fall back to steepest descent
+        // Ensure descent direction; if not, reset Hessian / history and fall back to steepest descent
         let mut dg = dot(&dir, &cur_g);
         if dg >= 0.0 {
-            s_hist.clear();
-            y_hist.clear();
-            dir = lbfgs_direction(&cur_g, &s_hist, &y_hist);
+            qn.reset();
+            dir = qn.direction(&cur_g);
             dg = dot(&dir, &cur_g);
         }
 
@@ -242,7 +412,15 @@ pub fn optimize_am1_geometry(
             dg *= scale;
         }
 
-        // Armijo backtracking line search on total energy (in kcal/mol)
+        // Adaptive SCF convergence tolerance: looser when far from minimum, tight near convergence
+        let mut step_scf_cfg = cfg.scf_config.clone();
+        let adaptive_tol = (1.0e-4 * rms_g).clamp(
+            cfg.scf_config.convergence,
+            cfg.scf_config.convergence.max(1.0e-5),
+        );
+        step_scf_cfg.convergence = adaptive_tol;
+
+        // Energy-only Armijo backtracking line search on total energy (in kcal/mol)
         let cur_e_kcal = cur_scf.total_energy * EV_TO_KCAL;
         let c1 = 1.0e-4;
         let mut alpha = 1.0;
@@ -256,17 +434,18 @@ pub fn optimize_am1_geometry(
                 trial_coords[a][2] += alpha * dir[3 * a + 2];
             }
 
-            if let Ok((trial_scf, trial_g)) = eval_energy_and_grad(
+            if let Ok((trial_mol, trial_scf)) = eval_energy_only(
                 atomic_numbers,
                 &trial_coords,
                 charge,
-                &cfg.scf_config,
+                &step_scf_cfg,
                 Some(&cur_scf.density),
             ) {
                 let trial_e_kcal = trial_scf.total_energy * EV_TO_KCAL;
                 if trial_e_kcal <= cur_e_kcal + c1 * alpha * dg
                     || (cur_e_kcal - trial_e_kcal).abs() < cfg.energy_tol
                 {
+                    let trial_g = eval_grad_from_scf(&trial_mol, &trial_scf.density);
                     accepted = Some((trial_coords, trial_scf, trial_g, alpha));
                     break;
                 }
@@ -275,15 +454,15 @@ pub fn optimize_am1_geometry(
         }
 
         let Some((next_coords, next_scf, next_g, step_alpha)) = accepted else {
-            // Line search failed: if we had L-BFGS history, clear and retry with steepest descent
-            if !s_hist.is_empty() {
-                s_hist.clear();
-                y_hist.clear();
+            // Line search failed: if we had curvature history, reset and retry with steepest descent
+            if qn.has_history() {
+                qn.reset();
                 continue;
             }
             break;
         };
 
+        last_used_loose_scf = adaptive_tol > cfg.scf_config.convergence;
         n_steps = step + 1;
 
         // Record curvature pair (s, y)
@@ -294,13 +473,9 @@ pub fn optimize_am1_geometry(
             .map(|(gn, go)| gn - go)
             .collect();
 
-        if dot(&s, &y) > 1.0e-12 {
-            if s_hist.len() == cfg.lbfgs_history {
-                s_hist.pop_front();
-                y_hist.pop_front();
-            }
-            s_hist.push_back(s);
-            y_hist.push_back(y);
+        let sy = dot(&s, &y);
+        if sy > 1.0e-12 {
+            qn.update(s, y, sy);
         }
 
         cur_coords = next_coords;
@@ -311,6 +486,21 @@ pub fn optimize_am1_geometry(
         if rms_g <= cfg.grad_rms_tol && max_g <= cfg.grad_max_tol {
             converged = true;
             break;
+        }
+    }
+
+    // If the final accepted step used a looser adaptive SCF tolerance, polish with tight SCF
+    if last_used_loose_scf {
+        if let Ok((tight_scf, tight_g)) = eval_energy_and_grad(
+            atomic_numbers,
+            &cur_coords,
+            charge,
+            &cfg.scf_config,
+            Some(&cur_scf.density),
+        ) {
+            cur_scf = tight_scf;
+            cur_g = tight_g;
+            (rms_g, max_g) = grad_norms(&cur_g);
         }
     }
 

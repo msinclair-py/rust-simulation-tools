@@ -15,3 +15,7 @@ tempfile = "3"
 [[bench]]
 name = "core_bench"
 harness = false
+
+[[bench]]
+name = "io_sel_fp_bench"
+harness = false

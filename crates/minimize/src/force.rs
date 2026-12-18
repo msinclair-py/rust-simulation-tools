@@ -18,7 +18,7 @@ use rst_core::topology::Topology;
 
 use rst_mm::{
     bonded::bonded_energy,
-    gb::{compute_gb_energy_forces, GbParams},
+    gb::{GbEvaluator, GbParams},
     nonbonded::pairs_14,
     MmEnergy, MmModel,
 };
@@ -32,8 +32,8 @@ use crate::restraints::PositionalRestraints;
 // Constants
 // ============================================================================
 
-/// Neighbor list skin distance in Angstroms.
-const NEIGHBOR_LIST_SKIN: f64 = 2.0;
+/// Neighbor list skin distance in Angstroms (tightened for minimization).
+const NEIGHBOR_LIST_SKIN: f64 = 1.0;
 
 // ============================================================================
 // Energy Components
@@ -142,8 +142,8 @@ pub struct ForceContext {
     periodic: Option<Periodic>,
     /// Optional positional restraints.
     restraints: Option<PositionalRestraints>,
-    /// Optional Generalized Born implicit-solvent parameters (vacuum only).
-    gb_params: Option<GbParams>,
+    /// Optional Generalized Born implicit-solvent evaluator (vacuum only).
+    gb: Option<GbEvaluator>,
 }
 
 /// The long-range machinery of a periodic system.
@@ -154,6 +154,8 @@ struct Periodic {
     neighbor_list: NeighborList,
     /// Reciprocal-space electrostatics.
     pme: PmeCalculator,
+    /// Reusable per-thread force scratch buffers for parallel direct-space evaluation.
+    direct_scratch: Vec<Vec<[f64; 3]>>,
 }
 
 /// Configuration for constructing a [`ForceContext`].
@@ -244,20 +246,24 @@ impl ForceContext {
         let mm = MmModel::new(topology);
         let periodic = options.box_dims.map(|dims| {
             let mut neighbor_list = NeighborList::new(options.cutoff, NEIGHBOR_LIST_SKIN);
-            neighbor_list.build(positions, &dims);
+            neighbor_list.build(topology, positions, &dims);
             let pme =
                 PmeCalculator::new(dims, options.cutoff, topology.n_atoms(), topology.charges());
             Periodic {
                 box_dims: dims,
                 neighbor_list,
                 pme,
+                direct_scratch: Vec::new(),
             }
         });
+        let gb = options
+            .gb_params
+            .map(|params| GbEvaluator::new(topology, params));
         Self {
             mm,
             periodic,
             restraints: options.restraints,
-            gb_params: options.gb_params,
+            gb,
         }
     }
 
@@ -284,8 +290,8 @@ impl ForceContext {
             None => {
                 let mut c: EnergyComponents =
                     self.mm.energy_forces(topology, positions, forces).into();
-                if let Some(ref gb) = self.gb_params {
-                    c.gb = compute_gb_energy_forces(topology, positions, gb, forces).total;
+                if let Some(ref gb) = self.gb {
+                    c.gb = gb.energy_forces(positions, forces).total;
                 }
                 c
             }
@@ -293,12 +299,13 @@ impl ForceContext {
                 box_dims,
                 neighbor_list,
                 pme,
+                direct_scratch,
             }) => {
                 let dims = box_dims;
                 let bonded = bonded_energy(topology, &self.mm, positions, Some(forces));
                 let (vdw_14, elec_14) =
                     pairs_14(topology, &self.mm, positions, Some(dims), Some(forces));
-                neighbor_list.update_if_needed(positions, dims);
+                neighbor_list.update_if_needed(topology, positions, dims);
                 let (vdw, elec_direct) = compute_direct_space_forces(
                     topology,
                     &self.mm,
@@ -307,6 +314,7 @@ impl ForceContext {
                     neighbor_list,
                     dims,
                     pme.alpha(),
+                    direct_scratch,
                 );
                 let elec_recip =
                     pme.compute_reciprocal_forces(positions, topology.charges(), dims, forces)

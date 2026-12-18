@@ -1,6 +1,7 @@
 //! Standard PDB atom-name aliasing and geometric reconstruction of missing
 //! atoms and hydrogens from [`ResidueTemplate`] reference coordinates.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use rst_core::element;
@@ -36,7 +37,7 @@ pub(crate) fn build_residue_from_template(
     let has_ref_coords = tmpl.positions.len() == n_tmpl;
 
     // Pre-scan normalized input names to detect 1/2 -> 2/3 methylene hydrogen numbering.
-    let normalized_inputs: Vec<String> = input_atoms
+    let normalized_inputs: Vec<Cow<'_, str>> = input_atoms
         .iter()
         .map(|a| rotate_leading_digit(a.name.trim()))
         .collect();
@@ -46,7 +47,10 @@ pub(crate) fn build_residue_from_template(
 
     for (in_idx, src) in input_atoms.iter().enumerate() {
         let raw_name = src.name.trim();
-        if let Some(t_idx) = match_template_atom(raw_name, &normalized_inputs, tmpl, &matched_pos) {
+        let rotated = normalized_inputs[in_idx].as_ref();
+        if let Some(t_idx) =
+            match_template_atom(raw_name, rotated, &normalized_inputs, tmpl, &matched_pos)
+        {
             matched_pos[t_idx] = Some(src.position);
         } else {
             unmatched_inputs.push(in_idx);
@@ -123,16 +127,45 @@ pub(crate) fn build_residue_from_template(
 
 /// Rotate a leading ASCII digit to the end (PDB v2 -> IUPAC/AMBER),
 /// e.g. `"1HB"` -> `"HB1"`, `"2HG1"` -> `"HG12"`, `"1H"` -> `"H1"`.
-fn rotate_leading_digit(name: &str) -> String {
+fn rotate_leading_digit(name: &str) -> Cow<'_, str> {
     let bytes = name.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_digit() && bytes[1].is_ascii_alphabetic() {
         let mut s = String::with_capacity(name.len());
         s.push_str(&name[1..]);
         s.push(bytes[0] as char);
-        s
+        Cow::Owned(s)
     } else {
-        name.to_string()
+        Cow::Borrowed(name)
     }
+}
+
+/// Return whether `name` equals `prefix` followed by the single ASCII byte `suffix_byte`.
+#[inline]
+fn matches_prefix_suffix(name: &str, prefix: &str, suffix_byte: u8) -> bool {
+    let ab = name.as_bytes();
+    let pb = prefix.as_bytes();
+    ab.len() == pb.len() + 1 && ab[..pb.len()] == *pb && ab[pb.len()] == suffix_byte
+}
+
+/// Check if a template contains an atom whose name equals `prefix` followed by `suffix_byte`.
+fn template_has_with_suffix(tmpl: &ResidueTemplate, prefix: &str, suffix_byte: u8) -> bool {
+    tmpl.atoms
+        .iter()
+        .any(|a| matches_prefix_suffix(&a.name, prefix, suffix_byte))
+}
+
+/// Find an unmatched template atom whose name equals `prefix` followed by `suffix_byte`.
+fn find_unmatched_with_suffix(
+    tmpl: &ResidueTemplate,
+    matched: &[Option<[f64; 3]>],
+    prefix: &str,
+    suffix_byte: u8,
+) -> Option<usize> {
+    tmpl.atoms
+        .iter()
+        .enumerate()
+        .find(|&(i, a)| matched[i].is_none() && matches_prefix_suffix(&a.name, prefix, suffix_byte))
+        .map(|(i, _)| i)
 }
 
 /// Find an unmatched template atom with exact `name`.
@@ -148,23 +181,23 @@ fn find_unmatched(
         .map(|(i, _)| i)
 }
 
-/// Check if a template contains an atom with exact `name` (regardless of match state).
-fn template_has(tmpl: &ResidueTemplate, name: &str) -> bool {
-    tmpl.atoms.iter().any(|a| a.name == name)
-}
-
 /// Match a PDB/mmCIF atom name to an unmatched atom in `tmpl`, applying
 /// standard PDB / CHARMM / GROMACS / IUPAC atom-name aliases.
 fn match_template_atom(
     raw_name: &str,
-    all_rotated: &[String],
+    rotated: &str,
+    all_rotated: &[Cow<'_, str>],
     tmpl: &ResidueTemplate,
     matched: &[Option<[f64; 3]>],
 ) -> Option<usize> {
-    // 1. Exact match (when not shifted by a 1/2 -> 2/3 methylene scheme).
-    let rotated = rotate_leading_digit(raw_name);
-    if let Some(idx) = match_methylene_shifted(&rotated, all_rotated, tmpl, matched) {
-        return Some(idx);
+    // 1. Exact match fast path (when not a candidate for 1/2 -> 2/3 methylene shifting).
+    let maybe_methylene = rotated.len() >= 3
+        && rotated.as_bytes()[0] == b'H'
+        && matches!(rotated.as_bytes()[rotated.len() - 1], b'1' | b'2');
+    if maybe_methylene {
+        if let Some(idx) = match_methylene_shifted(rotated, all_rotated, tmpl, matched) {
+            return Some(idx);
+        }
     }
     if let Some(idx) = find_unmatched(tmpl, matched, raw_name) {
         return Some(idx);
@@ -210,16 +243,21 @@ fn match_template_atom(
 
     // 4. Leading-digit rotation (e.g. 1HB -> HB1, 2HG1 -> HG12).
     if rotated != raw_name {
-        if let Some(idx) = find_unmatched(tmpl, matched, &rotated) {
+        if let Some(idx) = find_unmatched(tmpl, matched, rotated) {
             return Some(idx);
         }
     }
 
     // 5. ILE methyl hydrogens on CD1: HD11/HD12/HD13 (or 1HD1/2HD1/3HD1) -> HD1/HD2/HD3.
     if let Some(suffix) = rotated.strip_prefix("HD1") {
-        if matches!(suffix, "1" | "2" | "3") {
-            let cand = format!("HD{suffix}");
-            if let Some(idx) = find_unmatched(tmpl, matched, &cand) {
+        let cand = match suffix {
+            "1" => Some("HD1"),
+            "2" => Some("HD2"),
+            "3" => Some("HD3"),
+            _ => None,
+        };
+        if let Some(cand) = cand {
+            if let Some(idx) = find_unmatched(tmpl, matched, cand) {
                 return Some(idx);
             }
         }
@@ -227,16 +265,14 @@ fn match_template_atom(
 
     // 6. Fallback methylene +1 shift only when the template defines a 2/3
     // methylene pair (no `prefix1`, both `prefix2` and `prefix3` present).
-    if rotated.starts_with('H') && rotated.len() >= 3 {
+    if maybe_methylene {
         let prefix = &rotated[..rotated.len() - 1];
         let last = rotated.as_bytes()[rotated.len() - 1];
-        if (last == b'1' || last == b'2')
-            && !template_has(tmpl, &format!("{prefix}1"))
-            && template_has(tmpl, &format!("{prefix}2"))
-            && template_has(tmpl, &format!("{prefix}3"))
+        if !template_has_with_suffix(tmpl, prefix, b'1')
+            && template_has_with_suffix(tmpl, prefix, b'2')
+            && template_has_with_suffix(tmpl, prefix, b'3')
         {
-            let shifted = format!("{prefix}{}", (last + 1) as char);
-            if let Some(idx) = find_unmatched(tmpl, matched, &shifted) {
+            if let Some(idx) = find_unmatched_with_suffix(tmpl, matched, prefix, last + 1) {
                 return Some(idx);
             }
         }
@@ -252,29 +288,22 @@ fn match_template_atom(
 /// `prefix1 -> prefix2` and `prefix2 -> prefix3`.
 fn match_methylene_shifted(
     rotated: &str,
-    all_rotated: &[String],
+    all_rotated: &[Cow<'_, str>],
     tmpl: &ResidueTemplate,
     matched: &[Option<[f64; 3]>],
 ) -> Option<usize> {
-    if !rotated.starts_with('H') || rotated.len() < 3 {
-        return None;
-    }
     let last = rotated.as_bytes()[rotated.len() - 1];
-    if last != b'1' && last != b'2' {
-        return None;
-    }
     let prefix = &rotated[..rotated.len() - 1];
-    let n1 = format!("{prefix}1");
-    let n2 = format!("{prefix}2");
-    let n3 = format!("{prefix}3");
 
-    if !template_has(tmpl, &n1)
-        && template_has(tmpl, &n2)
-        && template_has(tmpl, &n3)
-        && all_rotated.iter().any(|s| s == &n1)
+    if !template_has_with_suffix(tmpl, prefix, b'1')
+        && template_has_with_suffix(tmpl, prefix, b'2')
+        && template_has_with_suffix(tmpl, prefix, b'3')
+        && all_rotated
+            .iter()
+            .any(|s| matches_prefix_suffix(s, prefix, b'1'))
     {
-        let target = if last == b'1' { &n2 } else { &n3 };
-        return find_unmatched(tmpl, matched, target);
+        let target_suffix = if last == b'1' { b'2' } else { b'3' };
+        return find_unmatched_with_suffix(tmpl, matched, prefix, target_suffix);
     }
     None
 }

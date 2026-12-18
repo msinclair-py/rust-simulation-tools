@@ -63,7 +63,7 @@ impl Selection {
         let n_atoms = indices.len();
 
         // Pre-compute residue indices for the entire topology
-        let atom_residue_indices = topology.atom_residue_indices();
+        let atom_residue_indices = topology.atom_residue_indices_slice();
 
         // Extract per-atom data
         let mut atom_names = Vec::with_capacity(n_atoms);
