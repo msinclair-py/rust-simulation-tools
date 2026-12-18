@@ -8,6 +8,8 @@
     clippy::unnecessary_map_or
 )]
 
+use std::sync::OnceLock;
+
 use crate::data;
 use crate::molecule::{AcMolecule, AromaticType, BondOrder};
 
@@ -17,6 +19,123 @@ use crate::molecule::{AcMolecule, AromaticType, BondOrder};
 enum RuleSet {
     Gaff2,
     Bcc,
+}
+
+/// Pre-parsed bond type matcher (from `[sb]`, `[2db]`, `[DB']`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BondTypeKind {
+    /// Lowercase `sb`: Single, Aromatic, Amide, Deloc (Kekule-adjusted for aromatic).
+    Sb,
+    /// Lowercase `db`: Double, Aromatic (Kekule-adjusted for aromatic).
+    Db,
+    /// Lowercase `tb`: Triple.
+    Tb,
+    /// Uppercase `SB`: strict Single only.
+    StrictSb,
+    /// Uppercase `DB`: strict Double only.
+    StrictDb,
+    /// Uppercase `TB`: strict Triple only.
+    StrictTb,
+    /// Uppercase `AB`: strict Aromatic only.
+    Ab,
+    /// Uppercase `DL`: strict Deloc only.
+    Dl,
+    /// Unrecognized bond type token (matches nothing).
+    Unknown,
+}
+
+impl BondTypeKind {
+    fn parse(s: &str) -> Self {
+        match s {
+            "sb" => Self::Sb,
+            "db" => Self::Db,
+            "tb" => Self::Tb,
+            "SB" => Self::StrictSb,
+            "DB" => Self::StrictDb,
+            "TB" => Self::StrictTb,
+            "AB" => Self::Ab,
+            "DL" => Self::Dl,
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn matches(self, order: BondOrder) -> bool {
+        match self {
+            Self::Sb => matches!(
+                order,
+                BondOrder::Single | BondOrder::Aromatic | BondOrder::Amide | BondOrder::Deloc
+            ),
+            Self::Db => matches!(order, BondOrder::Double | BondOrder::Aromatic),
+            Self::Tb => matches!(order, BondOrder::Triple),
+            Self::StrictSb => matches!(order, BondOrder::Single),
+            Self::StrictDb => matches!(order, BondOrder::Double),
+            Self::StrictTb => matches!(order, BondOrder::Triple),
+            Self::Ab => matches!(order, BondOrder::Aromatic),
+            Self::Dl => matches!(order, BondOrder::Deloc),
+            Self::Unknown => false,
+        }
+    }
+}
+
+/// Pre-parsed bond count constraint on an atom (e.g. `2sb` or `db`).
+#[derive(Debug, Clone, Copy)]
+struct BondConstraint {
+    count_required: Option<usize>,
+    kind: BondTypeKind,
+}
+
+impl BondConstraint {
+    fn parse(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if let Some(&first) = bytes.first() {
+            if first.is_ascii_digit() {
+                return Self {
+                    count_required: Some((first - b'0') as usize),
+                    kind: BondTypeKind::parse(&s[1..]),
+                };
+            }
+        }
+        Self {
+            count_required: None,
+            kind: BondTypeKind::parse(s),
+        }
+    }
+}
+
+/// Pre-parsed element or wildcard pattern for neighbor matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ElementPattern {
+    Any,
+    Xa,
+    Xb,
+    Xc,
+    Xd,
+    Element(u8),
+    Never,
+}
+
+impl ElementPattern {
+    fn parse(s: &str) -> Self {
+        match s {
+            "XX" => Self::Any,
+            "XA" => Self::Xa,
+            "XB" => Self::Xb,
+            "XC" => Self::Xc,
+            "XD" => Self::Xd,
+            "H" => Self::Element(1),
+            "C" => Self::Element(6),
+            "N" => Self::Element(7),
+            "O" => Self::Element(8),
+            "F" => Self::Element(9),
+            "P" => Self::Element(15),
+            "S" => Self::Element(16),
+            "Cl" => Self::Element(17),
+            "Br" => Self::Element(35),
+            "I" => Self::Element(53),
+            _ => Self::Never,
+        }
+    }
 }
 
 /// A parsed atom type rule from ATD lines.
@@ -42,20 +161,54 @@ struct AtomTypeRule {
     ring_count: Option<u8>,
     /// Whether the atom must be in a ring.
     must_be_in_ring: bool,
-    /// Required bond types (simplified).
-    bond_constraints: Vec<String>,
-    /// Required neighbor patterns (simplified).
-    neighbor_constraints: Vec<String>,
+    /// Pre-parsed bond constraints on the atom.
+    bond_constraints: Vec<BondConstraint>,
+    /// Pre-parsed neighbor constraint groups (each inner Vec is one `(...)` token).
+    neighbor_constraints: Vec<Vec<NeighborSpec>>,
 }
 
-/// Parse ATOMTYPE_GFF2.DEF into rules.
-fn parse_gaff2_rules() -> Vec<AtomTypeRule> {
-    parse_atomtype_def(data::ATOMTYPE_GFF2, RuleSet::Gaff2)
+/// Cached rule table bucketed by atomic number while preserving exact file order
+/// (including any wildcard `atomic_number == 0` rules).
+struct RuleTable {
+    by_element: [Vec<AtomTypeRule>; 128],
 }
 
-/// Parse ATOMTYPE_BCC.DEF into rules.
-fn parse_bcc_rules() -> Vec<AtomTypeRule> {
-    parse_atomtype_def(data::ATOMTYPE_BCC, RuleSet::Bcc)
+impl RuleTable {
+    fn from_rules(rules: Vec<AtomTypeRule>) -> Self {
+        let mut by_element: [Vec<AtomTypeRule>; 128] = std::array::from_fn(|_| Vec::new());
+        for rule in &rules {
+            if rule.atomic_number == 0 {
+                for bucket in &mut by_element {
+                    bucket.push(rule.clone());
+                }
+            } else if (rule.atomic_number as usize) < by_element.len() {
+                by_element[rule.atomic_number as usize].push(rule.clone());
+            }
+        }
+        Self { by_element }
+    }
+
+    #[inline]
+    fn rules_for(&self, atomic_number: u8) -> &[AtomTypeRule] {
+        self.by_element
+            .get(atomic_number as usize)
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Cached parsed `ATOMTYPE_GFF2.DEF` rules.
+fn gaff2_rule_table() -> &'static RuleTable {
+    static TABLE: OnceLock<RuleTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        RuleTable::from_rules(parse_atomtype_def(data::ATOMTYPE_GFF2, RuleSet::Gaff2))
+    })
+}
+
+/// Cached parsed `ATOMTYPE_BCC.DEF` rules.
+fn bcc_rule_table() -> &'static RuleTable {
+    static TABLE: OnceLock<RuleTable> = OnceLock::new();
+    TABLE
+        .get_or_init(|| RuleTable::from_rules(parse_atomtype_def(data::ATOMTYPE_BCC, RuleSet::Bcc)))
 }
 
 /// Parse an ATOMTYPE DEF file into rules.
@@ -198,11 +351,22 @@ fn parse_atd_line(line: &str, rule_set: RuleSet) -> Option<AtomTypeRule> {
                     // Non-ring atom: explicitly not in a ring
                     // We don't enforce this currently but don't add to bond_constraints
                 } else {
-                    bond_constraints.push(token.to_string());
+                    bond_constraints.push(BondConstraint::parse(token));
                 }
             }
         } else if part.starts_with('(') {
-            neighbor_constraints.push(part.to_string());
+            let inner = part.trim_start_matches('(').trim_end_matches(')');
+            if !inner.is_empty() {
+                let specs: Vec<NeighborSpec> = inner
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(parse_neighbor_spec_full)
+                    .collect();
+                if !specs.is_empty() {
+                    neighbor_constraints.push(specs);
+                }
+            }
         }
     }
 
@@ -312,56 +476,44 @@ fn matches_rule(mol: &AcMolecule, atom_idx: usize, rule: &AtomTypeRule, rule_set
 /// - `tb` = Triple
 /// - `SB` (uppercase) = strict Single only
 /// - `DB` (uppercase) = strict Double only
-fn check_atom_bond_constraints(mol: &AcMolecule, atom_idx: usize, constraints: &[String]) -> bool {
+fn check_atom_bond_constraints(
+    mol: &AcMolecule,
+    atom_idx: usize,
+    constraints: &[BondConstraint],
+) -> bool {
     for constraint in constraints {
-        // Parse optional leading count digit
-        let mut chars = constraint.chars().peekable();
-        let count_required: Option<usize> = if chars.peek().map_or(false, |c| c.is_ascii_digit()) {
-            let d = chars.next().unwrap();
-            Some(d.to_digit(10).unwrap() as usize)
-        } else {
-            None
-        };
-        let bond_type: String = chars.collect();
-
-        // Count bonds of this type for the atom
-        let actual_count = count_bond_type_for_atom(mol, atom_idx, &bond_type);
-
-        if let Some(required) = count_required {
+        let actual_count = count_bond_type_for_atom(mol, atom_idx, constraint.kind);
+        if let Some(required) = constraint.count_required {
             if actual_count != required {
                 return false;
             }
-        } else {
-            // No count specified: require at least one
-            if actual_count == 0 {
-                return false;
-            }
+        } else if actual_count == 0 {
+            return false;
         }
     }
     true
 }
 
-/// Count how many bonds of a given type an atom has.
+/// Count how many bonds of a given type an atom has (in O(degree) via `incident_bonds`).
 ///
 /// For `sb` and `db`, aromatic rings are treated in Kekule form (matching AmberTools'
 /// alternating aromatic-single / aromatic-double bonds): an atom with `n_ar >= 2`
 /// aromatic bonds contributes `n_ar - 1` `sb` bonds and `1` `db` bond.
-fn count_bond_type_for_atom(mol: &AcMolecule, atom_idx: usize, bond_type: &str) -> usize {
-    if matches!(bond_type, "sb" | "db") {
+fn count_bond_type_for_atom(mol: &AcMolecule, atom_idx: usize, kind: BondTypeKind) -> usize {
+    let incident = &mol.atoms[atom_idx].incident_bonds;
+    if matches!(kind, BondTypeKind::Sb | BondTypeKind::Db) {
         let mut non_ar = 0usize;
         let mut n_ar = 0usize;
-        for b in &mol.bonds {
-            if b.atom1 != atom_idx && b.atom2 != atom_idx {
-                continue;
-            }
-            if b.order == BondOrder::Aromatic {
+        for &bi in incident {
+            let order = mol.bonds[bi].order;
+            if order == BondOrder::Aromatic {
                 n_ar += 1;
-            } else if bond_matches_type(&b.order, bond_type) {
+            } else if kind.matches(order) {
                 non_ar += 1;
             }
         }
         let ar_contrib = if n_ar >= 2 {
-            if bond_type == "sb" {
+            if kind == BondTypeKind::Sb {
                 n_ar - 1
             } else {
                 1
@@ -372,31 +524,10 @@ fn count_bond_type_for_atom(mol: &AcMolecule, atom_idx: usize, bond_type: &str) 
         return non_ar + ar_contrib;
     }
 
-    mol.bonds
+    incident
         .iter()
-        .filter(|b| b.atom1 == atom_idx || b.atom2 == atom_idx)
-        .filter(|b| bond_matches_type(&b.order, bond_type))
+        .filter(|&&bi| kind.matches(mol.bonds[bi].order))
         .count()
-}
-
-/// Check if a bond order matches a bond type constraint string.
-fn bond_matches_type(order: &BondOrder, bond_type: &str) -> bool {
-    match bond_type {
-        // Lowercase (inclusive)
-        "sb" => matches!(
-            order,
-            BondOrder::Single | BondOrder::Aromatic | BondOrder::Amide | BondOrder::Deloc
-        ),
-        "db" => matches!(order, BondOrder::Double | BondOrder::Aromatic),
-        "tb" => matches!(order, BondOrder::Triple),
-        // Uppercase (strict)
-        "SB" => matches!(order, BondOrder::Single),
-        "DB" => matches!(order, BondOrder::Double),
-        "TB" => matches!(order, BondOrder::Triple),
-        "AB" => matches!(order, BondOrder::Aromatic),
-        "DL" => matches!(order, BondOrder::Deloc),
-        _ => false,
-    }
 }
 
 /// Count electron-withdrawing atoms bonded to the parent of a hydrogen atom.
@@ -435,45 +566,40 @@ fn count_ew_groups_on_parent(mol: &AcMolecule, h_idx: usize) -> usize {
 fn check_neighbor_constraints(
     mol: &AcMolecule,
     atom_idx: usize,
-    constraints: &[String],
+    constraints: &[Vec<NeighborSpec>],
     rule_set: RuleSet,
 ) -> bool {
-    let atom = &mol.atoms[atom_idx];
+    let neighbors = &mol.atoms[atom_idx].neighbors;
 
-    for constraint in constraints {
-        let inner = constraint.trim_start_matches('(').trim_end_matches(')');
-        if inner.is_empty() {
-            continue;
-        }
+    for specs in constraints {
+        let mut used_bits: u64 = 0;
+        let mut used_overflow: Vec<bool> = if neighbors.len() > 64 {
+            vec![false; neighbors.len()]
+        } else {
+            Vec::new()
+        };
 
-        // Split by comma for multiple neighbor requirements
-        let specs: Vec<&str> = inner.split(',').collect();
-
-        // Track which neighbors have been "used" to satisfy specs
-        let mut used = vec![false; atom.neighbors.len()];
-
-        for spec in &specs {
-            let spec = spec.trim();
-            if spec.is_empty() {
-                continue;
-            }
-
-            // Parse the spec: element + optional degree + optional [aromatic] + optional (sub-constraint)
-            let parsed = parse_neighbor_spec_full(spec);
-
-            // Find a matching neighbor that hasn't been used
+        for spec in specs {
             let mut found = false;
-            for (ni, &neighbor_idx) in atom.neighbors.iter().enumerate() {
-                if used[ni] {
+            for (ni, &neighbor_idx) in neighbors.iter().enumerate() {
+                let already_used = if used_overflow.is_empty() {
+                    used_bits & (1u64 << ni) != 0
+                } else {
+                    used_overflow[ni]
+                };
+                if already_used {
                     continue;
                 }
-                if neighbor_matches_spec(mol, atom_idx, neighbor_idx, &parsed, rule_set) {
-                    used[ni] = true;
+                if neighbor_matches_spec(mol, atom_idx, neighbor_idx, spec, rule_set) {
+                    if used_overflow.is_empty() {
+                        used_bits |= 1u64 << ni;
+                    } else {
+                        used_overflow[ni] = true;
+                    }
                     found = true;
                     break;
                 }
             }
-
             if !found {
                 return false;
             }
@@ -483,11 +609,11 @@ fn check_neighbor_constraints(
     true
 }
 
-/// Parsed neighbor specification.
-#[derive(Debug)]
+/// Pre-parsed neighbor specification.
+#[derive(Debug, Clone)]
 struct NeighborSpec {
-    /// Element symbol or wildcard (XX, XA, XB, XC, XD).
-    element: String,
+    /// Element or wildcard pattern (XX, XA, XB, XC, XD, or specific atomic number).
+    element: ElementPattern,
     /// Required degree (0 = any).
     degree: u8,
     /// Required aromatic types (empty = any).
@@ -500,16 +626,16 @@ struct NeighborSpec {
     ring_size: u8,
     /// Bond type constraint with predecessor (the bond between from_atom and this neighbor).
     /// e.g., "db'" means bond to predecessor must be double; "sb'" means single.
-    pred_bond_type: Option<String>,
+    pred_bond_type: Option<BondTypeKind>,
     /// Whether the pred bond constraint is negated ('' suffix).
     pred_bond_negated: bool,
     /// General bond inventory constraints on this neighbor (without ' suffix).
-    bond_inventory: Vec<String>,
+    bond_inventory: Vec<BondTypeKind>,
 }
 
 /// Parse a full neighbor spec like "C4", "N", "XX[AR1]", "C3[RG]", "N3[db']", "C(N4)".
 fn parse_neighbor_spec_full(spec: &str) -> NeighborSpec {
-    let mut element = String::new();
+    let mut element_str = String::new();
     let mut degree_str = String::new();
     let mut aromatic_types = Vec::new();
     let mut sub_constraint = None;
@@ -523,7 +649,7 @@ fn parse_neighbor_spec_full(spec: &str) -> NeighborSpec {
 
     // Parse element name (uppercase letter possibly followed by lowercase)
     while i < chars.len() && chars[i] != '[' && chars[i] != '(' && !chars[i].is_ascii_digit() {
-        element.push(chars[i]);
+        element_str.push(chars[i]);
         i += 1;
     }
 
@@ -570,16 +696,16 @@ fn parse_neighbor_spec_full(spec: &str) -> NeighborSpec {
             } else if token.ends_with("''") {
                 // Negated predecessor bond constraint: e.g., "db''"
                 let bt = token.trim_end_matches("''");
-                pred_bond_type = Some(bt.to_string());
+                pred_bond_type = Some(BondTypeKind::parse(bt));
                 pred_bond_negated = true;
             } else if token.ends_with('\'') {
                 // Predecessor bond constraint: e.g., "db'", "sb'", "SB'"
                 let bt = token.trim_end_matches('\'');
-                pred_bond_type = Some(bt.to_string());
+                pred_bond_type = Some(BondTypeKind::parse(bt));
                 pred_bond_negated = false;
             } else {
                 // General bond inventory constraint: e.g., "db", "sb"
-                bond_inventory.push(token.to_string());
+                bond_inventory.push(BondTypeKind::parse(token));
             }
         }
 
@@ -620,7 +746,7 @@ fn parse_neighbor_spec_full(spec: &str) -> NeighborSpec {
     }
 
     NeighborSpec {
-        element,
+        element: ElementPattern::parse(&element_str),
         degree,
         aromatic_types,
         sub_constraint,
@@ -646,7 +772,7 @@ fn neighbor_matches_spec(
     let neighbor = &mol.atoms[neighbor_idx];
 
     // Check element
-    if !element_matches(neighbor, &spec.element, rule_set) {
+    if !element_matches(neighbor, spec.element, rule_set) {
         return false;
     }
 
@@ -671,9 +797,9 @@ fn neighbor_matches_spec(
     }
 
     // Check bond-with-predecessor constraint
-    if let Some(ref bt) = spec.pred_bond_type {
+    if let Some(bt) = spec.pred_bond_type {
         if let Some(bond) = mol.get_bond(from_idx, neighbor_idx) {
-            let matches = bond_matches_type(&bond.order, bt);
+            let matches = bt.matches(bond.order);
             if spec.pred_bond_negated {
                 if matches {
                     return false; // Must NOT have this bond type
@@ -687,7 +813,7 @@ fn neighbor_matches_spec(
     }
 
     // Check general bond inventory constraints on the neighbor
-    for bt in &spec.bond_inventory {
+    for &bt in &spec.bond_inventory {
         let count = count_bond_type_for_atom(mol, neighbor_idx, bt);
         if count == 0 {
             return false;
@@ -708,12 +834,17 @@ fn neighbor_matches_spec(
     true
 }
 
-/// Check if an atom matches an element specification.
-fn element_matches(atom: &crate::molecule::AcAtom, element: &str, rule_set: RuleSet) -> bool {
-    match element {
-        "XX" => true,
-        "XA" => atom.atomic_number == 8 || atom.atomic_number == 16, // O, S
-        "XB" => match rule_set {
+/// Check if an atom matches a pre-parsed element pattern.
+#[inline]
+fn element_matches(
+    atom: &crate::molecule::AcAtom,
+    pattern: ElementPattern,
+    rule_set: RuleSet,
+) -> bool {
+    match pattern {
+        ElementPattern::Any => true,
+        ElementPattern::Xa => atom.atomic_number == 8 || atom.atomic_number == 16, // O, S
+        ElementPattern::Xb => match rule_set {
             RuleSet::Bcc => {
                 // ATOMTYPE_BCC.DEF: WILDATOM XB C3 N2 N3 O2 S2 P2
                 matches!(
@@ -723,33 +854,22 @@ fn element_matches(atom: &crate::molecule::AcAtom, element: &str, rule_set: Rule
             }
             RuleSet::Gaff2 => atom.atomic_number == 7 || atom.atomic_number == 15, // N, P
         },
-        "XC" => {
-            // F, Cl, Br, I (halogens)
-            matches!(atom.atomic_number, 9 | 17 | 35 | 53)
-        }
-        "XD" => atom.atomic_number == 16 || atom.atomic_number == 15, // S, P
-        "C" => atom.atomic_number == 6,
-        "N" => atom.atomic_number == 7,
-        "O" => atom.atomic_number == 8,
-        "S" => atom.atomic_number == 16,
-        "P" => atom.atomic_number == 15,
-        "H" => atom.atomic_number == 1,
-        "F" => atom.atomic_number == 9,
-        "Cl" => atom.atomic_number == 17,
-        "Br" => atom.atomic_number == 35,
-        "I" => atom.atomic_number == 53,
-        _ => false,
+        ElementPattern::Xc => matches!(atom.atomic_number, 9 | 17 | 35 | 53), // halogens
+        ElementPattern::Xd => atom.atomic_number == 16 || atom.atomic_number == 15, // S, P
+        ElementPattern::Element(z) => atom.atomic_number == z,
+        ElementPattern::Never => false,
     }
 }
 
 /// Assign GAFF2 atom types to all atoms in the molecule.
 pub fn assign_gaff2_types(mol: &mut AcMolecule) -> Result<(), String> {
-    let rules = parse_gaff2_rules();
+    let table = gaff2_rule_table();
 
     for i in 0..mol.atoms.len() {
+        let rules = table.rules_for(mol.atoms[i].atomic_number);
         let mut assigned = false;
 
-        for rule in &rules {
+        for rule in rules {
             if matches_rule(mol, i, rule, RuleSet::Gaff2) {
                 mol.atoms[i].gaff2_type = rule.type_name.clone();
                 assigned = true;
@@ -827,12 +947,13 @@ fn assign_conjugated_alternation(mol: &mut AcMolecule) {
 
 /// Assign BCC atom type indices for AM1-BCC correction lookup.
 pub fn assign_bcc_types(mol: &mut AcMolecule) -> Result<(), String> {
-    let rules = parse_bcc_rules();
+    let table = bcc_rule_table();
 
     for i in 0..mol.atoms.len() {
+        let rules = table.rules_for(mol.atoms[i].atomic_number);
         let mut assigned = false;
 
-        for rule in &rules {
+        for rule in rules {
             if matches_rule(mol, i, rule, RuleSet::Bcc) {
                 mol.atoms[i].bcc_type = rule.type_id;
                 assigned = true;

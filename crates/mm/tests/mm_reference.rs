@@ -174,10 +174,28 @@ fn vacuum_fixtures_match_sander_on_every_mm_term() {
         let model = MmModel::new(&f.topology);
         let e = model.energy(&f.topology, &f.coords);
 
-        // Verify energy_forces produces identical energy terms.
+        // Verify energy_forces agrees with energy within floating-point rounding
+        // (distinct SIMD energy-only vs energy+forces kernels may differ by ~1 ULP).
         let mut forces = vec![[0.0; 3]; f.coords.len()];
         let ef = model.energy_forces(&f.topology, &f.coords, &mut forces);
-        assert_eq!(e, ef, "{}: energy != energy_forces", f.name);
+        for (label, a, b) in [
+            ("bond", e.bond, ef.bond),
+            ("angle", e.angle, ef.angle),
+            ("dihedral", e.dihedral, ef.dihedral),
+            ("cmap", e.cmap, ef.cmap),
+            ("vdw", e.vdw, ef.vdw),
+            ("elec", e.elec, ef.elec),
+            ("vdw_14", e.vdw_14, ef.vdw_14),
+            ("elec_14", e.elec_14, ef.elec_14),
+        ] {
+            let tol = 1e-11 * a.abs().max(b.abs()).max(1.0);
+            assert!(
+                (a - b).abs() <= tol,
+                "{}: energy.{label} ({a}) != energy_forces.{label} ({b}) (diff={}, tol={tol})",
+                f.name,
+                (a - b).abs()
+            );
+        }
 
         let checks = [
             ("BOND", e.bond),

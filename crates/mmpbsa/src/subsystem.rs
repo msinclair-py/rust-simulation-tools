@@ -147,26 +147,50 @@ pub(crate) struct ComplexLayout {
     pub complex_atom_indices: Option<Vec<usize>>,
     pub receptor: PartnerSubsystem,
     pub ligand: PartnerSubsystem,
+    /// True when covalent bonds or 1-2/1-3/1-4 exclusions cross between receptor and ligand.
+    pub has_partner_covalent_cuts: bool,
     pub warnings: Vec<CovalentCutWarning>,
 }
 
 impl ComplexLayout {
-    /// Extract complex coordinates from `coords`.
+    /// Extract complex coordinates from `coords`, borrowing when no slicing is needed.
     ///
     /// Accepts either full-topology coordinates (`coords.len() == source_n_atoms`)
     /// or pre-sliced complex coordinates (`coords.len() == complex_n_atoms`,
     /// such as [`crate::binding::BindingResult::last_frame_coords`]).
-    pub fn extract_frame_coords(
+    pub fn extract_frame_coords<'a>(
         &self,
-        coords: &[[f64; 3]],
+        coords: &'a [[f64; 3]],
+    ) -> Result<Cow<'a, [[f64; 3]]>, SubsystemError> {
+        if coords.len() == self.source_n_atoms {
+            Ok(match &self.complex_atom_indices {
+                Some(indices) => Cow::Owned(extract_coords(coords, indices)),
+                None => Cow::Borrowed(coords),
+            })
+        } else if coords.len() == self.complex_n_atoms {
+            Ok(Cow::Borrowed(coords))
+        } else {
+            Err(SubsystemError::ComplexCoordinateCountMismatch {
+                got: coords.len(),
+                source_atoms: self.source_n_atoms,
+                complex_atoms: self.complex_n_atoms,
+            })
+        }
+    }
+
+    /// Extract owned complex coordinates from an owned coordinate buffer,
+    /// moving without cloning when no slicing is needed.
+    pub fn extract_frame_coords_owned(
+        &self,
+        coords: Vec<[f64; 3]>,
     ) -> Result<Vec<[f64; 3]>, SubsystemError> {
         if coords.len() == self.source_n_atoms {
             Ok(match &self.complex_atom_indices {
-                Some(indices) => extract_coords(coords, indices),
-                None => coords.to_vec(),
+                Some(indices) => extract_coords(&coords, indices),
+                None => coords,
             })
         } else if coords.len() == self.complex_n_atoms {
-            Ok(coords.to_vec())
+            Ok(coords)
         } else {
             Err(SubsystemError::ComplexCoordinateCountMismatch {
                 got: coords.len(),
@@ -209,12 +233,17 @@ impl ComplexSubsystem {
     ) -> Result<(Topology, Topology, Topology, ComplexLayout), SubsystemError> {
         let (receptor_top, ligand_top) = self.partner_topologies()?;
         let complex_n_atoms = self.topology.n_atoms();
+        let has_partner_covalent_cuts = self
+            .warnings
+            .iter()
+            .any(|w| matches!(w, CovalentCutWarning::PartnerInterface { .. }));
         let layout = ComplexLayout {
             source_n_atoms: self.source_n_atoms,
             complex_n_atoms,
             complex_atom_indices: self.complex_atom_indices,
             receptor: self.receptor,
             ligand: self.ligand,
+            has_partner_covalent_cuts,
             warnings: self.warnings,
         };
         Ok((self.topology, receptor_top, ligand_top, layout))

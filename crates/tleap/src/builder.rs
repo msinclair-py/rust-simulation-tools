@@ -23,6 +23,7 @@
 //! ```
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 use rst_core::amber::inpcrd::{write_inpcrd, Inpcrd};
 use rst_core::amber::prmtop_writer::write_prmtop;
@@ -32,7 +33,9 @@ use rst_core::forcefield::data;
 use rst_core::forcefield::frcmod::parse_frcmod;
 use rst_core::forcefield::parameters::ParameterSet;
 use rst_core::forcefield::parm_dat::parse_parm_dat;
-use rst_core::forcefield::residue_lib::{parse_lib, ResidueLibrary, ResidueTemplate};
+use rst_core::forcefield::residue_lib::{
+    parse_lib, parse_lib_templates, ResidueLibrary, ResidueTemplate,
+};
 use rst_core::mmcif::{parse_mmcif_file, CifStructure};
 use rst_core::mol2::{parse_mol2_file, Mol2Molecule};
 use rst_core::pdb::{parse_pdb_file, PdbSsbond, PdbStructure, UnitCell};
@@ -44,7 +47,148 @@ use crate::ions::{add_ions, add_salt, IonConfig, IonCount};
 use crate::parameterize::{build_topology_with_born_radii, generate_inpcrd_data};
 use crate::reconstruct::{build_residue_from_template, RawInputAtom};
 use crate::solvate::{solvate_box, SolvateConfig};
-use crate::system::{Atom, System};
+use crate::system::{Atom, Bond, System};
+
+// ===========================================================================
+// Cached embedded force fields (parsed once per process via OnceLock)
+// ===========================================================================
+
+fn cached_atomic_ions_lib() -> &'static ResidueLibrary {
+    static LIB: OnceLock<ResidueLibrary> = OnceLock::new();
+    LIB.get_or_init(|| parse_lib(data::ATOMIC_IONS_LIB).expect("embedded atomic_ions.lib"))
+}
+
+fn cached_ff19sb() -> &'static (ParameterSet, ResidueLibrary) {
+    static FF: OnceLock<(ParameterSet, ResidueLibrary)> = OnceLock::new();
+    FF.get_or_init(|| {
+        let mut params = parse_parm_dat(data::PARM19_DAT).expect("embedded parm19.dat");
+        params.overlay(&parse_frcmod(data::FRCMOD_FF19SB).expect("embedded frcmod.ff19SB"));
+        let mut lib = parse_lib(data::AMINO19_LIB).expect("embedded amino19.lib");
+        lib.merge(&parse_lib(data::AMINOCT12_LIB).expect("embedded aminoct12.lib"));
+        lib.merge(&parse_lib(data::AMINONT12_LIB).expect("embedded aminont12.lib"));
+        (params, lib)
+    })
+}
+
+fn cached_ff14sb() -> &'static (ParameterSet, ResidueLibrary) {
+    static FF: OnceLock<(ParameterSet, ResidueLibrary)> = OnceLock::new();
+    FF.get_or_init(|| {
+        let mut params = parse_parm_dat(data::PARM10_DAT).expect("embedded parm10.dat");
+        params.overlay(&parse_frcmod(data::FRCMOD_FF14SB).expect("embedded frcmod.ff14SB"));
+        let mut lib = parse_lib(data::AMINO12_LIB).expect("embedded amino12.lib");
+        lib.merge(&parse_lib(data::AMINOCT12_LIB).expect("embedded aminoct12.lib"));
+        lib.merge(&parse_lib(data::AMINONT12_LIB).expect("embedded aminont12.lib"));
+        (params, lib)
+    })
+}
+
+fn cached_phosaa19sb() -> &'static (ParameterSet, ResidueLibrary) {
+    static FF: OnceLock<(ParameterSet, ResidueLibrary)> = OnceLock::new();
+    FF.get_or_init(|| {
+        let params = parse_frcmod(data::FRCMOD_PHOSAA19SB).expect("embedded frcmod.phosaa19SB");
+        let lib = parse_lib(data::PHOSAA19SB_LIB).expect("embedded phosaa19SB.lib");
+        (params, lib)
+    })
+}
+
+fn cached_dna_ol15() -> &'static (ParameterSet, ResidueLibrary) {
+    static FF: OnceLock<(ParameterSet, ResidueLibrary)> = OnceLock::new();
+    FF.get_or_init(|| {
+        let mut params = parse_parm_dat(data::PARM10_DAT).expect("embedded parm10.dat");
+        params.overlay(&parse_frcmod(data::FRCMOD_DNA_OL15).expect("embedded frcmod.DNA.OL15"));
+        let lib = parse_lib(data::DNA_OL15_LIB).expect("embedded DNA.OL15.lib");
+        (params, lib)
+    })
+}
+
+fn cached_dna_ol21() -> &'static (ParameterSet, ResidueLibrary) {
+    static FF: OnceLock<(ParameterSet, ResidueLibrary)> = OnceLock::new();
+    FF.get_or_init(|| {
+        let mut params = parse_parm_dat(data::PARM10_DAT).expect("embedded parm10.dat");
+        params.overlay(
+            &parse_frcmod(data::FRCMOD_DNA_OL21).expect("embedded ff-nucleic-OL21.frcmod"),
+        );
+        let lib = parse_lib(data::DNA_OL21_LIB).expect("embedded ff-nucleic-OL21.lib");
+        (params, lib)
+    })
+}
+
+fn cached_rna_ol3() -> &'static (ParameterSet, ResidueLibrary) {
+    static FF: OnceLock<(ParameterSet, ResidueLibrary)> = OnceLock::new();
+    FF.get_or_init(|| {
+        let params = parse_parm_dat(data::PARM10_DAT).expect("embedded parm10.dat");
+        let lib = parse_lib(data::RNA_LIB).expect("embedded RNA.lib");
+        (params, lib)
+    })
+}
+
+fn cached_rna_shaw() -> &'static (ParameterSet, ResidueLibrary) {
+    static FF: OnceLock<(ParameterSet, ResidueLibrary)> = OnceLock::new();
+    FF.get_or_init(|| {
+        let mut params = parse_parm_dat(data::PARM10_DAT).expect("embedded parm10.dat");
+        params.overlay(&parse_frcmod(data::FRCMOD_SHAW).expect("embedded frcmod.shaw"));
+        let lib = parse_lib(data::RNA_SHAW_LIB).expect("embedded RNA_Shaw.lib");
+        (params, lib)
+    })
+}
+
+fn cached_lipid21() -> &'static (ParameterSet, ResidueLibrary) {
+    static FF: OnceLock<(ParameterSet, ResidueLibrary)> = OnceLock::new();
+    FF.get_or_init(|| {
+        let params = parse_parm_dat(data::LIPID21_DAT).expect("embedded lipid21.dat");
+        let lib = parse_lib(data::LIPID21_LIB).expect("embedded lipid21.lib");
+        (params, lib)
+    })
+}
+
+fn cached_gaff2() -> &'static ParameterSet {
+    static FF: OnceLock<ParameterSet> = OnceLock::new();
+    FF.get_or_init(|| parse_parm_dat(data::GAFF2_DAT).expect("embedded gaff2.dat"))
+}
+
+fn build_water_and_ions_lib(water_name: &str, box_name: &str) -> ResidueLibrary {
+    let mut lib = parse_lib_templates(data::SOLVENTS_LIB, &[water_name, box_name])
+        .expect("embedded solvents.lib");
+    let tmpl = lib
+        .get(water_name)
+        .cloned()
+        .unwrap_or_else(|| panic!("solvents.lib has no {water_name} template"));
+    for alias in ["WAT", "HOH"] {
+        lib.templates.insert(alias.to_string(), tmpl.clone());
+    }
+    lib.merge(cached_atomic_ions_lib());
+    lib
+}
+
+fn cached_water_opc() -> &'static (ParameterSet, ResidueLibrary) {
+    static FF: OnceLock<(ParameterSet, ResidueLibrary)> = OnceLock::new();
+    FF.get_or_init(|| {
+        let mut params = parse_frcmod(data::FRCMOD_OPC).expect("embedded frcmod.opc");
+        params
+            .overlay(&parse_frcmod(data::FRCMOD_IONS_OPC).expect("embedded frcmod.ionslm_126_opc"));
+        let lib = build_water_and_ions_lib("OPC", "OPCBOX");
+        (params, lib)
+    })
+}
+
+fn cached_water_tip3p() -> &'static (ParameterSet, ResidueLibrary) {
+    static FF: OnceLock<(ParameterSet, ResidueLibrary)> = OnceLock::new();
+    FF.get_or_init(|| {
+        let mut params = parse_frcmod(data::FRCMOD_TIP3P).expect("embedded frcmod.tip3p");
+        params.overlay(
+            &parse_frcmod(data::FRCMOD_IONS1LM_TIP3P).expect("embedded frcmod.ions1lm_126_tip3p"),
+        );
+        params.overlay(
+            &parse_frcmod(data::FRCMOD_IONSJC_TIP3P).expect("embedded frcmod.ionsjc_tip3p"),
+        );
+        params.overlay(
+            &parse_frcmod(data::FRCMOD_IONS234LM_TIP3P)
+                .expect("embedded frcmod.ions234lm_126_tip3p"),
+        );
+        let lib = build_water_and_ions_lib("TP3", "TIP3PBOX");
+        (params, lib)
+    })
+}
 
 // ===========================================================================
 // SystemBuilder
@@ -253,176 +397,96 @@ impl SystemBuilder {
 
     /// Load the ff19SB protein force field (parm19.dat + frcmod.ff19SB + amino acid libraries).
     pub fn load_protein_ff19sb(&mut self) -> Result<&mut Self, String> {
-        let base = parse_parm_dat(data::PARM19_DAT)?;
-        self.params.overlay(&base);
-
-        let frcmod = parse_frcmod(data::FRCMOD_FF19SB)?;
-        self.params.overlay(&frcmod);
-
-        let amino = parse_lib(data::AMINO19_LIB)?;
-        self.residue_lib.merge(&amino);
-
-        let aminoct = parse_lib(data::AMINOCT12_LIB)?;
-        self.residue_lib.merge(&aminoct);
-
-        let aminont = parse_lib(data::AMINONT12_LIB)?;
-        self.residue_lib.merge(&aminont);
-
+        let (params, lib) = cached_ff19sb();
+        self.params.overlay(params);
+        self.residue_lib.merge(lib);
         self.extend_protein_terminal_map();
         Ok(self)
     }
 
     /// Load the ff14SB protein force field (parm10.dat + frcmod.ff14SB + amino12 libraries).
     pub fn load_protein_ff14sb(&mut self) -> Result<&mut Self, String> {
-        let base = parse_parm_dat(data::PARM10_DAT)?;
-        self.params.overlay(&base);
-
-        let frcmod = parse_frcmod(data::FRCMOD_FF14SB)?;
-        self.params.overlay(&frcmod);
-
-        let amino = parse_lib(data::AMINO12_LIB)?;
-        self.residue_lib.merge(&amino);
-
-        let aminoct = parse_lib(data::AMINOCT12_LIB)?;
-        self.residue_lib.merge(&aminoct);
-
-        let aminont = parse_lib(data::AMINONT12_LIB)?;
-        self.residue_lib.merge(&aminont);
-
+        let (params, lib) = cached_ff14sb();
+        self.params.overlay(params);
+        self.residue_lib.merge(lib);
         self.extend_protein_terminal_map();
         Ok(self)
     }
 
     /// Load phosphorylated amino acid parameters (`phosaa19SB`: SEP, TPO, PTR, S1P, T1P, Y1P, H1D, H2D, H1E, H2E).
     pub fn load_phosaa19sb(&mut self) -> Result<&mut Self, String> {
-        let frcmod = parse_frcmod(data::FRCMOD_PHOSAA19SB)?;
-        self.params.overlay(&frcmod);
-
-        let lib = parse_lib(data::PHOSAA19SB_LIB)?;
-        self.residue_lib.merge(&lib);
-
+        let (params, lib) = cached_phosaa19sb();
+        self.params.overlay(params);
+        self.residue_lib.merge(lib);
         Ok(self)
     }
 
     /// Load the DNA.OL15 force field (parm10.dat + frcmod.DNA.OL15 + DNA.OL15.lib).
     pub fn load_dna_ol15(&mut self) -> Result<&mut Self, String> {
-        let base = parse_parm_dat(data::PARM10_DAT)?;
-        self.params.overlay(&base);
-
-        let frcmod = parse_frcmod(data::FRCMOD_DNA_OL15)?;
-        self.params.overlay(&frcmod);
-
-        let lib = parse_lib(data::DNA_OL15_LIB)?;
-        self.residue_lib.merge(&lib);
-
+        let (params, lib) = cached_dna_ol15();
+        self.params.overlay(params);
+        self.residue_lib.merge(lib);
         self.extend_dna_terminal_map();
         Ok(self)
     }
 
     /// Load the DNA.OL21 force field (parm10.dat + ff-nucleic-OL21.frcmod + ff-nucleic-OL21.lib).
     pub fn load_dna_ol21(&mut self) -> Result<&mut Self, String> {
-        let base = parse_parm_dat(data::PARM10_DAT)?;
-        self.params.overlay(&base);
-
-        let frcmod = parse_frcmod(data::FRCMOD_DNA_OL21)?;
-        self.params.overlay(&frcmod);
-
-        let lib = parse_lib(data::DNA_OL21_LIB)?;
-        self.residue_lib.merge(&lib);
-
+        let (params, lib) = cached_dna_ol21();
+        self.params.overlay(params);
+        self.residue_lib.merge(lib);
         self.extend_dna_terminal_map();
         Ok(self)
     }
 
     /// Load the RNA.OL3 force field (parm10.dat + RNA.lib).
     pub fn load_rna_ol3(&mut self) -> Result<&mut Self, String> {
-        let base = parse_parm_dat(data::PARM10_DAT)?;
-        self.params.overlay(&base);
-
-        let lib = parse_lib(data::RNA_LIB)?;
-        self.residue_lib.merge(&lib);
-
+        let (params, lib) = cached_rna_ol3();
+        self.params.overlay(params);
+        self.residue_lib.merge(lib);
         self.extend_rna_terminal_map();
         Ok(self)
     }
 
     /// Load the RNA.Shaw force field (parm10.dat + frcmod.shaw + RNA_Shaw.lib).
     pub fn load_rna_shaw(&mut self) -> Result<&mut Self, String> {
-        let base = parse_parm_dat(data::PARM10_DAT)?;
-        self.params.overlay(&base);
-
-        let frcmod = parse_frcmod(data::FRCMOD_SHAW)?;
-        self.params.overlay(&frcmod);
-
-        let lib = parse_lib(data::RNA_SHAW_LIB)?;
-        self.residue_lib.merge(&lib);
-
+        let (params, lib) = cached_rna_shaw();
+        self.params.overlay(params);
+        self.residue_lib.merge(lib);
         self.extend_rna_terminal_map();
         Ok(self)
     }
 
     /// Load the Lipid21 force field (lipid21.dat + lipid21.lib).
     pub fn load_lipid21(&mut self) -> Result<&mut Self, String> {
-        let lipid_params = parse_parm_dat(data::LIPID21_DAT)?;
-        self.params.overlay(&lipid_params);
-
-        let lipid_lib = parse_lib(data::LIPID21_LIB)?;
-        self.residue_lib.merge(&lipid_lib);
-
+        let (params, lib) = cached_lipid21();
+        self.params.overlay(params);
+        self.residue_lib.merge(lib);
         Ok(self)
     }
 
     /// Load the GAFF2 general force field (gaff2.dat).
     pub fn load_gaff2(&mut self) -> Result<&mut Self, String> {
-        let gaff2 = parse_parm_dat(data::GAFF2_DAT)?;
-        self.params.overlay(&gaff2);
+        self.params.overlay(cached_gaff2());
         self.gaff2_loaded = true;
         Ok(self)
     }
 
-    fn load_water_templates_and_ions(
-        &mut self,
-        water_template_name: &str,
-        model: WaterModel,
-    ) -> Result<(), String> {
-        let solvents = parse_lib(data::SOLVENTS_LIB)?;
-        self.residue_lib.merge(&solvents);
-        let tmpl = self
-            .residue_lib
-            .get(water_template_name)
-            .cloned()
-            .ok_or_else(|| format!("solvents.lib has no {water_template_name} template"))?;
-        for alias in ["WAT", "HOH"] {
-            self.residue_lib
-                .templates
-                .insert(alias.to_string(), tmpl.clone());
-        }
-
-        let atomic_ions = parse_lib(data::ATOMIC_IONS_LIB)?;
-        self.residue_lib.merge(&atomic_ions);
-
-        self.water_model = Some(model);
-        Ok(())
-    }
-
     /// Load the OPC water model and associated ion parameters.
     pub fn load_water_opc(&mut self) -> Result<&mut Self, String> {
-        self.params.overlay(&parse_frcmod(data::FRCMOD_OPC)?);
-        self.params.overlay(&parse_frcmod(data::FRCMOD_IONS_OPC)?);
-        self.load_water_templates_and_ions("OPC", WaterModel::Opc)?;
+        let (params, lib) = cached_water_opc();
+        self.params.overlay(params);
+        self.residue_lib.merge(lib);
+        self.water_model = Some(WaterModel::Opc);
         Ok(self)
     }
 
     /// Load the TIP3P water model and associated Joung–Cheatham / Li–Merz ion parameters.
     pub fn load_water_tip3p(&mut self) -> Result<&mut Self, String> {
-        self.params.overlay(&parse_frcmod(data::FRCMOD_TIP3P)?);
-        self.params
-            .overlay(&parse_frcmod(data::FRCMOD_IONS1LM_TIP3P)?);
-        self.params
-            .overlay(&parse_frcmod(data::FRCMOD_IONSJC_TIP3P)?);
-        self.params
-            .overlay(&parse_frcmod(data::FRCMOD_IONS234LM_TIP3P)?);
-        self.load_water_templates_and_ions("TP3", WaterModel::Tip3p)?;
+        let (params, lib) = cached_water_tip3p();
+        self.params.overlay(params);
+        self.residue_lib.merge(lib);
+        self.water_model = Some(WaterModel::Tip3p);
         Ok(self)
     }
 
@@ -1151,7 +1215,11 @@ impl SystemBuilder {
             });
 
         if let (Some(tail), Some(head)) = (tail_atom, head_atom) {
-            system.add_bond(tail, head);
+            // Newly appended adjacent polymer residues cannot already share a bond.
+            system.bonds.push(Bond {
+                atom1: tail,
+                atom2: head,
+            });
         }
     }
 }

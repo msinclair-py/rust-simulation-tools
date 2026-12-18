@@ -961,6 +961,7 @@ def unwrap_system(
     box_dimensions: NDArray[np.float64] | NDArray[np.float32],
     fragment_indices: _IntSequence | None = None,
     topology: AmberTopology | None = None,
+    inplace: bool = False,
 ) -> NDArray[np.float64] | NDArray[np.float32]:
     """Remove periodic boundary jumps from an in-memory trajectory.
 
@@ -980,6 +981,10 @@ def unwrap_system(
     topology : AmberTopology | None, optional
         Topology whose covalent bonds are used to make Fragments whole in the
         initial frame and track molecular connectivity.
+    inplace : bool, optional
+        If ``True``, unwrap a writable C-contiguous ``float64`` ``trajectory``
+        in place and return it without allocating a second trajectory buffer.
+        Defaults to ``False``.
 
     Returns
     -------
@@ -990,7 +995,9 @@ def unwrap_system(
     Raises
     ------
     ValueError
-        If array shapes are incompatible or ``fragment_indices`` is invalid.
+        If array shapes are incompatible, ``fragment_indices`` is invalid, or
+        ``inplace=True`` is passed with a non-contiguous, read-only, or
+        non-``float64`` array.
     """
     ...
 
@@ -1043,6 +1050,7 @@ def kabsch_align(
     trajectory: NDArray[np.float64],
     reference: NDArray[np.float64],
     align_indices: NDArray[np.int64],
+    inplace: bool = False,
 ) -> NDArray[np.float64]:
     """Superpose a trajectory onto a reference structure via Kabsch alignment.
 
@@ -1057,11 +1065,21 @@ def kabsch_align(
         Reference coordinates of shape ``(n_atoms, 3)`` in Å.
     align_indices : NDArray[np.int64]
         1D array of 0-based atom indices used to compute the optimal alignment.
+    inplace : bool, optional
+        If ``True``, align a writable C-contiguous ``float64`` ``trajectory``
+        in place and return it without allocating an output trajectory.
+        Defaults to ``False``.
 
     Returns
     -------
     NDArray[np.float64]
         Aligned trajectory of shape ``(n_frames, n_atoms, 3)`` in Å.
+
+    Raises
+    ------
+    ValueError
+        If coordinate shapes are invalid or ``inplace=True`` is passed with a
+        non-contiguous or read-only array.
     """
     ...
 
@@ -4857,6 +4875,8 @@ class MinimizeConfig:
         initial_step_size: float | None = None,
         restraint_mask: str | None = None,
         gb_params: GbParams | None = None,
+        method: str | None = None,
+        lbfgs_history: int | None = None,
     ) -> None:
         """Create an energy minimization configuration.
 
@@ -4887,12 +4907,21 @@ class MinimizeConfig:
             Optional Generalized Born implicit-solvent parameters for
             non-periodic minimization. Combining ``gb_params`` with a periodic
             box raises ``ValueError``.
+        method : str | None, optional
+            Minimization algorithm: ``"sd_cg"`` (default, steepest descent then
+            Polak-Ribière+ conjugate gradient) or ``"lbfgs"`` (steepest descent
+            pre-relaxation then two-loop L-BFGS).
+        lbfgs_history : int | None, optional
+            Number of curvature pairs retained when ``method="lbfgs"``
+            (default ``20``). Must be ``>= 1``; passing it with
+            ``method="sd_cg"`` raises ``ValueError``.
 
         Raises
         ------
         ValueError
-            If both ``restraints`` and ``restraint_mask`` are provided, or if
-            ``restraints`` contains invalid atom indices.
+            If both ``restraints`` and ``restraint_mask`` are provided, if
+            ``restraints`` contains invalid atom indices, or if ``method`` /
+            ``lbfgs_history`` are invalid.
         """
         ...
 
@@ -4993,6 +5022,28 @@ class MinimizeConfig:
         -------
         GbParams | None
             Configured GB parameters if implicit solvent is enabled.
+        """
+        ...
+
+    @property
+    def method(self) -> str:
+        """Configured minimization algorithm (``"sd_cg"`` or ``"lbfgs"``).
+
+        Returns
+        -------
+        str
+            Minimization method name.
+        """
+        ...
+
+    @property
+    def lbfgs_history(self) -> int | None:
+        """L-BFGS curvature history depth, or ``None`` for ``"sd_cg"``.
+
+        Returns
+        -------
+        int | None
+            History depth if ``method == "lbfgs"``, else ``None``.
         """
         ...
 
@@ -5559,3 +5610,521 @@ def compute_ipsae2_from_arrays(
         invalid.
     """
     ...
+
+# =============================================================================
+# Reusable Multi-Frame Evaluators
+# =============================================================================
+
+class MmModel:
+    """Reusable vacuum molecular mechanics evaluator bound to an ``AmberTopology``.
+
+    Builds exclusion bitmaps, 1-4 scaling maps, scaled charges, and CMAP splines
+    once so multi-frame energy and force evaluations avoid per-call rebuilds.
+    """
+
+    def __init__(self, topology: AmberTopology) -> None:
+        """Create a reusable vacuum MM evaluator for ``topology``.
+
+        Parameters
+        ----------
+        topology : AmberTopology
+            Topology to prepare for repeated MM energy/force evaluation.
+        """
+        ...
+
+    @property
+    def n_atoms(self) -> int:
+        """Number of atoms in the bound topology.
+
+        Returns
+        -------
+        int
+            Atom count.
+        """
+        ...
+
+    def energy(self, coords: NDArray[np.float64]) -> MmEnergy:
+        """Evaluate vacuum MM energy in kcal/mol for a single frame.
+
+        Parameters
+        ----------
+        coords : NDArray[np.float64]
+            Atomic coordinates of shape ``(n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        MmEnergy
+            Vacuum MM energy breakdown in kcal/mol.
+        """
+        ...
+
+    def energy_forces(
+        self, coords: NDArray[np.float64]
+    ) -> tuple[MmEnergy, NDArray[np.float64]]:
+        """Evaluate vacuum MM energy (kcal/mol) and forces (kcal/(mol·Å)).
+
+        Parameters
+        ----------
+        coords : NDArray[np.float64]
+            Atomic coordinates of shape ``(n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        tuple[MmEnergy, NDArray[np.float64]]
+            Tuple ``(energy, forces)`` where ``forces`` has shape
+            ``(n_atoms, 3)`` in kcal/(mol·Å).
+        """
+        ...
+
+    def energy_trajectory(
+        self, trajectory: NDArray[np.float64]
+    ) -> list[MmEnergy]:
+        """Evaluate vacuum MM energy for every frame in ``trajectory``.
+
+        Parameters
+        ----------
+        trajectory : NDArray[np.float64]
+            Trajectory coordinates of shape ``(n_frames, n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        list[MmEnergy]
+            Per-frame vacuum MM energies in kcal/mol.
+        """
+        ...
+
+    def __repr__(self) -> str: ...
+
+class GbEvaluator:
+    """Reusable Generalized Born solvation evaluator bound to an ``AmberTopology``."""
+
+    def __init__(
+        self,
+        topology: AmberTopology,
+        gb_params: GbParams | None = None,
+    ) -> None:
+        """Create a reusable Generalized Born evaluator.
+
+        Parameters
+        ----------
+        topology : AmberTopology
+            Topology supplying partial charges, intrinsic Born radii, and
+            screening factors.
+        gb_params : GbParams | None, optional
+            Generalized Born parameters (defaults to ``GbParams()``).
+        """
+        ...
+
+    @property
+    def n_atoms(self) -> int:
+        """Number of atoms in the bound topology.
+
+        Returns
+        -------
+        int
+            Atom count.
+        """
+        ...
+
+    @property
+    def params(self) -> GbParams:
+        """Active Generalized Born parameter configuration.
+
+        Returns
+        -------
+        GbParams
+            Copy of the configured GB parameters.
+        """
+        ...
+
+    def energy(self, coords: NDArray[np.float64]) -> GbEnergy:
+        """Evaluate Generalized Born polar solvation energy in kcal/mol.
+
+        Parameters
+        ----------
+        coords : NDArray[np.float64]
+            Atomic coordinates of shape ``(n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        GbEnergy
+            GB polar solvation energy (kcal/mol) and effective Born radii (Å).
+        """
+        ...
+
+    def energy_forces(
+        self, coords: NDArray[np.float64]
+    ) -> tuple[GbEnergy, NDArray[np.float64]]:
+        """Evaluate Generalized Born energy (kcal/mol) and forces (kcal/(mol·Å)).
+
+        Parameters
+        ----------
+        coords : NDArray[np.float64]
+            Atomic coordinates of shape ``(n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        tuple[GbEnergy, NDArray[np.float64]]
+            Tuple ``(energy, forces)`` where ``forces`` has shape
+            ``(n_atoms, 3)`` in kcal/(mol·Å).
+        """
+        ...
+
+    def born_radii(self, coords: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Compute effective Born radii in Å for a single frame.
+
+        Parameters
+        ----------
+        coords : NDArray[np.float64]
+            Atomic coordinates of shape ``(n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        NDArray[np.float64]
+            Effective Born radii of shape ``(n_atoms,)`` in Å.
+        """
+        ...
+
+    def energy_trajectory(
+        self, trajectory: NDArray[np.float64]
+    ) -> list[GbEnergy]:
+        """Evaluate Generalized Born energy for every frame in ``trajectory``.
+
+        Parameters
+        ----------
+        trajectory : NDArray[np.float64]
+            Trajectory coordinates of shape ``(n_frames, n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        list[GbEnergy]
+            Per-frame GB energies in kcal/mol.
+        """
+        ...
+
+    def __repr__(self) -> str: ...
+
+class SasaModel:
+    """Reusable Shrake-Rupley SASA evaluator for multi-frame workflows.
+
+    Precomputes the Fibonacci test sphere and target/occluder atom indices once
+    so repeated single-frame and trajectory calls avoid setup overhead.
+    """
+
+    def __init__(
+        self,
+        radii: NDArray[np.float64],
+        residue_indices: NDArray[np.int64] | None = None,
+        probe_radius: float = 1.4,
+        n_sphere_points: int = 960,
+        selection: Selection | _IntSequence | None = None,
+        in_context: bool = False,
+        context: Selection | _IntSequence | None = None,
+    ) -> None:
+        """Create a reusable array-backed SASA evaluator.
+
+        Parameters
+        ----------
+        radii : NDArray[np.float64]
+            Atomic van der Waals radii of shape ``(n_atoms,)`` in Å.
+        residue_indices : NDArray[np.int64] | None, optional
+            0-based residue index per atom of shape ``(n_atoms,)``.
+        probe_radius : float, optional
+            Solvent probe radius in Å. Defaults to ``1.4``.
+        n_sphere_points : int, optional
+            Number of Fibonacci sphere test points per atom. Defaults to ``960``.
+        selection : Selection | Sequence[int] | NDArray[np.integer] | None, optional
+            Optional target atom subset.
+        in_context : bool, optional
+            If ``True``, include occluding atoms outside ``selection``.
+        context : Selection | Sequence[int] | NDArray[np.integer] | None, optional
+            Optional explicit occluder atom subset when ``in_context=True``.
+        """
+        ...
+
+    @classmethod
+    def from_topology(
+        cls,
+        topology: AmberTopology,
+        probe_radius: float = 1.4,
+        n_sphere_points: int = 960,
+        selection: _SubsetSelectionArg | None = None,
+        residue_indices: _IntSequence | None = None,
+        in_context: bool = False,
+        context: _SubsetSelectionArg | None = None,
+        reference_coordinates: NDArray[np.float64] | None = None,
+    ) -> SasaModel:
+        """Create a reusable SASA evaluator from an ``AmberTopology``.
+
+        Parameters
+        ----------
+        topology : AmberTopology
+            Topology supplying atomic radii and residue mapping.
+        probe_radius : float, optional
+            Solvent probe radius in Å. Defaults to ``1.4``.
+        n_sphere_points : int, optional
+            Number of Fibonacci sphere test points per atom. Defaults to ``960``.
+        selection : Selection | str | Sequence[int] | NDArray[np.integer] | None, optional
+            Optional target Subset selection.
+        residue_indices : Sequence[int] | NDArray[np.integer] | None, optional
+            Optional 0-based target residue indices (mutually exclusive with ``selection``).
+        in_context : bool, optional
+            If ``True``, occlude target atoms against surrounding solute/context atoms.
+        context : Selection | str | Sequence[int] | NDArray[np.integer] | None, optional
+            Optional explicit occluder Subset selection when ``in_context=True``.
+        reference_coordinates : NDArray[np.float64] | None, optional
+            Optional ``(n_atoms, 3)`` reference coordinates in Å for ``within`` selections.
+
+        Returns
+        -------
+        SasaModel
+            Prepared topology-backed SASA evaluator.
+        """
+        ...
+
+    def evaluate(self, coordinates: NDArray[np.float64]) -> dict[str, Any]:
+        """Evaluate per-atom, per-residue, and total SASA in Å² for one frame.
+
+        Parameters
+        ----------
+        coordinates : NDArray[np.float64]
+            Atomic coordinates of shape ``(n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        dict[str, Any]
+            Dictionary with keys ``"per_atom"``, ``"per_residue"``, and ``"total"``.
+        """
+        ...
+
+    def per_atom(self, coordinates: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Evaluate per-atom SASA in Å² for one frame.
+
+        Parameters
+        ----------
+        coordinates : NDArray[np.float64]
+            Atomic coordinates of shape ``(n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        NDArray[np.float64]
+            1D array of per-atom SASA values in Å².
+        """
+        ...
+
+    def per_residue(self, coordinates: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Evaluate dense per-residue SASA in Å² for one frame.
+
+        Parameters
+        ----------
+        coordinates : NDArray[np.float64]
+            Atomic coordinates of shape ``(n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        NDArray[np.float64]
+            1D array of dense per-residue SASA values in Å².
+        """
+        ...
+
+    def total(self, coordinates: NDArray[np.float64]) -> float:
+        """Evaluate total SASA in Å² for one frame.
+
+        Parameters
+        ----------
+        coordinates : NDArray[np.float64]
+            Atomic coordinates of shape ``(n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        float
+            Total solvent-accessible surface area in Å².
+        """
+        ...
+
+    def evaluate_trajectory(
+        self, trajectory: NDArray[np.float64]
+    ) -> dict[str, Any]:
+        """Evaluate SASA across all frames in ``trajectory``.
+
+        Parameters
+        ----------
+        trajectory : NDArray[np.float64]
+            Trajectory coordinates of shape ``(n_frames, n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        dict[str, Any]
+            Dictionary with keys ``"per_atom"``, ``"per_residue"``, and ``"total"``.
+        """
+        ...
+
+    def totals_trajectory(
+        self, trajectory: NDArray[np.float64]
+    ) -> NDArray[np.float64]:
+        """Evaluate total SASA in Å² for each frame as a 1D NumPy array.
+
+        Parameters
+        ----------
+        trajectory : NDArray[np.float64]
+            Trajectory coordinates of shape ``(n_frames, n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        NDArray[np.float64]
+            1D array of shape ``(n_frames,)`` with per-frame total SASA in Å².
+        """
+        ...
+
+    def __repr__(self) -> str: ...
+
+class BindingModel:
+    """Reusable MM-PBSA/GBSA binding energy evaluator with prepared subsystems.
+
+    Owns stripped complex, receptor, and ligand topologies together with prebuilt
+    ``MmModel`` and ``SasaModel`` instances for zero-rebuild multi-frame evaluation.
+    """
+
+    def __init__(
+        self,
+        topology: AmberTopology | str,
+        receptor_residues: _SubsetSelectionArg | None = None,
+        ligand_residues: _SubsetSelectionArg | None = None,
+        gb_params: GbParams | None = None,
+        pb_params: PbParams | None = None,
+        sa_params: SaParams | None = None,
+        receptor_selection: _SubsetSelectionArg | None = None,
+        ligand_selection: _SubsetSelectionArg | None = None,
+        allow_covalent_cuts: bool = False,
+        reference_coordinates: NDArray[np.float64] | None = None,
+    ) -> None:
+        """Prepare a reusable MM-PBSA/GBSA binding model.
+
+        Parameters
+        ----------
+        topology : AmberTopology | str
+            Complex topology or path to a prmtop file.
+        receptor_residues : Selection | str | Sequence[int] | NDArray[np.integer] | None, optional
+            Receptor residue indices or Subset selection.
+        ligand_residues : Selection | str | Sequence[int] | NDArray[np.integer] | None, optional
+            Ligand residue indices or Subset selection.
+        gb_params : GbParams | None, optional
+            Generalized Born parameters (used when ``pb_params`` is ``None``).
+        pb_params : PbParams | None, optional
+            Poisson-Boltzmann parameters (selects PB polar solvation).
+        sa_params : SaParams | None, optional
+            Non-polar surface-area solvation parameters.
+        receptor_selection : Selection | str | Sequence[int] | NDArray[np.integer] | None, optional
+            Alternative atom/expression receptor selection.
+        ligand_selection : Selection | str | Sequence[int] | NDArray[np.integer] | None, optional
+            Alternative atom/expression ligand selection.
+        allow_covalent_cuts : bool, optional
+            Allow covalent bonds crossing the receptor/ligand boundary with a
+            warning. Defaults to ``False``.
+        reference_coordinates : NDArray[np.float64] | None, optional
+            Optional ``(n_atoms, 3)`` reference coordinates in Å for ``within``
+            selections.
+        """
+        ...
+
+    @property
+    def complex_topology(self) -> AmberTopology:
+        """Stripped complex topology (solute atoms only).
+
+        Returns
+        -------
+        AmberTopology
+            Prepared complex topology.
+        """
+        ...
+
+    @property
+    def receptor_topology(self) -> AmberTopology:
+        """Stripped receptor topology.
+
+        Returns
+        -------
+        AmberTopology
+            Prepared receptor topology.
+        """
+        ...
+
+    @property
+    def ligand_topology(self) -> AmberTopology:
+        """Stripped ligand topology.
+
+        Returns
+        -------
+        AmberTopology
+            Prepared ligand topology.
+        """
+        ...
+
+    def evaluate_frame(self, coords: NDArray[np.float64]) -> FrameEnergy:
+        """Evaluate single-frame MM-PBSA/GBSA binding energy in kcal/mol.
+
+        Parameters
+        ----------
+        coords : NDArray[np.float64]
+            Full-topology or stripped-complex coordinates of shape
+            ``(n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        FrameEnergy
+            Single-frame binding energy breakdown in kcal/mol.
+        """
+        ...
+
+    def evaluate_trajectory(
+        self,
+        trajectory_path: str,
+        trajectory_format: str | None = None,
+        has_box: bool = False,
+        stride: int = 1,
+        start_frame: int = 0,
+        end_frame: int | None = None,
+    ) -> BindingResult:
+        """Evaluate binding energy over a DCD or MDCRD trajectory file.
+
+        Parameters
+        ----------
+        trajectory_path : str
+            Path to the trajectory file.
+        trajectory_format : str | None, optional
+            Explicit format (``"dcd"`` or ``"mdcrd"``), or ``None`` to infer.
+        has_box : bool, optional
+            Whether an ASCII MDCRD file includes box records. Defaults to ``False``.
+        stride : int, optional
+            Frame step stride. Defaults to ``1``.
+        start_frame : int, optional
+            0-based starting frame index. Defaults to ``0``.
+        end_frame : int | None, optional
+            Exclusive 0-based ending frame index, or ``None`` to read to EOF.
+
+        Returns
+        -------
+        BindingResult
+            Trajectory-averaged binding free energy summary in kcal/mol.
+        """
+        ...
+
+    def decompose_frame(
+        self, coords: NDArray[np.float64]
+    ) -> DecompositionResult:
+        """Compute per-residue GB/SA or PB/SA decomposition for one frame.
+
+        Parameters
+        ----------
+        coords : NDArray[np.float64]
+            Full-topology or stripped-complex coordinates of shape
+            ``(n_atoms, 3)`` in Å.
+
+        Returns
+        -------
+        DecompositionResult
+            Per-residue energy contributions in kcal/mol.
+        """
+        ...
+
+    def __repr__(self) -> str: ...

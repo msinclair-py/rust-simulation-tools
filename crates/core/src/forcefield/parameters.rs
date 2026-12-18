@@ -8,6 +8,57 @@
 //! entry wins.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+/// Compact atom-type key: stores types up to 7 bytes inline on the stack
+/// (covering all standard AMBER/GAFF2 atom types with zero heap allocation)
+/// and falls back to a boxed string slice for longer custom types.
+#[derive(Debug, Clone)]
+enum TypeKey {
+    Inline { len: u8, buf: [u8; 7] },
+    Heap(Box<str>),
+}
+
+impl TypeKey {
+    #[inline]
+    fn from_str(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= 7 {
+            let mut buf = [0u8; 7];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(s.into())
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..*len as usize],
+            Self::Heap(s) => s.as_bytes(),
+        }
+    }
+}
+
+impl PartialEq for TypeKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for TypeKey {}
+
+impl Hash for TypeKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
+    }
+}
 
 /// A single atom type definition.
 #[derive(Debug, Clone)]
@@ -183,12 +234,12 @@ pub struct CmapGrid {
 #[derive(Debug, Clone)]
 pub struct ParameterSet {
     atom_types: HashMap<String, AtomType>,
-    bonds: HashMap<[String; 2], BondParam>,
-    angles: HashMap<[String; 3], AngleParam>,
-    dihedrals: HashMap<[String; 4], DihedralParam>,
+    bonds: HashMap<[TypeKey; 2], BondParam>,
+    angles: HashMap<[TypeKey; 3], AngleParam>,
+    dihedrals: HashMap<[TypeKey; 4], DihedralParam>,
     impropers: HashMap<ImproperKey, ImproperParam>,
     lj: HashMap<String, LjParam>,
-    lj_pair_overrides: HashMap<[String; 2], LjPairOverride>,
+    lj_pair_overrides: HashMap<[TypeKey; 2], LjPairOverride>,
     nb_equivalences: Vec<NbEquiv>,
     /// CMAP grids in definition order.
     cmap_grids: Vec<CmapGrid>,
@@ -201,9 +252,13 @@ pub struct ParameterSet {
 }
 
 /// Improper key: the three outer types sorted, then the central type.
-type ImproperKey = ([String; 3], String);
+type ImproperKey = ([TypeKey; 3], TypeKey);
 
 const WILDCARD: &str = "X";
+
+/// Bitmasks over the 3 outer improper slots ordered by increasing wildcard count
+/// (0, 1, 2, then 3 wildcards), matching stable sort of `0u8..8` by popcount.
+const IMPROPER_MASKS: [u8; 8] = [0b000, 0b001, 0b010, 0b100, 0b011, 0b101, 0b110, 0b111];
 
 impl Default for ParameterSet {
     fn default() -> Self {
@@ -236,24 +291,48 @@ impl ParameterSet {
     /// (for dihedrals, the whole multi-term set). Wildcard keys are separate
     /// keys, so a specific entry never deletes a wildcard one or vice versa.
     pub fn overlay(&mut self, later: &ParameterSet) {
+        if self.atom_types.is_empty()
+            && self.bonds.is_empty()
+            && self.angles.is_empty()
+            && self.dihedrals.is_empty()
+            && self.impropers.is_empty()
+            && self.lj.is_empty()
+            && self.lj_pair_overrides.is_empty()
+            && self.nb_equivalences.is_empty()
+            && self.cmap_grids.is_empty()
+        {
+            let (scee, scnb) = (self.scee, self.scnb);
+            *self = later.clone();
+            self.scee = scee;
+            self.scnb = scnb;
+            return;
+        }
+        self.atom_types.reserve(later.atom_types.len());
         for (k, v) in &later.atom_types {
             self.atom_types.insert(k.clone(), v.clone());
         }
+        self.bonds.reserve(later.bonds.len());
         for (k, v) in &later.bonds {
             self.bonds.insert(k.clone(), v.clone());
         }
+        self.angles.reserve(later.angles.len());
         for (k, v) in &later.angles {
             self.angles.insert(k.clone(), v.clone());
         }
+        self.dihedrals.reserve(later.dihedrals.len());
         for (k, v) in &later.dihedrals {
             self.dihedrals.insert(k.clone(), v.clone());
         }
+        self.impropers.reserve(later.impropers.len());
         for (k, v) in &later.impropers {
             self.impropers.insert(k.clone(), v.clone());
         }
+        self.lj.reserve(later.lj.len());
         for (k, v) in &later.lj {
             self.lj.insert(k.clone(), v.clone());
         }
+        self.lj_pair_overrides
+            .reserve(later.lj_pair_overrides.len());
         for (k, v) in &later.lj_pair_overrides {
             self.lj_pair_overrides.insert(k.clone(), v.clone());
         }
@@ -381,22 +460,12 @@ impl ParameterSet {
     /// wins.
     pub fn improper(&self, t1: &str, t2: &str, t3: &str, t4: &str) -> Option<&ImproperParam> {
         let outer = [t1, t2, t4];
-        // Try 0, 1, 2, then 3 wildcards; within a level, a fixed order.
-        let mut patterns: Vec<[&str; 3]> = (0u8..8)
-            .map(|mask| {
-                let mut p = outer;
-                for (bit, slot) in p.iter_mut().enumerate() {
-                    if mask & (1 << bit) != 0 {
-                        *slot = WILDCARD;
-                    }
-                }
-                p
-            })
-            .collect();
-        patterns.sort_by_key(|p| p.iter().filter(|t| **t == WILDCARD).count());
-        patterns
-            .iter()
-            .find_map(|[a, b, d]| self.impropers.get(&improper_key(a, b, t3, d)))
+        IMPROPER_MASKS.iter().find_map(|&mask| {
+            let a = if mask & 1 != 0 { WILDCARD } else { outer[0] };
+            let b = if mask & 2 != 0 { WILDCARD } else { outer[1] };
+            let d = if mask & 4 != 0 { WILDCARD } else { outer[2] };
+            self.impropers.get(&improper_key(a, b, t3, d))
+        })
     }
 
     /// The CMAP grid for a residue name, with its definition rank.
@@ -426,29 +495,33 @@ impl ParameterSet {
     }
 }
 
-fn bond_key(t1: &str, t2: &str) -> [String; 2] {
+fn bond_key(t1: &str, t2: &str) -> [TypeKey; 2] {
     let (a, b) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
-    [a.to_string(), b.to_string()]
+    [TypeKey::from_str(a), TypeKey::from_str(b)]
 }
 
 /// The central type stays in the middle; the ends are sorted.
-fn angle_key(t1: &str, t2: &str, t3: &str) -> [String; 3] {
+fn angle_key(t1: &str, t2: &str, t3: &str) -> [TypeKey; 3] {
     let (a, c) = if t1 <= t3 { (t1, t3) } else { (t3, t1) };
-    [a.to_string(), t2.to_string(), c.to_string()]
+    [
+        TypeKey::from_str(a),
+        TypeKey::from_str(t2),
+        TypeKey::from_str(c),
+    ]
 }
 
 /// A torsion and its reverse are the same key.
-fn dihedral_key(t1: &str, t2: &str, t3: &str, t4: &str) -> [String; 4] {
+fn dihedral_key(t1: &str, t2: &str, t3: &str, t4: &str) -> [TypeKey; 4] {
     let fwd = [t1, t2, t3, t4];
     let rev = [t4, t3, t2, t1];
     let k = if fwd <= rev { fwd } else { rev };
-    k.map(str::to_string)
+    k.map(TypeKey::from_str)
 }
 
 fn improper_key(t1: &str, t2: &str, t3: &str, t4: &str) -> ImproperKey {
     let mut outer = [t1, t2, t4];
     outer.sort_unstable();
-    (outer.map(str::to_string), t3.to_string())
+    (outer.map(TypeKey::from_str), TypeKey::from_str(t3))
 }
 
 #[cfg(test)]
@@ -613,5 +686,22 @@ mod tests {
         );
         assert!(gly < ala && ala < ser);
         assert!(base.cmap("PRO").is_none());
+    }
+
+    #[test]
+    fn long_custom_atom_types_round_trip_through_queries() {
+        let mut ps = ParameterSet::new();
+        ps.insert_bond(BondParam {
+            type1: "LONG_TYPE_A".into(),
+            type2: "LONG_TYPE_B".into(),
+            force_constant: 250.0,
+            eq_length: 1.5,
+        });
+        assert_eq!(
+            ps.bond("LONG_TYPE_B", "LONG_TYPE_A")
+                .unwrap()
+                .force_constant,
+            250.0
+        );
     }
 }

@@ -25,10 +25,23 @@ use rst_core::topology::{
 /// Degrees-to-radians conversion factor.
 const DEG_TO_RAD: f64 = std::f64::consts::PI / 180.0;
 
-/// Whether an atom belongs to a (rigid) water residue. Angles and torsions
-/// never leave a water molecule, so checking one atom is enough.
-fn in_rigid_water(system: &System, atom: usize) -> bool {
-    system.residues[system.atoms[atom].residue_idx].is_water()
+/// Quantized integer key for deduplicating dihedral/improper parameter types
+/// without string formatting (matches `{:.6}_{:.1}_{:.6}_{:.4}_{:.4}`).
+#[inline]
+fn dihedral_dedup_key(
+    fc: f64,
+    periodicity: f64,
+    phase: f64,
+    scee: f64,
+    scnb: f64,
+) -> (i64, i64, i64, i64, i64) {
+    (
+        (fc * 1e6).round() as i64,
+        (periodicity * 10.0).round() as i64,
+        (phase * 1e6).round() as i64,
+        (scee * 1e4).round() as i64,
+        (scnb * 1e4).round() as i64,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -118,22 +131,24 @@ pub fn build_topology_with_born_radii(
 ) -> Result<Topology, String> {
     let n_atoms = system.n_atoms();
     let adj = build_adjacency_list(n_atoms, &system.bonds);
+    let is_water: Vec<bool> = system
+        .atoms
+        .iter()
+        .map(|a| system.residues[a.residue_idx].is_water())
+        .collect();
 
     // Water is rigid (tleap's default, with FlexibleWater off): its geometry
     // is held by bonds alone, including the H-H bond SETTLE uses, so it gets
     // no angle or torsion terms.
-    let mut angles = enumerate_angles(n_atoms, &adj);
-    angles.retain(|&(i, _, _)| !in_rigid_water(system, i));
-    let mut dihedrals = enumerate_dihedrals(n_atoms, &adj);
-    dihedrals.retain(|&(i, _, _, _)| !in_rigid_water(system, i));
-    let impropers = enumerate_impropers(system, &adj, ff_params);
+    let angles = enumerate_angles(&adj, &is_water);
+    let dihedrals = enumerate_dihedrals(&adj, &is_water);
 
     let (bond_types, resolved_bonds) = resolve_bond_params(system, ff_params)?;
     let (angle_types, resolved_angles) = resolve_angle_params(system, &angles, ff_params)?;
     let (dihedral_types, resolved_dihedrals) =
         resolve_dihedral_params(system, &dihedrals, ff_params)?;
     let (imp_dihedral_types, resolved_impropers) =
-        resolve_improper_params(system, &impropers, ff_params)?;
+        enumerate_and_resolve_impropers(system, &adj, ff_params);
 
     let (lj_types, lj_table) = build_lj_table(system, ff_params)?;
     let masses = atom_type_masses(system, ff_params)?;
@@ -229,7 +244,9 @@ pub fn build_topology_with_born_radii(
         b.add_cmap(c);
     }
     b.set_box(build_box_info(system));
-    b.build().map(|top| top.with_born_radii(born_radii))
+    let mut top = b.into_topology()?;
+    top.apply_born_radii(born_radii);
+    Ok(top)
 }
 
 /// CMAP terms on C(i-1)-N-CA-C-N(i+1) for every residue whose name has a
@@ -316,10 +333,13 @@ fn build_adjacency_list(n_atoms: usize, bonds: &[crate::system::Bond]) -> Vec<Ve
 // ===========================================================================
 
 /// Enumerate all unique angle triplets (i, j, k) where i-j and j-k are bonded,
-/// with i < k to avoid duplicates.
-fn enumerate_angles(_n_atoms: usize, adj: &[Vec<usize>]) -> Vec<(usize, usize, usize)> {
+/// with i < k to avoid duplicates, skipping rigid water molecules.
+fn enumerate_angles(adj: &[Vec<usize>], is_water: &[bool]) -> Vec<(usize, usize, usize)> {
     let mut angles = Vec::new();
     for (j, neighbors) in adj.iter().enumerate() {
+        if is_water[j] {
+            continue;
+        }
         for (idx_a, &i) in neighbors.iter().enumerate() {
             for &k in &neighbors[idx_a + 1..] {
                 // Since neighbors are sorted and we iterate idx_a < idx_k, i < k is guaranteed.
@@ -334,18 +354,22 @@ fn enumerate_angles(_n_atoms: usize, adj: &[Vec<usize>]) -> Vec<(usize, usize, u
 // Step 3: Enumerate proper dihedrals
 // ===========================================================================
 
-/// Enumerate all proper dihedral quartets (i, j, k, l) from the bond graph.
+/// Enumerate all proper dihedral quartets (i, j, k, l) from the bond graph,
+/// skipping rigid water molecules.
 ///
 /// Each central bond j-k is traversed once (j < k). For each such bond, all
 /// neighbors i of j (i != k) and l of k (l != j) form a dihedral.
-fn enumerate_dihedrals(n_atoms: usize, adj: &[Vec<usize>]) -> Vec<(usize, usize, usize, usize)> {
+fn enumerate_dihedrals(adj: &[Vec<usize>], is_water: &[bool]) -> Vec<(usize, usize, usize, usize)> {
     let mut dihedrals = Vec::new();
-    for j in 0..n_atoms {
-        for &k in &adj[j] {
+    for (j, j_nbrs) in adj.iter().enumerate() {
+        if is_water[j] {
+            continue;
+        }
+        for &k in j_nbrs {
             if k <= j {
                 continue; // each central bond once
             }
-            for &i in &adj[j] {
+            for &i in j_nbrs {
                 if i == k {
                     continue;
                 }
@@ -400,12 +424,14 @@ fn order_improper_atoms(system: &System, neighbors: &[usize], pattern: [&str; 3]
 /// to `"0123"`. Every subsequent improper matching the same parameter therefore
 /// uses LEaP's canonical sorted order (wildcards `"X"` first, then alphabetical
 /// by type).
-fn enumerate_impropers(
+fn enumerate_and_resolve_impropers(
     system: &System,
     adj: &[Vec<usize>],
     ff_params: &ParameterSet,
-) -> Vec<(usize, usize, usize, usize)> {
-    let mut impropers = Vec::new();
+) -> (Vec<DihedralType>, Vec<ResolvedImproper>) {
+    let mut imp_types: Vec<DihedralType> = Vec::new();
+    let mut imp_type_map: HashMap<(i64, i64, i64, i64, i64), usize> = HashMap::new();
+    let mut resolved: Vec<ResolvedImproper> = Vec::new();
     let mut seen_params: HashSet<(&str, &str, &str, &str)> = HashSet::new();
 
     for (center, neighbors) in adj.iter().enumerate() {
@@ -439,11 +465,37 @@ fn enumerate_impropers(
                 pattern.sort_unstable_by_key(|&ty| (ty != "X", ty));
             }
             let [p1, p2, p4] = order_improper_atoms(system, neighbors, pattern);
-            impropers.push((p1, p2, center, p4));
+
+            let key = dihedral_dedup_key(
+                param.force_constant,
+                param.periodicity,
+                param.phase,
+                param.scee,
+                param.scnb,
+            );
+            let type_idx = *imp_type_map.entry(key).or_insert_with(|| {
+                let idx = imp_types.len();
+                imp_types.push(DihedralType {
+                    force_constant: param.force_constant,
+                    periodicity: param.periodicity,
+                    phase: param.phase * DEG_TO_RAD,
+                    scee: param.scee,
+                    scnb: param.scnb,
+                });
+                idx
+            });
+
+            resolved.push(ResolvedImproper {
+                i: p1,
+                j: p2,
+                k: center,
+                l: p4,
+                type_idx,
+            });
         }
     }
 
-    impropers
+    (imp_types, resolved)
 }
 
 // ===========================================================================
@@ -459,34 +511,37 @@ fn resolve_bond_params(
     ff_params: &ParameterSet,
 ) -> Result<(Vec<BondType>, Vec<(usize, usize, usize)>), String> {
     let mut bond_types: Vec<BondType> = Vec::new();
-    let mut bond_type_map: HashMap<String, usize> = HashMap::new();
-    let mut resolved: Vec<(usize, usize, usize)> = Vec::new();
+    let mut bond_type_map: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut resolved: Vec<(usize, usize, usize)> = Vec::with_capacity(system.bonds.len());
 
     for bond in &system.bonds {
-        let t1 = &system.atoms[bond.atom1].atom_type;
-        let t2 = &system.atoms[bond.atom2].atom_type;
+        let t1 = system.atoms[bond.atom1].atom_type.as_str();
+        let t2 = system.atoms[bond.atom2].atom_type.as_str();
 
-        let param = ff_params.bond(t1, t2).ok_or_else(|| {
-            format!(
-                "Missing bond parameter for {}-{} (atoms {} {}, {} {})",
-                t1,
-                t2,
-                bond.atom1,
-                system.atoms[bond.atom1].name,
-                bond.atom2,
-                system.atoms[bond.atom2].name,
-            )
-        })?;
-
-        let key = canonical_bond_key(t1, t2);
-        let type_idx = *bond_type_map.entry(key).or_insert_with(|| {
-            let idx = bond_types.len();
-            bond_types.push(BondType {
-                force_constant: param.force_constant,
-                eq_value: param.eq_length,
-            });
-            idx
-        });
+        let key = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+        let type_idx = match bond_type_map.get(&key) {
+            Some(&idx) => idx,
+            None => {
+                let param = ff_params.bond(t1, t2).ok_or_else(|| {
+                    format!(
+                        "Missing bond parameter for {}-{} (atoms {} {}, {} {})",
+                        t1,
+                        t2,
+                        bond.atom1,
+                        system.atoms[bond.atom1].name,
+                        bond.atom2,
+                        system.atoms[bond.atom2].name,
+                    )
+                })?;
+                let idx = bond_types.len();
+                bond_types.push(BondType {
+                    force_constant: param.force_constant,
+                    eq_value: param.eq_length,
+                });
+                bond_type_map.insert(key, idx);
+                idx
+            }
+        };
 
         resolved.push((bond.atom1, bond.atom2, type_idx));
     }
@@ -506,30 +561,33 @@ fn resolve_angle_params(
     ff_params: &ParameterSet,
 ) -> Result<(Vec<AngleType>, Vec<(usize, usize, usize, usize)>), String> {
     let mut angle_types: Vec<AngleType> = Vec::new();
-    let mut angle_type_map: HashMap<String, usize> = HashMap::new();
-    let mut resolved: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut angle_type_map: HashMap<(&str, &str, &str), usize> = HashMap::new();
+    let mut resolved: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(angles.len());
 
     for &(i, j, k) in angles {
-        let t1 = &system.atoms[i].atom_type;
-        let t2 = &system.atoms[j].atom_type;
-        let t3 = &system.atoms[k].atom_type;
+        let t1 = system.atoms[i].atom_type.as_str();
+        let t2 = system.atoms[j].atom_type.as_str();
+        let t3 = system.atoms[k].atom_type.as_str();
 
-        let param = ff_params.angle(t1, t2, t3).ok_or_else(|| {
-            format!(
-                "Missing angle parameter for {}-{}-{} (atoms {}, {}, {})",
-                t1, t2, t3, i, j, k,
-            )
-        })?;
-
-        let key = canonical_angle_key(t1, t2, t3);
-        let type_idx = *angle_type_map.entry(key).or_insert_with(|| {
-            let idx = angle_types.len();
-            angle_types.push(AngleType {
-                force_constant: param.force_constant,
-                eq_value: param.eq_angle * DEG_TO_RAD,
-            });
-            idx
-        });
+        let key = if t1 <= t3 { (t1, t2, t3) } else { (t3, t2, t1) };
+        let type_idx = match angle_type_map.get(&key) {
+            Some(&idx) => idx,
+            None => {
+                let param = ff_params.angle(t1, t2, t3).ok_or_else(|| {
+                    format!(
+                        "Missing angle parameter for {}-{}-{} (atoms {}, {}, {})",
+                        t1, t2, t3, i, j, k,
+                    )
+                })?;
+                let idx = angle_types.len();
+                angle_types.push(AngleType {
+                    force_constant: param.force_constant,
+                    eq_value: param.eq_angle * DEG_TO_RAD,
+                });
+                angle_type_map.insert(key, idx);
+                idx
+            }
+        };
 
         resolved.push((i, j, k, type_idx));
     }
@@ -552,14 +610,14 @@ fn resolve_dihedral_params(
     ff_params: &ParameterSet,
 ) -> Result<(Vec<DihedralType>, Vec<ResolvedDihedral>), String> {
     let mut dihedral_types: Vec<DihedralType> = Vec::new();
-    let mut dihedral_type_map: HashMap<String, usize> = HashMap::new();
-    let mut resolved: Vec<ResolvedDihedral> = Vec::new();
+    let mut dihedral_type_map: HashMap<(i64, i64, i64, i64, i64), usize> = HashMap::new();
+    let mut resolved: Vec<ResolvedDihedral> = Vec::with_capacity(dihedrals.len());
 
     for &(i, j, k, l) in dihedrals {
-        let t1 = &system.atoms[i].atom_type;
-        let t2 = &system.atoms[j].atom_type;
-        let t3 = &system.atoms[k].atom_type;
-        let t4 = &system.atoms[l].atom_type;
+        let t1 = system.atoms[i].atom_type.as_str();
+        let t2 = system.atoms[j].atom_type.as_str();
+        let t3 = system.atoms[k].atom_type.as_str();
+        let t4 = system.atoms[l].atom_type.as_str();
 
         let dp = ff_params.dihedral(t1, t2, t3, t4).ok_or_else(|| {
             format!(
@@ -568,28 +626,29 @@ fn resolve_dihedral_params(
             )
         })?;
 
-        let mut type_indices = Vec::new();
-        {
-            let divider = if dp.divider > 0.0 { dp.divider } else { 1.0 };
-            for term in &dp.terms {
-                let effective_fc = term.force_constant / divider;
-                let key = format!(
-                    "{:.6}_{:.1}_{:.6}_{:.4}_{:.4}",
-                    effective_fc, term.periodicity, term.phase, term.scee, term.scnb,
-                );
-                let type_idx = *dihedral_type_map.entry(key).or_insert_with(|| {
-                    let idx = dihedral_types.len();
-                    dihedral_types.push(DihedralType {
-                        force_constant: effective_fc,
-                        periodicity: term.periodicity,
-                        phase: term.phase * DEG_TO_RAD,
-                        scee: term.scee,
-                        scnb: term.scnb,
-                    });
-                    idx
+        let mut type_indices = Vec::with_capacity(dp.terms.len());
+        let divider = if dp.divider > 0.0 { dp.divider } else { 1.0 };
+        for term in &dp.terms {
+            let effective_fc = term.force_constant / divider;
+            let key = dihedral_dedup_key(
+                effective_fc,
+                term.periodicity,
+                term.phase,
+                term.scee,
+                term.scnb,
+            );
+            let type_idx = *dihedral_type_map.entry(key).or_insert_with(|| {
+                let idx = dihedral_types.len();
+                dihedral_types.push(DihedralType {
+                    force_constant: effective_fc,
+                    periodicity: term.periodicity,
+                    phase: term.phase * DEG_TO_RAD,
+                    scee: term.scee,
+                    scnb: term.scnb,
                 });
-                type_indices.push(type_idx);
-            }
+                idx
+            });
+            type_indices.push(type_idx);
         }
 
         resolved.push(ResolvedDihedral {
@@ -602,60 +661,6 @@ fn resolve_dihedral_params(
     }
 
     Ok((dihedral_types, resolved))
-}
-
-// ===========================================================================
-// Step 5d: Resolve improper parameters
-// ===========================================================================
-
-/// Look up force field parameters for every improper dihedral.
-fn resolve_improper_params(
-    system: &System,
-    impropers: &[(usize, usize, usize, usize)],
-    ff_params: &ParameterSet,
-) -> Result<(Vec<DihedralType>, Vec<ResolvedImproper>), String> {
-    let mut imp_types: Vec<DihedralType> = Vec::new();
-    let mut imp_type_map: HashMap<String, usize> = HashMap::new();
-    let mut resolved: Vec<ResolvedImproper> = Vec::new();
-
-    for &(i, j, k, l) in impropers {
-        let t1 = &system.atoms[i].atom_type;
-        let t2 = &system.atoms[j].atom_type;
-        let t3 = &system.atoms[k].atom_type; // central atom
-        let t4 = &system.atoms[l].atom_type;
-
-        let param = match ff_params.improper(t1, t2, t3, t4) {
-            Some(p) => p,
-            // Like tleap, an improper with no parameters is skipped.
-            None => continue,
-        };
-
-        let key = format!(
-            "{:.6}_{:.1}_{:.6}_{:.4}_{:.4}",
-            param.force_constant, param.periodicity, param.phase, param.scee, param.scnb,
-        );
-        let type_idx = *imp_type_map.entry(key).or_insert_with(|| {
-            let idx = imp_types.len();
-            imp_types.push(DihedralType {
-                force_constant: param.force_constant,
-                periodicity: param.periodicity,
-                phase: param.phase * DEG_TO_RAD,
-                scee: param.scee,
-                scnb: param.scnb,
-            });
-            idx
-        });
-
-        resolved.push(ResolvedImproper {
-            i,
-            j,
-            k,
-            l,
-            type_idx,
-        });
-    }
-
-    Ok((imp_types, resolved))
 }
 
 /// Per-atom masses from the force-field atom types, as tleap writes them.
@@ -774,53 +779,16 @@ fn find_last_solute_residue(system: &System) -> usize {
 
 /// Find the 1-based index of the first solvent (water) molecule.
 fn find_first_solvent_molecule(system: &System, molecules: &[crate::system::Molecule]) -> usize {
-    let solvent_residues: HashSet<usize> = system
-        .residues
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.is_water())
-        .map(|(idx, _)| idx)
-        .collect();
-
-    if solvent_residues.is_empty() {
-        // No solvent; return total molecules + 1 (meaning "no solvent" in AMBER).
-        return molecules.len() + 1;
-    }
-
-    // Find the first molecule that contains an atom belonging to a solvent residue.
     for (mol_idx, mol) in molecules.iter().enumerate() {
         if let Some(&first_atom) = mol.atom_indices.first() {
             let res_idx = system.atoms[first_atom].residue_idx;
-            if solvent_residues.contains(&res_idx) {
+            if system.residues[res_idx].is_water() {
                 return mol_idx + 1; // 1-based
             }
         }
     }
 
     molecules.len() + 1
-}
-
-// ===========================================================================
-// Canonical key helpers
-// ===========================================================================
-
-/// Produce a canonical key for a bond type pair (alphabetically sorted).
-fn canonical_bond_key(t1: &str, t2: &str) -> String {
-    if t1 <= t2 {
-        format!("{}-{}", t1, t2)
-    } else {
-        format!("{}-{}", t2, t1)
-    }
-}
-
-/// Produce a canonical key for an angle type triple (central type fixed,
-/// end types alphabetically sorted).
-fn canonical_angle_key(t1: &str, t2: &str, t3: &str) -> String {
-    if t1 <= t3 {
-        format!("{}-{}-{}", t1, t2, t3)
-    } else {
-        format!("{}-{}-{}", t3, t2, t1)
-    }
 }
 
 #[cfg(test)]

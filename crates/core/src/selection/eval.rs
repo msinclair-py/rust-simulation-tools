@@ -45,58 +45,111 @@ impl<'a> SelectionContext<'a> {
         let n = self.topology.n_atoms();
         match expr {
             Expr::And(lhs, rhs) => {
-                let a = self.eval_mask(lhs)?;
+                let mut a = self.eval_mask(lhs)?;
                 let b = self.eval_mask(rhs)?;
-                Ok(a.iter().zip(b.iter()).map(|(&x, &y)| x && y).collect())
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x &= y;
+                }
+                Ok(a)
             }
             Expr::Or(lhs, rhs) => {
-                let a = self.eval_mask(lhs)?;
+                let mut a = self.eval_mask(lhs)?;
                 let b = self.eval_mask(rhs)?;
-                Ok(a.iter().zip(b.iter()).map(|(&x, &y)| x || y).collect())
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x |= y;
+                }
+                Ok(a)
             }
             Expr::Not(inner) => {
-                let a = self.eval_mask(inner)?;
-                Ok(a.iter().map(|&x| !x).collect())
+                let mut a = self.eval_mask(inner)?;
+                for x in &mut a {
+                    *x = !*x;
+                }
+                Ok(a)
             }
             Expr::NameMatch { field, pattern } => {
                 let mut mask = vec![false; n];
-                let residue_indices = self.topology.atom_residue_indices();
-                for i in 0..n {
-                    let value = match field {
-                        StringField::Name => self.topology.atom_names()[i].trim(),
-                        StringField::Resname => {
-                            self.topology.residue_labels()[residue_indices[i]].trim()
+                match field {
+                    StringField::Name => {
+                        let names = self.topology.atom_names();
+                        for (m, name) in mask.iter_mut().zip(names.iter()) {
+                            *m = pattern.matches(name.trim());
                         }
-                        StringField::Type => self.topology.amber_types()[i].trim(),
-                    };
-                    mask[i] = pattern.matches(value);
+                    }
+                    StringField::Resname => {
+                        let labels = self.topology.residue_labels();
+                        for (r, label) in labels.iter().enumerate() {
+                            if pattern.matches(label.trim()) {
+                                mask[self.topology.residue_range(r)].fill(true);
+                            }
+                        }
+                    }
+                    StringField::Type => {
+                        let types = self.topology.amber_types();
+                        for (m, ty) in mask.iter_mut().zip(types.iter()) {
+                            *m = pattern.matches(ty.trim());
+                        }
+                    }
                 }
                 Ok(mask)
             }
             Expr::NumericCmp { field, op, value } => {
                 let mut mask = vec![false; n];
-                for i in 0..n {
-                    let lhs = match field {
-                        NumericField::Mass => self.topology.masses()[i],
-                        NumericField::Charge => self.topology.charges()[i],
-                        NumericField::Radius => self.topology.radii()[i],
-                        NumericField::Sigma => self.topology.lj_sigma_epsilon(i).0,
-                        NumericField::Epsilon => self.topology.lj_sigma_epsilon(i).1,
-                    };
-                    mask[i] = op.compare(lhs, *value);
+                let rhs = *value;
+                match field {
+                    NumericField::Mass => {
+                        for (m, &lhs) in mask.iter_mut().zip(self.topology.masses().iter()) {
+                            *m = op.compare(lhs, rhs);
+                        }
+                    }
+                    NumericField::Charge => {
+                        for (m, &lhs) in mask.iter_mut().zip(self.topology.charges().iter()) {
+                            *m = op.compare(lhs, rhs);
+                        }
+                    }
+                    NumericField::Radius => {
+                        for (m, &lhs) in mask.iter_mut().zip(self.topology.radii().iter()) {
+                            *m = op.compare(lhs, rhs);
+                        }
+                    }
+                    NumericField::Sigma => {
+                        for (i, m) in mask.iter_mut().enumerate() {
+                            *m = op.compare(self.topology.lj_sigma_epsilon(i).0, rhs);
+                        }
+                    }
+                    NumericField::Epsilon => {
+                        for (i, m) in mask.iter_mut().enumerate() {
+                            *m = op.compare(self.topology.lj_sigma_epsilon(i).1, rhs);
+                        }
+                    }
                 }
                 Ok(mask)
             }
             Expr::RangeSelect { field, ranges } => {
                 let mut mask = vec![false; n];
-                let residue_indices = self.topology.atom_residue_indices();
-                for i in 0..n {
-                    let val = match field {
-                        RangeField::Resid => (residue_indices[i] as i64) + 1, // 1-based
-                        RangeField::Resindex => residue_indices[i] as i64,    // 0-based
-                        RangeField::Index => i as i64,                        // 0-based atom
-                    };
-                    mask[i] = ranges.iter().any(|r| r.contains(val));
+                match field {
+                    RangeField::Resid => {
+                        for r in 0..self.topology.n_residues() {
+                            let val = (r as i64) + 1;
+                            if ranges.iter().any(|rng| rng.contains(val)) {
+                                mask[self.topology.residue_range(r)].fill(true);
+                            }
+                        }
+                    }
+                    RangeField::Resindex => {
+                        for r in 0..self.topology.n_residues() {
+                            let val = r as i64;
+                            if ranges.iter().any(|rng| rng.contains(val)) {
+                                mask[self.topology.residue_range(r)].fill(true);
+                            }
+                        }
+                    }
+                    RangeField::Index => {
+                        for (i, m) in mask.iter_mut().enumerate() {
+                            let val = i as i64;
+                            *m = ranges.iter().any(|rng| rng.contains(val));
+                        }
+                    }
                 }
                 Ok(mask)
             }
@@ -116,50 +169,59 @@ impl<'a> SelectionContext<'a> {
 
     fn eval_convenience(&self, kw: ConvenienceKeyword) -> Result<Vec<bool>, SelectionError> {
         let n = self.topology.n_atoms();
-        let residue_indices = self.topology.atom_residue_indices();
         match kw {
             ConvenienceKeyword::All => Ok(vec![true; n]),
             ConvenienceKeyword::None => Ok(vec![false; n]),
             ConvenienceKeyword::Protein => {
                 let mut mask = vec![false; n];
-                for i in 0..n {
-                    let resname = &self.topology.residue_labels()[residue_indices[i]];
-                    mask[i] = keywords::is_protein_selection_residue(resname);
+                let labels = self.topology.residue_labels();
+                for (r, resname) in labels.iter().enumerate() {
+                    if keywords::is_protein_selection_residue(resname) {
+                        mask[self.topology.residue_range(r)].fill(true);
+                    }
                 }
                 Ok(mask)
             }
             ConvenienceKeyword::Water => {
                 let mut mask = vec![false; n];
-                for i in 0..n {
-                    let resname = &self.topology.residue_labels()[residue_indices[i]];
-                    mask[i] = keywords::is_water_residue(resname);
+                let labels = self.topology.residue_labels();
+                for (r, resname) in labels.iter().enumerate() {
+                    if keywords::is_water_residue(resname) {
+                        mask[self.topology.residue_range(r)].fill(true);
+                    }
                 }
                 Ok(mask)
             }
             ConvenienceKeyword::Backbone => {
                 let mut mask = vec![false; n];
-                for i in 0..n {
-                    let resname = &self.topology.residue_labels()[residue_indices[i]];
-                    let atomname = &self.topology.atom_names()[i];
-                    mask[i] = keywords::is_protein_selection_residue(resname)
-                        && keywords::is_backbone_atom(atomname);
+                let labels = self.topology.residue_labels();
+                let atom_names = self.topology.atom_names();
+                for (r, resname) in labels.iter().enumerate() {
+                    if keywords::is_protein_selection_residue(resname) {
+                        for i in self.topology.residue_range(r) {
+                            mask[i] = keywords::is_backbone_atom(&atom_names[i]);
+                        }
+                    }
                 }
                 Ok(mask)
             }
             ConvenienceKeyword::Sidechain => {
-                // protein and not backbone
-                let protein = self.eval_convenience(ConvenienceKeyword::Protein)?;
-                let backbone = self.eval_convenience(ConvenienceKeyword::Backbone)?;
-                Ok(protein
-                    .iter()
-                    .zip(backbone.iter())
-                    .map(|(&p, &b)| p && !b)
-                    .collect())
+                let mut mask = vec![false; n];
+                let labels = self.topology.residue_labels();
+                let atom_names = self.topology.atom_names();
+                for (r, resname) in labels.iter().enumerate() {
+                    if keywords::is_protein_selection_residue(resname) {
+                        for i in self.topology.residue_range(r) {
+                            mask[i] = !keywords::is_backbone_atom(&atom_names[i]);
+                        }
+                    }
+                }
+                Ok(mask)
             }
             ConvenienceKeyword::Hydrogen => {
                 let mut mask = vec![false; n];
-                for i in 0..n {
-                    mask[i] = self.topology.masses()[i] < 1.1;
+                for (m, &mass) in mask.iter_mut().zip(self.topology.masses().iter()) {
+                    *m = mass < 1.1;
                 }
                 Ok(mask)
             }
@@ -174,76 +236,138 @@ fn mask_to_indices(mask: &[bool]) -> Vec<usize> {
         .collect()
 }
 
-/// Cell-list based spatial query for "within" selections.
-/// Returns a bitmask of atoms within `cutoff_sq` distance of any atom in `source_indices`.
+const MAX_WITHIN_CELLS: usize = 262_144;
+
+/// Bounded flat CSR cell-list spatial query for "within" selections.
+/// Builds a flat CSR cell list strictly over `source_indices` and probes only atoms
+/// inside `[source_lo - cutoff, source_hi + cutoff]`, stopping on the first hit per atom.
 fn within_cell_list(
     coords: &[[f64; 3]],
     source_indices: &[usize],
     cutoff_sq: f64,
     n_atoms: usize,
 ) -> Vec<bool> {
-    let cutoff = cutoff_sq.sqrt();
+    let mut mask = vec![false; n_atoms];
     if source_indices.is_empty() {
-        return vec![false; n_atoms];
+        return mask;
     }
 
-    // Find bounding box
-    let mut min = [f64::MAX; 3];
-    let mut max = [f64::MIN; 3];
-    for coord in coords.iter() {
+    let cutoff = cutoff_sq.sqrt();
+    let first = coords[source_indices[0]];
+    let mut src_lo = first;
+    let mut src_hi = first;
+    for &si in &source_indices[1..] {
+        let c = coords[si];
         for d in 0..3 {
-            min[d] = min[d].min(coord[d]);
-            max[d] = max[d].max(coord[d]);
+            if c[d] < src_lo[d] {
+                src_lo[d] = c[d];
+            }
+            if c[d] > src_hi[d] {
+                src_hi[d] = c[d];
+            }
         }
     }
 
-    let cell_size = cutoff.max(0.1); // avoid zero cell size
-    let dims = [
-        ((max[0] - min[0]) / cell_size).ceil() as usize + 1,
-        ((max[1] - min[1]) / cell_size).ceil() as usize + 1,
-        ((max[2] - min[2]) / cell_size).ceil() as usize + 1,
-    ];
-    let total_cells = dims[0] * dims[1] * dims[2];
+    let box_lo = [src_lo[0] - cutoff, src_lo[1] - cutoff, src_lo[2] - cutoff];
+    let box_hi = [src_hi[0] + cutoff, src_hi[1] + cutoff, src_hi[2] + cutoff];
 
-    // Build cell list for all atoms
-    let mut cells: Vec<Vec<usize>> = vec![Vec::new(); total_cells];
-    for i in 0..n_atoms {
-        let cx = ((coords[i][0] - min[0]) / cell_size) as usize;
-        let cy = ((coords[i][1] - min[1]) / cell_size) as usize;
-        let cz = ((coords[i][2] - min[2]) / cell_size) as usize;
-        let idx = cx * dims[1] * dims[2] + cy * dims[2] + cz;
-        cells[idx].push(i);
+    let cell_size = cutoff.max(0.1);
+    let inv_cell = 1.0 / cell_size;
+    let nx = (((src_hi[0] - src_lo[0]) * inv_cell).floor() as usize + 1).max(1);
+    let ny = (((src_hi[1] - src_lo[1]) * inv_cell).floor() as usize + 1).max(1);
+    let nz = (((src_hi[2] - src_lo[2]) * inv_cell).floor() as usize + 1).max(1);
+    let total_cells = nx.saturating_mul(ny).saturating_mul(nz);
+
+    if total_cells > MAX_WITHIN_CELLS {
+        // Fallback for extremely sparse/small-cutoff queries: AABB-filtered direct scan.
+        for (j, c) in coords.iter().enumerate() {
+            if c[0] < box_lo[0]
+                || c[0] > box_hi[0]
+                || c[1] < box_lo[1]
+                || c[1] > box_hi[1]
+                || c[2] < box_lo[2]
+                || c[2] > box_hi[2]
+            {
+                continue;
+            }
+            for &si in source_indices {
+                let s = coords[si];
+                let dx = c[0] - s[0];
+                let dy = c[1] - s[1];
+                let dz = c[2] - s[2];
+                if dx * dx + dy * dy + dz * dz <= cutoff_sq {
+                    mask[j] = true;
+                    break;
+                }
+            }
+        }
+        return mask;
     }
 
-    let mut mask = vec![false; n_atoms];
-
-    // For each source atom, check 27 neighboring cells
+    // Build flat CSR cell list over `source_indices`.
+    let mut offsets = vec![0u32; total_cells + 1];
     for &si in source_indices {
-        let cx = ((coords[si][0] - min[0]) / cell_size) as usize;
-        let cy = ((coords[si][1] - min[1]) / cell_size) as usize;
-        let cz = ((coords[si][2] - min[2]) / cell_size) as usize;
+        let c = coords[si];
+        let cx = (((c[0] - src_lo[0]) * inv_cell) as usize).min(nx - 1);
+        let cy = (((c[1] - src_lo[1]) * inv_cell) as usize).min(ny - 1);
+        let cz = (((c[2] - src_lo[2]) * inv_cell) as usize).min(nz - 1);
+        offsets[(cx * ny + cy) * nz + cz + 1] += 1;
+    }
+    for i in 1..=total_cells {
+        offsets[i] += offsets[i - 1];
+    }
+    let mut entries = vec![0usize; source_indices.len()];
+    let mut cursor = offsets[..total_cells].to_vec();
+    for &si in source_indices {
+        let c = coords[si];
+        let cx = (((c[0] - src_lo[0]) * inv_cell) as usize).min(nx - 1);
+        let cy = (((c[1] - src_lo[1]) * inv_cell) as usize).min(ny - 1);
+        let cz = (((c[2] - src_lo[2]) * inv_cell) as usize).min(nz - 1);
+        let cell = (cx * ny + cy) * nz + cz;
+        let dst = cursor[cell] as usize;
+        entries[dst] = si;
+        cursor[cell] += 1;
+    }
 
-        let x_lo = cx.saturating_sub(1);
-        let x_hi = (cx + 1).min(dims[0] - 1);
-        let y_lo = cy.saturating_sub(1);
-        let y_hi = (cy + 1).min(dims[1] - 1);
-        let z_lo = cz.saturating_sub(1);
-        let z_hi = (cz + 1).min(dims[2] - 1);
+    let nxi = nx as isize;
+    let nyi = ny as isize;
+    let nzi = nz as isize;
 
-        for ix in x_lo..=x_hi {
-            for iy in y_lo..=y_hi {
-                for iz in z_lo..=z_hi {
-                    let cell_idx = ix * dims[1] * dims[2] + iy * dims[2] + iz;
-                    for &j in &cells[cell_idx] {
-                        if !mask[j] {
-                            let dx = coords[si][0] - coords[j][0];
-                            let dy = coords[si][1] - coords[j][1];
-                            let dz = coords[si][2] - coords[j][2];
-                            let dist_sq = dx * dx + dy * dy + dz * dz;
-                            if dist_sq <= cutoff_sq {
-                                mask[j] = true;
-                            }
-                        }
+    for (j, c) in coords.iter().enumerate() {
+        if c[0] < box_lo[0]
+            || c[0] > box_hi[0]
+            || c[1] < box_lo[1]
+            || c[1] > box_hi[1]
+            || c[2] < box_lo[2]
+            || c[2] > box_hi[2]
+        {
+            continue;
+        }
+        let cx = (((c[0] - src_lo[0]) * inv_cell).floor() as isize).clamp(0, nxi - 1);
+        let cy = (((c[1] - src_lo[1]) * inv_cell).floor() as isize).clamp(0, nyi - 1);
+        let cz = (((c[2] - src_lo[2]) * inv_cell).floor() as isize).clamp(0, nzi - 1);
+
+        let x0 = (cx - 1).max(0);
+        let x1 = (cx + 1).min(nxi - 1);
+        let y0 = (cy - 1).max(0);
+        let y1 = (cy + 1).min(nyi - 1);
+        let z0 = (cz - 1).max(0);
+        let z1 = (cz + 1).min(nzi - 1);
+
+        'probe: for ix in x0..=x1 {
+            let x_base = (ix as usize) * ny;
+            for iy in y0..=y1 {
+                let xy_base = (x_base + iy as usize) * nz;
+                let start = offsets[xy_base + z0 as usize] as usize;
+                let end = offsets[xy_base + z1 as usize + 1] as usize;
+                for &si in &entries[start..end] {
+                    let s = coords[si];
+                    let dx = c[0] - s[0];
+                    let dy = c[1] - s[1];
+                    let dz = c[2] - s[2];
+                    if dx * dx + dy * dy + dz * dz <= cutoff_sq {
+                        mask[j] = true;
+                        break 'probe;
                     }
                 }
             }

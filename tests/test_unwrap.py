@@ -279,6 +279,77 @@ MOL
             unwrapped[0], [[9.0, 5.0, 5.0], [6.0, 5.0, 5.0], [12.0, 5.0, 5.0]], atol=1e-10
         )
 
+    def test_non_contiguous_and_float32_unwrap(self):
+        """F-contiguous, strided, and float32 trajectories unwrap identically."""
+        box = np.array([[10.0, 10.0, 10.0]] * 3, dtype=np.float64)
+        traj_c = np.array([
+            [[9.0, 5.0, 5.0], [9.5, 5.0, 5.0]],
+            [[0.2, 5.0, 5.0], [0.7, 5.0, 5.0]],
+            [[1.0, 5.0, 5.0], [1.5, 5.0, 5.0]],
+        ], dtype=np.float64)
+        frags = np.array([0, 0], dtype=np.int64)
+        expected = unwrap_system(traj_c, box, frags)
+
+        # F-contiguous
+        traj_f = np.asfortranarray(traj_c)
+        box_f = np.asfortranarray(box)
+        np.testing.assert_allclose(unwrap_system(traj_f, box_f, frags), expected, atol=1e-12)
+
+        # Strided view
+        padded = np.zeros((6, 4, 3), dtype=np.float64)
+        padded[::2, ::2, :] = traj_c
+        np.testing.assert_allclose(unwrap_system(padded[::2, ::2, :], box, frags), expected, atol=1e-12)
+
+        # float32 direct Rust path preserves float32 dtype
+        traj_f32 = traj_c.astype(np.float32)
+        box_f32 = box.astype(np.float32)
+        out_f32 = unwrap_system(traj_f32, box_f32, frags)
+        assert out_f32.dtype == np.float32
+        np.testing.assert_allclose(out_f32, expected.astype(np.float32), atol=1e-5)
+
+        # Non-contiguous float32
+        traj_f32_f = np.asfortranarray(traj_f32)
+        out_f32_f = unwrap_system(traj_f32_f, box_f32, frags)
+        assert out_f32_f.dtype == np.float32
+        np.testing.assert_allclose(out_f32_f, expected.astype(np.float32), atol=1e-5)
+
+    def test_inplace_unwrap_and_validation(self):
+        """inplace=True mutates C-contiguous float64 array and rejects non-contiguous/read-only/float32."""
+        box = np.array([[10.0, 10.0, 10.0]] * 2, dtype=np.float64)
+        traj = np.ascontiguousarray(np.array([
+            [[9.0, 5.0, 5.0], [9.5, 5.0, 5.0]],
+            [[0.2, 5.0, 5.0], [0.7, 5.0, 5.0]],
+        ], dtype=np.float64))
+        frags = np.array([0, 0], dtype=np.int64)
+        expected = unwrap_system(traj.copy(), box, frags)
+
+        returned = unwrap_system(traj, box, frags, inplace=True)
+        assert returned is traj
+        np.testing.assert_allclose(traj, expected, atol=1e-12)
+
+        # Non-contiguous rejected
+        with pytest.raises(ValueError, match="C-contiguous"):
+            unwrap_system(np.asfortranarray(traj), box, frags, inplace=True)
+
+        # Read-only rejected
+        traj_ro = traj.copy()
+        traj_ro.setflags(write=False)
+        with pytest.raises(ValueError, match="C-contiguous writable float64"):
+            unwrap_system(traj_ro, box, frags, inplace=True)
+
+        # float32 rejected for inplace=True
+        with pytest.raises(ValueError, match="C-contiguous writable float64"):
+            unwrap_system(traj.astype(np.float32), box, frags, inplace=True)
+
+    def test_invalid_shape_raises(self):
+        """Trajectory or box with shape[-1] != 3 raises ValueError."""
+        box = np.array([[10.0, 10.0, 10.0]], dtype=np.float64)
+        traj_bad = np.zeros((1, 2, 4), dtype=np.float64)
+        with pytest.raises(ValueError):
+            unwrap_system(traj_bad, box)
+        with pytest.raises(ValueError):
+            unwrap_system(traj_bad.astype(np.float32), box)
+
 
 if __name__ == '__main__':
     pytest.main([__file__, '-v', '--tb=short'])

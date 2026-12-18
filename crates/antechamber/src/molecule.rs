@@ -32,6 +32,8 @@ pub struct AcAtom {
     pub position: [f64; 3],
     /// Indices of bonded atoms.
     pub neighbors: Vec<usize>,
+    /// Indices of incident bonds in [`AcMolecule::bonds`].
+    pub incident_bonds: Vec<usize>,
     /// Ring sizes this atom participates in.
     pub ring_sizes: Vec<usize>,
     /// Aromatic classification.
@@ -102,6 +104,7 @@ impl AcMolecule {
                     atomic_number: an,
                     position: a.position,
                     neighbors: Vec::new(),
+                    incident_bonds: Vec::new(),
                     ring_sizes: Vec::new(),
                     aromatic_type: AromaticType::None,
                     gaff2_type: String::new(),
@@ -136,9 +139,11 @@ impl AcMolecule {
             .collect();
 
         // Compute neighbor lists
-        for bond in &bonds {
+        for (bi, bond) in bonds.iter().enumerate() {
             atoms[bond.atom1].neighbors.push(bond.atom2);
             atoms[bond.atom2].neighbors.push(bond.atom1);
+            atoms[bond.atom1].incident_bonds.push(bi);
+            atoms[bond.atom2].incident_bonds.push(bi);
         }
 
         // Compute degree and hydrogen counts
@@ -173,6 +178,7 @@ impl AcMolecule {
                     atomic_number: an,
                     position: a.position,
                     neighbors: Vec::new(),
+                    incident_bonds: Vec::new(),
                     ring_sizes: Vec::new(),
                     aromatic_type: AromaticType::None,
                     gaff2_type: a.atom_type.clone(),
@@ -215,9 +221,11 @@ impl AcMolecule {
             })
             .collect();
 
-        for bond in &bonds {
+        for (bi, bond) in bonds.iter().enumerate() {
             atoms[bond.atom1].neighbors.push(bond.atom2);
             atoms[bond.atom2].neighbors.push(bond.atom1);
+            atoms[bond.atom1].incident_bonds.push(bi);
+            atoms[bond.atom2].incident_bonds.push(bi);
         }
 
         for i in 0..atoms.len() {
@@ -236,15 +244,40 @@ impl AcMolecule {
         }
     }
 
+    /// Populate per-atom `incident_bonds` lists from `self.bonds` if not already built.
+    pub(crate) fn ensure_incident_bonds(&mut self) {
+        if self.bonds.is_empty() || self.atoms.iter().any(|a| !a.incident_bonds.is_empty()) {
+            return;
+        }
+        for (bi, bond) in self.bonds.iter().enumerate() {
+            self.atoms[bond.atom1].incident_bonds.push(bi);
+            self.atoms[bond.atom2].incident_bonds.push(bi);
+        }
+    }
+
     /// Get the bond between two atoms, if it exists.
     pub fn get_bond(&self, a1: usize, a2: usize) -> Option<&AcBond> {
-        self.bonds
-            .iter()
-            .find(|b| (b.atom1 == a1 && b.atom2 == a2) || (b.atom1 == a2 && b.atom2 == a1))
+        self.get_bond_idx(a1, a2).map(|bi| &self.bonds[bi])
     }
 
     /// Get the bond index between two atoms, if it exists.
     pub fn get_bond_idx(&self, a1: usize, a2: usize) -> Option<usize> {
+        let ib1 = &self.atoms[a1].incident_bonds;
+        let ib2 = &self.atoms[a2].incident_bonds;
+        if !ib1.is_empty() || !ib2.is_empty() {
+            let (list, target) = if ib1.len() <= ib2.len() {
+                (ib1, a2)
+            } else {
+                (ib2, a1)
+            };
+            for &bi in list {
+                let b = &self.bonds[bi];
+                if b.atom1 == target || b.atom2 == target {
+                    return Some(bi);
+                }
+            }
+            return None;
+        }
         self.bonds
             .iter()
             .position(|b| (b.atom1 == a1 && b.atom2 == a2) || (b.atom1 == a2 && b.atom2 == a1))

@@ -12,11 +12,13 @@
 //! both periodic (PBC with PME) and vacuum (all-pairs Coulomb) systems
 //! based on whether box dimensions are provided.
 
+use std::collections::VecDeque;
+
 use log::info;
 
 use rst_core::topology::Topology;
 
-use crate::config::MinimizeConfig;
+use crate::config::{MinimizeConfig, MinimizeMethod};
 use crate::force::{EnergyComponents, ForceContext, ForceOptions};
 use crate::restraints::PositionalRestraints;
 
@@ -37,6 +39,8 @@ const MAX_INIT_ATOM_STEP: f64 = 0.1;
 const MAX_BRACKET_ATOM_STEP: f64 = 0.2;
 /// Fractional margin from bracket endpoints below which cubic interpolation falls back to bisection.
 const CUBIC_SAFEGUARD: f64 = 0.1;
+/// Maximum single-atom displacement (Å) per L-BFGS trial step.
+const LBFGS_MAX_ATOM_STEP: f64 = 0.25;
 
 /// Verify that all periodic box angles are within [`ORTHORHOMBIC_ANGLE_TOL_DEG`] of 90°.
 pub(crate) fn validate_orthorhombic_angles(angles: [f64; 3]) -> Result<(), String> {
@@ -331,10 +335,10 @@ fn wolfe_line_search(
     alpha_init: f64,
     alpha_max: f64,
     max_evals: usize,
-    trial_positions: &mut [[f64; 3]],
-    trial_forces: &mut [[f64; 3]],
-    best_positions: &mut [[f64; 3]],
-    best_forces: &mut [[f64; 3]],
+    trial_positions: &mut Vec<[f64; 3]>,
+    trial_forces: &mut Vec<[f64; 3]>,
+    best_positions: &mut Vec<[f64; 3]>,
+    best_forces: &mut Vec<[f64; 3]>,
 ) -> LineSearchResult {
     let n_atoms = coords.len();
     let mut evals = 0usize;
@@ -378,12 +382,14 @@ fn wolfe_line_search(
         let (phi, dphi, comp) = eval_at(alpha, ctx, trial_positions, trial_forces);
         evals += 1;
 
+        let mut swapped_best = false;
         if phi.is_finite() && phi < best_energy {
             best_alpha = alpha;
             best_energy = phi;
             best_components = comp.clone();
-            best_positions[..n_atoms].copy_from_slice(&trial_positions[..n_atoms]);
-            best_forces[..n_atoms].copy_from_slice(&trial_forces[..n_atoms]);
+            std::mem::swap(best_positions, trial_positions);
+            std::mem::swap(best_forces, trial_forces);
+            swapped_best = true;
         }
 
         if !phi.is_finite()
@@ -395,8 +401,10 @@ fn wolfe_line_search(
         }
 
         if dphi.abs() <= -WOLFE_C2 * dphi0 {
-            best_positions[..n_atoms].copy_from_slice(&trial_positions[..n_atoms]);
-            best_forces[..n_atoms].copy_from_slice(&trial_forces[..n_atoms]);
+            if !swapped_best {
+                std::mem::swap(best_positions, trial_positions);
+                std::mem::swap(best_forces, trial_forces);
+            }
             return LineSearchResult {
                 alpha,
                 energy: phi,
@@ -433,12 +441,14 @@ fn wolfe_line_search(
             let (phi_j, dphi_j, comp_j) = eval_at(alpha_j, ctx, trial_positions, trial_forces);
             evals += 1;
 
+            let mut swapped_best = false;
             if phi_j.is_finite() && phi_j < best_energy {
                 best_alpha = alpha_j;
                 best_energy = phi_j;
                 best_components = comp_j.clone();
-                best_positions[..n_atoms].copy_from_slice(&trial_positions[..n_atoms]);
-                best_forces[..n_atoms].copy_from_slice(&trial_forces[..n_atoms]);
+                std::mem::swap(best_positions, trial_positions);
+                std::mem::swap(best_forces, trial_forces);
+                swapped_best = true;
             }
 
             if !phi_j.is_finite() || phi_j > energy0 + WOLFE_C1 * alpha_j * dphi0 || phi_j >= phi_lo
@@ -448,8 +458,10 @@ fn wolfe_line_search(
                 dphi_hi = dphi_j;
             } else {
                 if dphi_j.abs() <= -WOLFE_C2 * dphi0 {
-                    best_positions[..n_atoms].copy_from_slice(&trial_positions[..n_atoms]);
-                    best_forces[..n_atoms].copy_from_slice(&trial_forces[..n_atoms]);
+                    if !swapped_best {
+                        std::mem::swap(best_positions, trial_positions);
+                        std::mem::swap(best_forces, trial_forces);
+                    }
                     return LineSearchResult {
                         alpha: alpha_j,
                         energy: phi_j,
@@ -476,6 +488,203 @@ fn wolfe_line_search(
         components: best_components,
         evals,
         accepted: best_alpha > 0.0 && best_energy < energy0,
+    }
+}
+
+/// One `(s, y, rho)` curvature pair stored in the L-BFGS history ring buffer.
+struct CurvaturePair {
+    s: Vec<[f64; 3]>,
+    y: Vec<[f64; 3]>,
+    rho: f64,
+}
+
+/// Phase 2b: Two-loop L-BFGS with Armijo backtracking and a `0.25 Å` per-atom step cap.
+///
+/// Evaluates forces through [`eval_projected_forces`] and zeroes virtual-site
+/// components in every `(s, y)` curvature pair so 4-point water models (OPC/TIP4P)
+/// remain strictly in the independent DOF subspace.
+#[allow(clippy::too_many_arguments)]
+fn run_lbfgs_phase(
+    topology: &Topology,
+    ctx: &mut ForceContext,
+    extra_points: &[WaterExtraPoint],
+    config: &MinimizeConfig,
+    history: usize,
+    coords: &mut Vec<[f64; 3]>,
+    forces: &mut Vec<[f64; 3]>,
+    trial_coords: &mut Vec<[f64; 3]>,
+    trial_forces: &mut Vec<[f64; 3]>,
+    energy: &mut f64,
+    energy_components: &mut EnergyComponents,
+    cycle: &mut usize,
+    total_cycles: usize,
+) {
+    let n_atoms = coords.len();
+    let m_max = history.max(1);
+
+    let mut pairs: VecDeque<CurvaturePair> = VecDeque::with_capacity(m_max);
+    let mut dir = vec![[0.0f64; 3]; n_atoms];
+    let mut q_vec = vec![[0.0f64; 3]; n_atoms];
+    let mut alphas = vec![0.0f64; m_max];
+    let mut last_log_bucket = *cycle / 100;
+
+    while *cycle < total_cycles {
+        let rms = compute_rms_gradient(forces);
+        if rms <= config.convergence_rms {
+            info!(
+                "Converged at L-BFGS cycle {}: RMS = {:.6} <= {:.6}",
+                *cycle, rms, config.convergence_rms
+            );
+            return;
+        }
+
+        // Two-loop L-BFGS recursion: g = -forces, dir = -H * g = H * forces.
+        q_vec.copy_from_slice(forces);
+        let m = pairs.len();
+        for i in (0..m).rev() {
+            let p = &pairs[i];
+            let a = p.rho * forces_dot(&p.s, &q_vec);
+            alphas[i] = a;
+            for j in 0..n_atoms {
+                q_vec[j][0] -= a * p.y[j][0];
+                q_vec[j][1] -= a * p.y[j][1];
+                q_vec[j][2] -= a * p.y[j][2];
+            }
+        }
+
+        let gamma = if let Some(last) = pairs.back() {
+            let yy = forces_dot(&last.y, &last.y);
+            let sy = forces_dot(&last.s, &last.y);
+            if yy > 1e-30 && sy > 0.0 {
+                sy / yy
+            } else {
+                0.01
+            }
+        } else {
+            let fnrm = forces_norm(forces).max(1.0);
+            (0.05 / fnrm).min(1.0)
+        };
+
+        for j in 0..n_atoms {
+            dir[j][0] = gamma * q_vec[j][0];
+            dir[j][1] = gamma * q_vec[j][1];
+            dir[j][2] = gamma * q_vec[j][2];
+        }
+
+        for (i, p) in pairs.iter().enumerate() {
+            let beta = p.rho * forces_dot(&p.y, &dir);
+            let diff = alphas[i] - beta;
+            for j in 0..n_atoms {
+                dir[j][0] += diff * p.s[j][0];
+                dir[j][1] += diff * p.s[j][1];
+                dir[j][2] += diff * p.s[j][2];
+            }
+        }
+
+        // Ensure descent: g . dir = -forces . dir < 0  <=>  forces . dir > 0.
+        let mut f_dot_d = forces_dot(forces, &dir);
+        if !f_dot_d.is_finite() || f_dot_d <= 0.0 {
+            pairs.clear();
+            let fnrm = forces_norm(forces);
+            if !fnrm.is_finite() || fnrm < 1e-30 {
+                break;
+            }
+            let sc = (0.05 / fnrm.max(1.0)).min(1.0);
+            for j in 0..n_atoms {
+                dir[j][0] = sc * forces[j][0];
+                dir[j][1] = sc * forces[j][1];
+                dir[j][2] = sc * forces[j][2];
+            }
+            f_dot_d = forces_dot(forces, &dir);
+            if !f_dot_d.is_finite() || f_dot_d <= 0.0 {
+                break;
+            }
+        }
+
+        // Cap maximum single-atom displacement per trial step to 0.25 Å.
+        let max_disp = max_atom_norm(&dir);
+        if !max_disp.is_finite() || max_disp < 1e-30 {
+            break;
+        }
+        let mut alpha = if max_disp > LBFGS_MAX_ATOM_STEP {
+            LBFGS_MAX_ATOM_STEP / max_disp
+        } else {
+            1.0
+        };
+
+        let mut accepted = false;
+        for _ in 0..MAX_LINE_SEARCH_EVALS {
+            if *cycle >= total_cycles {
+                break;
+            }
+            for i in 0..n_atoms {
+                trial_coords[i][0] = coords[i][0] + alpha * dir[i][0];
+                trial_coords[i][1] = coords[i][1] + alpha * dir[i][1];
+                trial_coords[i][2] = coords[i][2] + alpha * dir[i][2];
+            }
+            let comp =
+                eval_projected_forces(topology, ctx, extra_points, trial_coords, trial_forces);
+            let e_new = comp.total();
+            *cycle += 1;
+
+            if e_new.is_finite() && e_new <= *energy - WOLFE_C1 * alpha * f_dot_d {
+                // Reuse evicted history pair buffers when full to avoid per-step allocations.
+                let mut pair = if pairs.len() == m_max {
+                    pairs.pop_front().unwrap()
+                } else {
+                    CurvaturePair {
+                        s: vec![[0.0f64; 3]; n_atoms],
+                        y: vec![[0.0f64; 3]; n_atoms],
+                        rho: 0.0,
+                    }
+                };
+
+                for i in 0..n_atoms {
+                    pair.s[i][0] = trial_coords[i][0] - coords[i][0];
+                    pair.s[i][1] = trial_coords[i][1] - coords[i][1];
+                    pair.s[i][2] = trial_coords[i][2] - coords[i][2];
+                    pair.y[i][0] = forces[i][0] - trial_forces[i][0];
+                    pair.y[i][1] = forces[i][1] - trial_forces[i][1];
+                    pair.y[i][2] = forces[i][2] - trial_forces[i][2];
+                }
+                // Zero virtual-site components in (s, y) so L-BFGS curvature stays
+                // strictly in the independent DOF subspace.
+                for w in extra_points {
+                    pair.s[w.ep] = [0.0; 3];
+                    pair.y[w.ep] = [0.0; 3];
+                }
+
+                let sy = forces_dot(&pair.s, &pair.y);
+                if sy.is_finite() && sy > 1e-14 {
+                    pair.rho = 1.0 / sy;
+                    pairs.push_back(pair);
+                }
+
+                std::mem::swap(coords, trial_coords);
+                std::mem::swap(forces, trial_forces);
+                *energy = e_new;
+                *energy_components = comp;
+                accepted = true;
+                break;
+            }
+            alpha *= 0.5;
+        }
+
+        if !accepted {
+            if pairs.is_empty() {
+                break;
+            }
+            pairs.clear();
+        }
+
+        if *cycle / 100 > last_log_bucket {
+            last_log_bucket = *cycle / 100;
+            let rms = compute_rms_gradient(forces);
+            info!(
+                "  L-BFGS {:>6}: energy = {:>14.4}  RMS = {:>12.6}",
+                *cycle, *energy, rms
+            );
+        }
     }
 }
 
@@ -574,20 +783,15 @@ pub fn minimize(
         },
     );
 
-    // --- Allocate working arrays ---
+    // --- Allocate SD working arrays (CG/L-BFGS buffers are allocated lazily only if needed) ---
     let mut forces = vec![[0.0f64; 3]; n_atoms];
     let mut new_positions = vec![[0.0f64; 3]; n_atoms];
     let mut new_forces = vec![[0.0f64; 3]; n_atoms];
-
-    // CG-specific arrays.
-    let mut search_dir = vec![[0.0f64; 3]; n_atoms];
-    let mut prev_forces = vec![[0.0f64; 3]; n_atoms];
 
     let mut step_size = config.initial_step_size;
     let mut energy_components;
     let mut energy;
     let mut rms;
-    let mut cg_initialized = false;
 
     // --- Initial force evaluation ---
     energy_components =
@@ -645,15 +849,14 @@ pub fn minimize(
 
         if new_energy < energy {
             // Accept step, grow step size.
-            coords[..n_atoms].copy_from_slice(&new_positions[..n_atoms]);
-            forces[..n_atoms].copy_from_slice(&new_forces[..n_atoms]);
+            std::mem::swap(&mut coords, &mut new_positions);
+            std::mem::swap(&mut forces, &mut new_forces);
             energy = new_energy;
             energy_components = new_components;
             step_size *= 1.2;
         } else {
             // Reject step, shrink step size.
             step_size *= 0.5;
-            // Do not update positions or forces; try smaller step next cycle.
         }
 
         rms = compute_rms_gradient(&forces);
@@ -682,161 +885,189 @@ pub fn minimize(
         }
     }
 
-    if sd_cycles > 0 {
-        info!(
-            "Switching from SD to CG at cycle {}: energy = {:.4}, RMS = {:.6}",
-            cycle, energy, rms
-        );
-    }
-
     // ====================================================================
-    // Phase 2: Conjugate Gradient (Polak-Ribiere+ with Strong Wolfe line search)
+    // Phase 2: Conjugate Gradient (default) or L-BFGS (opt-in)
     // ====================================================================
-    // Re-evaluate forces at current positions to ensure consistency.
-    energy_components =
-        eval_projected_forces(topology, &mut ctx, &extra_points, &mut coords, &mut forces);
-    energy = energy_components.total();
+    if cycle < total_cycles {
+        match config.method {
+            MinimizeMethod::SdCg => {
+                if sd_cycles > 0 {
+                    info!(
+                        "Switching from SD to CG at cycle {}: energy = {:.4}, RMS = {:.6}",
+                        cycle, energy, rms
+                    );
+                }
 
-    let mut best_positions = vec![[0.0f64; 3]; n_atoms];
-    let mut best_forces = vec![[0.0f64; 3]; n_atoms];
-    let mut prev_alpha: Option<f64> = None;
-    let mut prev_dphi0: Option<f64> = None;
-    let mut last_log_bucket = cycle / 100;
+                let mut search_dir = vec![[0.0f64; 3]; n_atoms];
+                let mut prev_forces = vec![[0.0f64; 3]; n_atoms];
+                let mut best_positions = vec![[0.0f64; 3]; n_atoms];
+                let mut best_forces = vec![[0.0f64; 3]; n_atoms];
+                let mut cg_initialized = false;
+                let mut prev_alpha: Option<f64> = None;
+                let mut prev_dphi0: Option<f64> = None;
+                let mut last_log_bucket = cycle / 100;
 
-    while cycle < total_cycles {
-        rms = compute_rms_gradient(&forces);
+                while cycle < total_cycles {
+                    rms = compute_rms_gradient(&forces);
 
-        if rms <= config.convergence_rms {
-            info!(
-                "Converged at CG cycle {}: RMS = {:.6} <= {:.6}",
-                cycle, rms, config.convergence_rms
-            );
-            return Ok(MinimizeResult {
-                positions: coords,
-                final_energy: energy,
-                final_rms: rms,
-                cycles: cycle,
-                converged: true,
-                energy_components,
-            });
-        }
+                    if rms <= config.convergence_rms {
+                        info!(
+                            "Converged at CG cycle {}: RMS = {:.6} <= {:.6}",
+                            cycle, rms, config.convergence_rms
+                        );
+                        return Ok(MinimizeResult {
+                            positions: coords,
+                            final_energy: energy,
+                            final_rms: rms,
+                            cycles: cycle,
+                            converged: true,
+                            energy_components,
+                        });
+                    }
 
-        let mut used_cg = false;
-        if !cg_initialized {
-            // First CG iteration (or after restart): steepest-descent direction.
-            search_dir[..n_atoms].copy_from_slice(&forces[..n_atoms]);
-            cg_initialized = true;
-        } else {
-            // Polak-Ribiere+ beta:
-            // beta = max(0, dot(f, f - f_prev) / dot(f_prev, f_prev))
-            let prev_dot = forces_dot(&prev_forces, &prev_forces);
+                    let mut used_cg = false;
+                    if !cg_initialized {
+                        search_dir[..n_atoms].copy_from_slice(&forces[..n_atoms]);
+                        cg_initialized = true;
+                    } else {
+                        let prev_dot = forces_dot(&prev_forces, &prev_forces);
 
-            let beta = if prev_dot.abs() < 1e-30 {
-                0.0
-            } else {
-                let mut numerator = 0.0;
-                for i in 0..n_atoms {
-                    for d in 0..3 {
-                        numerator += forces[i][d] * (forces[i][d] - prev_forces[i][d]);
+                        let beta = if prev_dot.abs() < 1e-30 {
+                            0.0
+                        } else {
+                            let mut numerator = 0.0;
+                            for i in 0..n_atoms {
+                                for d in 0..3 {
+                                    numerator += forces[i][d] * (forces[i][d] - prev_forces[i][d]);
+                                }
+                            }
+                            (numerator / prev_dot).max(0.0)
+                        };
+
+                        if beta > 0.0 {
+                            for i in 0..n_atoms {
+                                search_dir[i][0] = forces[i][0] + beta * search_dir[i][0];
+                                search_dir[i][1] = forces[i][1] + beta * search_dir[i][1];
+                                search_dir[i][2] = forces[i][2] + beta * search_dir[i][2];
+                            }
+                            used_cg = true;
+                        } else {
+                            search_dir[..n_atoms].copy_from_slice(&forces[..n_atoms]);
+                        }
+                    }
+
+                    // Directional derivative phi'(0) = -F . d must be strictly negative.
+                    let mut dphi0 = -forces_dot(&forces, &search_dir);
+                    if dphi0 >= 0.0 {
+                        if used_cg {
+                            search_dir[..n_atoms].copy_from_slice(&forces[..n_atoms]);
+                            dphi0 = -forces_dot(&forces, &search_dir);
+                            used_cg = false;
+                            prev_alpha = None;
+                            prev_dphi0 = None;
+                        }
+                        if dphi0 >= 0.0 {
+                            break;
+                        }
+                    }
+
+                    let dir_norm = forces_norm(&search_dir);
+                    let max_d = max_atom_norm(&search_dir);
+                    if !dir_norm.is_finite()
+                        || !max_d.is_finite()
+                        || dir_norm < 1e-30
+                        || max_d < 1e-30
+                    {
+                        break;
+                    }
+
+                    let alpha_init_max = (MAX_INIT_ATOM_STEP / max_d).max(f64::MIN_POSITIVE);
+                    let alpha_max = (MAX_BRACKET_ATOM_STEP / max_d).max(alpha_init_max);
+                    let alpha_init_min = (1e-12 * alpha_init_max).max(f64::MIN_POSITIVE);
+                    let raw_alpha = match (prev_alpha, prev_dphi0) {
+                        (Some(pa), Some(pd)) if pd < 0.0 => pa * pd / dphi0,
+                        _ => step_size / dir_norm,
+                    };
+                    let alpha_init = if raw_alpha.is_finite() {
+                        raw_alpha.max(alpha_init_min).min(alpha_init_max)
+                    } else {
+                        alpha_init_min
+                    };
+
+                    let remaining = total_cycles - cycle;
+                    let max_evals = MAX_LINE_SEARCH_EVALS.min(remaining);
+                    let ls = wolfe_line_search(
+                        topology,
+                        &mut ctx,
+                        &extra_points,
+                        &coords,
+                        &search_dir,
+                        energy,
+                        dphi0,
+                        alpha_init,
+                        alpha_max,
+                        max_evals,
+                        &mut new_positions,
+                        &mut new_forces,
+                        &mut best_positions,
+                        &mut best_forces,
+                    );
+                    cycle += ls.evals;
+
+                    if ls.accepted {
+                        std::mem::swap(&mut prev_forces, &mut forces);
+                        std::mem::swap(&mut coords, &mut best_positions);
+                        std::mem::swap(&mut forces, &mut best_forces);
+                        energy = ls.energy;
+                        energy_components = ls.components;
+                        prev_alpha = Some(ls.alpha);
+                        prev_dphi0 = Some(dphi0);
+                        step_size = (ls.alpha * dir_norm).clamp(1e-8, 1.0);
+                    } else if used_cg {
+                        cg_initialized = false;
+                        prev_alpha = None;
+                        prev_dphi0 = None;
+                        step_size *= 0.5;
+                    } else {
+                        break;
+                    }
+
+                    if cycle / 100 > last_log_bucket {
+                        last_log_bucket = cycle / 100;
+                        rms = compute_rms_gradient(&forces);
+                        info!(
+                            "  CG  {:>6}: energy = {:>14.4}  RMS = {:>12.6}  step = {:.6}",
+                            cycle, energy, rms, step_size
+                        );
                     }
                 }
-                (numerator / prev_dot).max(0.0)
-            };
-
-            if beta > 0.0 {
-                for i in 0..n_atoms {
-                    search_dir[i][0] = forces[i][0] + beta * search_dir[i][0];
-                    search_dir[i][1] = forces[i][1] + beta * search_dir[i][1];
-                    search_dir[i][2] = forces[i][2] + beta * search_dir[i][2];
+            }
+            MinimizeMethod::Lbfgs { history } => {
+                if sd_cycles > 0 {
+                    info!(
+                        "Switching from SD to L-BFGS (m={}) at cycle {}: energy = {:.4}, RMS = {:.6}",
+                        history.max(1),
+                        cycle,
+                        energy,
+                        rms
+                    );
                 }
-                used_cg = true;
-            } else {
-                search_dir[..n_atoms].copy_from_slice(&forces[..n_atoms]);
+                run_lbfgs_phase(
+                    topology,
+                    &mut ctx,
+                    &extra_points,
+                    config,
+                    history,
+                    &mut coords,
+                    &mut forces,
+                    &mut new_positions,
+                    &mut new_forces,
+                    &mut energy,
+                    &mut energy_components,
+                    &mut cycle,
+                    total_cycles,
+                );
             }
-        }
-
-        // Directional derivative phi'(0) = -F . d must be strictly negative.
-        let mut dphi0 = -forces_dot(&forces, &search_dir);
-        if dphi0 >= 0.0 {
-            if used_cg {
-                // Non-descent conjugate direction: restart along steepest descent.
-                search_dir[..n_atoms].copy_from_slice(&forces[..n_atoms]);
-                dphi0 = -forces_dot(&forces, &search_dir);
-                used_cg = false;
-                prev_alpha = None;
-                prev_dphi0 = None;
-            }
-            if dphi0 >= 0.0 {
-                break;
-            }
-        }
-
-        let dir_norm = forces_norm(&search_dir);
-        let max_d = max_atom_norm(&search_dir);
-        if !dir_norm.is_finite() || !max_d.is_finite() || dir_norm < 1e-30 || max_d < 1e-30 {
-            break;
-        }
-
-        let alpha_init_max = (MAX_INIT_ATOM_STEP / max_d).max(f64::MIN_POSITIVE);
-        let alpha_max = (MAX_BRACKET_ATOM_STEP / max_d).max(alpha_init_max);
-        let alpha_init_min = (1e-12 * alpha_init_max).max(f64::MIN_POSITIVE);
-        let raw_alpha = match (prev_alpha, prev_dphi0) {
-            (Some(pa), Some(pd)) if pd < 0.0 => pa * pd / dphi0,
-            _ => step_size / dir_norm,
-        };
-        let alpha_init = if raw_alpha.is_finite() {
-            raw_alpha.max(alpha_init_min).min(alpha_init_max)
-        } else {
-            alpha_init_min
-        };
-
-        let remaining = total_cycles - cycle;
-        let max_evals = MAX_LINE_SEARCH_EVALS.min(remaining);
-        let ls = wolfe_line_search(
-            topology,
-            &mut ctx,
-            &extra_points,
-            &coords,
-            &search_dir,
-            energy,
-            dphi0,
-            alpha_init,
-            alpha_max,
-            max_evals,
-            &mut new_positions,
-            &mut new_forces,
-            &mut best_positions,
-            &mut best_forces,
-        );
-        cycle += ls.evals;
-
-        if ls.accepted {
-            prev_forces[..n_atoms].copy_from_slice(&forces[..n_atoms]);
-            coords[..n_atoms].copy_from_slice(&best_positions[..n_atoms]);
-            forces[..n_atoms].copy_from_slice(&best_forces[..n_atoms]);
-            energy = ls.energy;
-            energy_components = ls.components;
-            prev_alpha = Some(ls.alpha);
-            prev_dphi0 = Some(dphi0);
-            step_size = (ls.alpha * dir_norm).clamp(1e-8, 1.0);
-        } else if used_cg {
-            // CG direction stalled; restart from steepest descent on next step.
-            cg_initialized = false;
-            prev_alpha = None;
-            prev_dphi0 = None;
-            step_size *= 0.5;
-        } else {
-            // Even steepest descent could not reduce energy further (precision floor).
-            break;
-        }
-
-        if cycle / 100 > last_log_bucket {
-            last_log_bucket = cycle / 100;
-            rms = compute_rms_gradient(&forces);
-            info!(
-                "  CG  {:>6}: energy = {:>14.4}  RMS = {:>12.6}  step = {:.6}",
-                cycle, energy, rms, step_size
-            );
         }
     }
 

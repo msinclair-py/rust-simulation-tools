@@ -96,7 +96,38 @@ impl StringPattern {
 }
 
 /// Simple glob matcher over pre-compiled [`GlobAtom`] tokens.
+/// Uses a zero-allocation ASCII byte fast path for the common case.
 fn glob_match(pat: &[GlobAtom], text: &str) -> bool {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let (mut pi, mut ti) = (0, 0);
+        let (mut star_pi, mut star_ti) = (usize::MAX, 0);
+
+        while ti < bytes.len() {
+            if pi < pat.len()
+                && (pat[pi] == GlobAtom::Question
+                    || pat[pi] == GlobAtom::Literal(bytes[ti] as char))
+            {
+                pi += 1;
+                ti += 1;
+            } else if pi < pat.len() && pat[pi] == GlobAtom::Star {
+                star_pi = pi;
+                star_ti = ti;
+                pi += 1;
+            } else if star_pi != usize::MAX {
+                pi = star_pi + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        }
+        while pi < pat.len() && pat[pi] == GlobAtom::Star {
+            pi += 1;
+        }
+        return pi == pat.len();
+    }
+
     let txt: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0, 0);
     let (mut star_pi, mut star_ti) = (usize::MAX, 0);

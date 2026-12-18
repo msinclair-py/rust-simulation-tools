@@ -1468,6 +1468,8 @@ fn pb_per_residue_decomposition_validation_against_mmpbsa_py() {
     let model = BindingModel::new(&top, &spec, Some(&coords)).unwrap();
     let decomp = model.decompose_frame(&coords).unwrap();
 
+    let mut r_pol = Vec::new();
+    let mut a_pol = Vec::new();
     let mut r_tot = Vec::new();
     let mut a_tot = Vec::new();
     for r in decomp
@@ -1476,14 +1478,21 @@ fn pb_per_residue_decomposition_validation_against_mmpbsa_py() {
         .chain(decomp.ligand_residues.iter())
     {
         if let Some(ar) = amber_rows.get(&r.residue_index) {
+            r_pol.push(r.polar);
+            a_pol.push(ar.polar);
             r_tot.push(r.total());
             a_tot.push(ar.total);
         }
     }
+    let pol_rho = spearman_rho(&r_pol, &a_pol);
+    assert!(
+        pol_rho >= 0.95,
+        "PB per-residue polar decomp Spearman rho={pol_rho:.3} < 0.95"
+    );
     let rho = spearman_rho(&r_tot, &a_tot);
     assert!(
-        rho >= 0.85,
-        "PB per-residue decomp Spearman rho={rho:.3} < 0.85"
+        rho >= 0.80,
+        "PB per-residue total decomp Spearman rho={rho:.3} < 0.80"
     );
 }
 

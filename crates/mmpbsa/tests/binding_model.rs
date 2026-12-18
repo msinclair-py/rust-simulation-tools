@@ -320,3 +320,126 @@ fn binding_model_decompose_frame_supports_pb_and_conserves_total_energy() {
     );
     assert!((decomp.ligand_residues[0].polar - via_free.ligand_residues[0].polar).abs() < 1e-12);
 }
+
+#[test]
+fn single_pass_1traj_mm_matches_separate_subsystem_evaluations() {
+    use rst_core::amber::inpcrd::parse_inpcrd;
+    use rst_core::amber::prmtop::parse_prmtop;
+    use rst_mmpbsa::mm_energy::compute_mm_energy;
+    use std::path::PathBuf;
+
+    let dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/complexes/protein_protein");
+    let top = parse_prmtop(dir.join("complex.prmtop")).expect("parse complex.prmtop");
+    let coords = parse_inpcrd(dir.join("complex.inpcrd"))
+        .expect("parse complex.inpcrd")
+        .positions;
+
+    let rec_res: Vec<usize> = (0..7).collect();
+    let lig_res: Vec<usize> = (7..top.n_residues()).collect();
+    let spec = BindingSpec::from_residues(rec_res, lig_res);
+    let model = BindingModel::new(&top, &spec, Some(&coords)).expect("BindingModel::new");
+    let frame = model.evaluate_frame(&coords).expect("evaluate_frame");
+
+    let rec_atoms: Vec<usize> = (0..model.receptor_topology().n_atoms()).collect();
+    let lig_atoms: Vec<usize> = (model.receptor_topology().n_atoms()..top.n_atoms()).collect();
+    let rec_coords: Vec<[f64; 3]> = rec_atoms.iter().map(|&i| coords[i]).collect();
+    let lig_coords: Vec<[f64; 3]> = lig_atoms.iter().map(|&i| coords[i]).collect();
+
+    let ref_complex_mm = compute_mm_energy(model.complex_topology(), &coords).total();
+    let ref_receptor_mm = compute_mm_energy(model.receptor_topology(), &rec_coords).total();
+    let ref_ligand_mm = compute_mm_energy(model.ligand_topology(), &lig_coords).total();
+    let ref_delta_mm = ref_complex_mm - ref_receptor_mm - ref_ligand_mm;
+
+    assert!(
+        (frame.complex.mm - ref_complex_mm).abs() < 1e-10,
+        "complex MM mismatch: {} vs {}",
+        frame.complex.mm,
+        ref_complex_mm
+    );
+    assert!(
+        (frame.receptor.mm - ref_receptor_mm).abs() < 1e-10,
+        "receptor MM mismatch: {} vs {}",
+        frame.receptor.mm,
+        ref_receptor_mm
+    );
+    assert!(
+        (frame.ligand.mm - ref_ligand_mm).abs() < 1e-10,
+        "ligand MM mismatch: {} vs {}",
+        frame.ligand.mm,
+        ref_ligand_mm
+    );
+    assert!(
+        (frame.delta_mm - ref_delta_mm).abs() < 1e-10,
+        "delta MM mismatch: {} vs {}",
+        frame.delta_mm,
+        ref_delta_mm
+    );
+}
+
+#[test]
+fn evaluate_and_decompose_frame_matches_separate_gb_and_pb_calls() {
+    let (top, coords) = solvated_dimer_fixture();
+    let pb_params = PbParams {
+        grid_spacing: 0.5,
+        grid_buffer: 6.0,
+        fillratio: 0.0,
+        tolerance: 1e-6,
+        ..PbParams::default()
+    };
+
+    for method in [
+        SolvationMethod::GB(GbParams::default()),
+        SolvationMethod::PB(pb_params),
+    ] {
+        let spec = BindingSpec {
+            receptor: SubsetSelection::Residues(vec![0, 2]),
+            ligand: SubsetSelection::Residues(vec![1]),
+            allow_covalent_cuts: false,
+            solvation_method: method,
+            sa_params: SaParams::default(),
+        };
+        let model = BindingModel::new(&top, &spec, Some(&coords)).expect("BindingModel::new");
+
+        let ref_frame = model.evaluate_frame(&coords).expect("evaluate_frame");
+        let ref_decomp = model.decompose_frame(&coords).expect("decompose_frame");
+        let (comb_frame, comb_decomp) = model
+            .evaluate_and_decompose_frame(&coords)
+            .expect("evaluate_and_decompose_frame");
+
+        assert!((comb_frame.complex.mm - ref_frame.complex.mm).abs() < 1e-10);
+        assert!((comb_frame.receptor.mm - ref_frame.receptor.mm).abs() < 1e-10);
+        assert!((comb_frame.ligand.mm - ref_frame.ligand.mm).abs() < 1e-10);
+        assert!((comb_frame.delta_mm - ref_frame.delta_mm).abs() < 1e-10);
+        assert!((comb_frame.delta_polar - ref_frame.delta_polar).abs() < 1e-10);
+        assert!((comb_frame.delta_sa - ref_frame.delta_sa).abs() < 1e-10);
+        assert!((comb_frame.delta_total - ref_frame.delta_total).abs() < 1e-10);
+
+        assert_eq!(
+            comb_decomp.receptor_residues.len(),
+            ref_decomp.receptor_residues.len()
+        );
+        assert_eq!(
+            comb_decomp.ligand_residues.len(),
+            ref_decomp.ligand_residues.len()
+        );
+        for (c, r) in comb_decomp
+            .receptor_residues
+            .iter()
+            .chain(comb_decomp.ligand_residues.iter())
+            .zip(
+                ref_decomp
+                    .receptor_residues
+                    .iter()
+                    .chain(ref_decomp.ligand_residues.iter()),
+            )
+        {
+            assert_eq!(c.residue_index, r.residue_index);
+            assert_eq!(c.residue_label, r.residue_label);
+            assert!((c.vdw - r.vdw).abs() < 1e-12);
+            assert!((c.elec - r.elec).abs() < 1e-12);
+            assert!((c.polar - r.polar).abs() < 1e-12);
+            assert!((c.sa - r.sa).abs() < 1e-12);
+        }
+    }
+}

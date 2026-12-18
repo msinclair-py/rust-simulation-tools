@@ -9,6 +9,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
+
+use rayon::prelude::*;
 
 use rst_core::element;
 use rst_core::forcefield::data::{
@@ -28,7 +31,8 @@ use rst_core::trajectory::{FrameRange, TrajectoryReader};
 use rst_core::wrapping::reimage_frame;
 
 use crate::binding::{
-    sample_std, BindingModel, BindingResult, BindingSpec, FrameEnergy, TrajectoryOptions,
+    sample_std, should_parallelize_frames, BindingModel, BindingResult, BindingSpec, FrameEnergy,
+    TrajectoryOptions,
 };
 use crate::MmpbsaError;
 
@@ -232,7 +236,7 @@ fn resolve_single_target_residue(
                     "target selection matched 0 atoms".into(),
                 ));
             }
-            let atom_res = top.atom_residue_indices();
+            let atom_res = top.atom_residue_indices_slice();
             let residues: BTreeSet<usize> = atoms.iter().map(|&a| atom_res[a]).collect();
             if residues.len() != 1 {
                 return Err(MmpbsaError::InvalidAlanineTarget(format!(
@@ -264,41 +268,77 @@ fn detect_terminus(top: &Topology, residue_index: usize) -> ResidueTerminus {
     ResidueTerminus::Internal
 }
 
+fn cached_template(
+    slot: &'static OnceLock<Result<ResidueTemplate, String>>,
+    lib_str: &str,
+    template_name: &'static str,
+) -> Result<&'static ResidueTemplate, MmpbsaError> {
+    slot.get_or_init(|| {
+        let lib: ResidueLibrary = parse_lib(lib_str)
+            .map_err(|e| format!("failed to parse embedded residue library: {e}"))?;
+        lib.get(template_name).cloned().ok_or_else(|| {
+            format!("template `{template_name}` not found in embedded residue library")
+        })
+    })
+    .as_ref()
+    .map_err(|e| MmpbsaError::InvalidAlanineTarget(e.clone()))
+}
+
+fn cached_params(
+    slot: &'static OnceLock<Result<ParameterSet, String>>,
+    parm_dat: &str,
+    frcmod_str: &str,
+) -> Result<&'static ParameterSet, MmpbsaError> {
+    slot.get_or_init(|| {
+        let mut params = parse_parm_dat(parm_dat)
+            .map_err(|e| format!("failed to parse embedded parm.dat: {e}"))?;
+        let frcmod = parse_frcmod(frcmod_str)
+            .map_err(|e| format!("failed to parse embedded frcmod: {e}"))?;
+        params.overlay(&frcmod);
+        Ok(params)
+    })
+    .as_ref()
+    .map_err(|e| MmpbsaError::InvalidAlanineTarget(e.clone()))
+}
+
 fn load_ala_template_and_params(
     wt_top: &Topology,
     terminus: ResidueTerminus,
-) -> Result<(ResidueTemplate, ParameterSet, &'static str), MmpbsaError> {
+) -> Result<
+    (
+        &'static ResidueTemplate,
+        &'static ParameterSet,
+        &'static str,
+    ),
+    MmpbsaError,
+> {
+    static ALA_14: OnceLock<Result<ResidueTemplate, String>> = OnceLock::new();
+    static ALA_19: OnceLock<Result<ResidueTemplate, String>> = OnceLock::new();
+    static NALA: OnceLock<Result<ResidueTemplate, String>> = OnceLock::new();
+    static CALA: OnceLock<Result<ResidueTemplate, String>> = OnceLock::new();
+    static PARAMS_14: OnceLock<Result<ParameterSet, String>> = OnceLock::new();
+    static PARAMS_19: OnceLock<Result<ParameterSet, String>> = OnceLock::new();
+
     let is_ff19sb =
         !wt_top.cmap_grids().is_empty() || wt_top.amber_types().iter().any(|t| t.trim() == "XC");
 
-    let (lib_str, template_name) = match terminus {
-        ResidueTerminus::Internal => (if is_ff19sb { AMINO19_LIB } else { AMINO12_LIB }, "ALA"),
-        ResidueTerminus::NTerminal => (AMINONT12_LIB, "NALA"),
-        ResidueTerminus::CTerminal => (AMINOCT12_LIB, "CALA"),
+    let (template, template_name) = match terminus {
+        ResidueTerminus::Internal => {
+            if is_ff19sb {
+                (cached_template(&ALA_19, AMINO19_LIB, "ALA")?, "ALA")
+            } else {
+                (cached_template(&ALA_14, AMINO12_LIB, "ALA")?, "ALA")
+            }
+        }
+        ResidueTerminus::NTerminal => (cached_template(&NALA, AMINONT12_LIB, "NALA")?, "NALA"),
+        ResidueTerminus::CTerminal => (cached_template(&CALA, AMINOCT12_LIB, "CALA")?, "CALA"),
     };
 
-    let lib: ResidueLibrary = parse_lib(lib_str).map_err(|e| {
-        MmpbsaError::InvalidAlanineTarget(format!("failed to parse embedded residue library: {e}"))
-    })?;
-    let template = lib.get(template_name).cloned().ok_or_else(|| {
-        MmpbsaError::InvalidAlanineTarget(format!(
-            "template `{template_name}` not found in embedded residue library"
-        ))
-    })?;
-
-    let mut params =
-        parse_parm_dat(if is_ff19sb { PARM19_DAT } else { PARM10_DAT }).map_err(|e| {
-            MmpbsaError::InvalidAlanineTarget(format!("failed to parse embedded parm.dat: {e}"))
-        })?;
-    let frcmod = parse_frcmod(if is_ff19sb {
-        FRCMOD_FF19SB
+    let params = if is_ff19sb {
+        cached_params(&PARAMS_19, PARM19_DAT, FRCMOD_FF19SB)?
     } else {
-        FRCMOD_FF14SB
-    })
-    .map_err(|e| {
-        MmpbsaError::InvalidAlanineTarget(format!("failed to parse embedded frcmod: {e}"))
-    })?;
-    params.overlay(&frcmod);
+        cached_params(&PARAMS_14, PARM10_DAT, FRCMOD_FF14SB)?
+    };
 
     Ok((template, params, template_name))
 }
@@ -1025,6 +1065,64 @@ fn remap_spec_for_mutant(
     }
 }
 
+/// Which partner is guaranteed identical between wild-type and mutant, so its
+/// subsystem energies can be reused without recomputation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnmutatedPartner {
+    None,
+    Receptor,
+    Ligand,
+}
+
+fn topologies_match_for_reuse(a: &Topology, b: &Topology) -> bool {
+    a.n_atoms() == b.n_atoms()
+        && a.charges() == b.charges()
+        && a.radii() == b.radii()
+        && a.screen() == b.screen()
+        && a.bonds().len() == b.bonds().len()
+        && a.angles().len() == b.angles().len()
+        && a.dihedrals().len() == b.dihedrals().len()
+}
+
+fn detect_unmutated_partner(
+    wt_model: &BindingModel,
+    mut_model: &BindingModel,
+    residue_index: usize,
+) -> UnmutatedPartner {
+    let (in_rec, in_lig) = wt_model.partner_contains_residue(residue_index);
+    if in_rec
+        && !in_lig
+        && topologies_match_for_reuse(wt_model.ligand_topology(), mut_model.ligand_topology())
+    {
+        UnmutatedPartner::Ligand
+    } else if in_lig
+        && !in_rec
+        && topologies_match_for_reuse(wt_model.receptor_topology(), mut_model.receptor_topology())
+    {
+        UnmutatedPartner::Receptor
+    } else {
+        UnmutatedPartner::None
+    }
+}
+
+fn evaluate_wt_and_mutant_frame(
+    wt_model: &BindingModel,
+    mut_model: &BindingModel,
+    wt_coords: &[[f64; 3]],
+    mut_coords: &[[f64; 3]],
+    reuse: UnmutatedPartner,
+) -> Result<(FrameEnergy, FrameEnergy), MmpbsaError> {
+    let wt_frame = wt_model.evaluate_frame(wt_coords)?;
+    let (cached_rec, cached_lig) = match reuse {
+        UnmutatedPartner::Receptor => (Some(&wt_frame.receptor), None),
+        UnmutatedPartner::Ligand => (None, Some(&wt_frame.ligand)),
+        UnmutatedPartner::None => (None, None),
+    };
+    let mut_frame =
+        mut_model.evaluate_frame_with_cached_partner(mut_coords, cached_rec, cached_lig)?;
+    Ok((wt_frame, mut_frame))
+}
+
 /// Run in-memory alanine scanning on a single coordinate frame.
 pub fn compute_alanine_scan_single_frame(
     complex_top: &Topology,
@@ -1049,9 +1147,10 @@ pub fn compute_alanine_scan_single_frame(
 
     let wt_model = BindingModel::new(complex_top, spec, Some(coords))?;
     let mut_model = BindingModel::new(mut_top.as_ref(), &mut_spec, Some(&mut_coords))?;
+    let reuse = detect_unmutated_partner(&wt_model, &mut_model, residue_index);
 
-    let wt_frame = wt_model.evaluate_frame(coords)?;
-    let mut_frame = mut_model.evaluate_frame(&mut_coords)?;
+    let (wt_frame, mut_frame) =
+        evaluate_wt_and_mutant_frame(&wt_model, &mut_model, coords, &mut_coords, reuse)?;
 
     let wt_result = binding_result_from_frames(
         vec![wt_frame],
@@ -1124,11 +1223,47 @@ pub fn compute_alanine_scan(
     let mut_spec = remap_spec_for_mutant(spec, complex_top, mut_top.as_ref(), residue_index);
     let wt_model = BindingModel::new(complex_top, spec, Some(&init_coords))?;
     let mut_model = BindingModel::new(mut_top.as_ref(), &mut_spec, Some(&first_mut_coords))?;
+    let reuse = detect_unmutated_partner(&wt_model, &mut_model, residue_index);
 
+    const BATCH_SIZE: usize = 64;
     let mut wt_frames: Vec<FrameEnergy> = Vec::new();
     let mut mut_frames: Vec<FrameEnergy> = Vec::new();
     let mut last_wt_coords: Vec<[f64; 3]> = Vec::new();
     let mut last_mut_coords: Vec<[f64; 3]> = Vec::new();
+    let mut batch: Vec<(Vec<[f64; 3]>, Vec<[f64; 3]>)> = Vec::with_capacity(BATCH_SIZE);
+
+    let mut flush_batch =
+        |batch: &mut Vec<(Vec<[f64; 3]>, Vec<[f64; 3]>)>| -> Result<(), MmpbsaError> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let results: Result<Vec<(FrameEnergy, FrameEnergy)>, MmpbsaError> =
+                if should_parallelize_frames(&spec.solvation_method, batch.len()) {
+                    batch
+                        .par_iter()
+                        .map(|(wt_c, mut_c)| {
+                            evaluate_wt_and_mutant_frame(&wt_model, &mut_model, wt_c, mut_c, reuse)
+                        })
+                        .collect()
+                } else {
+                    batch
+                        .iter()
+                        .map(|(wt_c, mut_c)| {
+                            evaluate_wt_and_mutant_frame(&wt_model, &mut_model, wt_c, mut_c, reuse)
+                        })
+                        .collect()
+                };
+            for (wt_f, mut_f) in results? {
+                wt_frames.push(wt_f);
+                mut_frames.push(mut_f);
+            }
+            if let Some((last_w, last_m)) = batch.pop() {
+                last_wt_coords = last_w;
+                last_mut_coords = last_m;
+            }
+            batch.clear();
+            Ok(())
+        };
 
     let chained = std::iter::once(Ok((first_coords, first_box))).chain(iter);
     for item in chained {
@@ -1139,13 +1274,14 @@ pub fn compute_alanine_scan(
             }
         }
         let mut_coords = mutation_view.transform_coords(&raw_coords)?;
-        let wt_frame = wt_model.evaluate_frame(&raw_coords)?;
-        let mut_frame = mut_model.evaluate_frame(&mut_coords)?;
-        last_wt_coords = raw_coords;
-        last_mut_coords = mut_coords;
-        wt_frames.push(wt_frame);
-        mut_frames.push(mut_frame);
+        batch.push((raw_coords, mut_coords));
+
+        if batch.len() >= BATCH_SIZE {
+            flush_batch(&mut batch)?;
+        }
     }
+
+    flush_batch(&mut batch)?;
 
     let wt_result =
         binding_result_from_frames(wt_frames, last_wt_coords, wt_model.warnings().to_vec())?;
