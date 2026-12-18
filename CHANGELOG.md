@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/msinclair-py/rust-simulation-tools/compare/v0.5.0...v0.5.1) (2026-12-18)
+
+
+### Performance Improvements
+
+* workspace-wide optimization overhaul ([#141](https://github.com/msinclair-py/rust-simulation-tools/issues/141)-[#161](https://github.com/msinclair-py/rust-simulation-tools/issues/161)) ([#162](https://github.com/msinclair-py/rust-simulation-tools/issues/162)) ([bf05b54](https://github.com/msinclair-py/rust-simulation-tools/commit/bf05b5430be7a1bb8673ab7d83bf0cc39d1abb63))
+
 ## [0.5.0](https://github.com/msinclair-py/rust-simulation-tools/compare/v0.4.1...v0.5.0) (2026-12-14)
 
 
